@@ -373,7 +373,7 @@ impl OwnedApp {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchOption {
     pub executable: String,
     pub arguments: String,
@@ -381,6 +381,9 @@ pub struct LaunchOption {
     pub description: String,
     /// Empty means any OS.
     pub os_list: String,
+    /// Beta branch this launch option applies to (`config.betakey`). Empty means default/any branch.
+    #[serde(default)]
+    pub beta_key: String,
 }
 
 impl LaunchOption {
@@ -393,6 +396,17 @@ impl LaunchOption {
             "linux"
         };
         self.os_list.is_empty() || self.os_list.split(',').any(|o| o.trim() == os)
+    }
+
+    /// True if this launch option is valid for the installed beta branch.
+    /// Unkeyed options match every branch; beta-keyed options only match that branch.
+    pub fn matches_branch(&self, branch: &str) -> bool {
+        self.beta_key.is_empty() || self.beta_key.eq_ignore_ascii_case(branch)
+    }
+
+    /// True if this launch option is specifically targeted at a non-public beta branch.
+    pub fn is_beta_specific(&self, branch: &str) -> bool {
+        !self.beta_key.is_empty() && !branch.eq_ignore_ascii_case("public") && self.beta_key.eq_ignore_ascii_case(branch)
     }
 }
 

@@ -3364,10 +3364,14 @@ impl Online {
             }
             crate::LaunchMode::Aurora => {
                 let token = self.ipc.register(app_id);
-                let is64 = launch::exe_is_64bit(app, dir).unwrap_or(true);
+                let is64 = launch::exe_is_64bit(app, dir);
                 let dll64 = launch::steamclient_dll(true);
                 let dll32 = launch::steamclient_dll(false);
-                let primary_ok = if is64 { dll64.is_some() } else { dll32.is_some() };
+                let primary_ok = match is64 {
+                    Some(true) => dll64.is_some(),
+                    Some(false) => dll32.is_some(),
+                    None => dll64.is_some() || dll32.is_some(),
+                };
                 let account_id = model::account_id(self.me);
                 let swapped = if primary_ok {
                     launch::swap_begin_both(&token, dll64.as_deref(), dll32.as_deref(), account_id)

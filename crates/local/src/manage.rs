@@ -2594,8 +2594,21 @@ pub fn delete_workshop_files(item: &WorkshopItem) -> Result<(), String> {
 
 /// Build id and branch Steam has installed (from the app manifest).
 pub fn installed_build(game: &InstalledGame) -> (u64, String) {
+    installed_build_manifest(&manifest_file(game))
+}
+
+/// Branch Steam has installed for an app given its `install_dir`
+/// (`<library>/steamapps/common/<folder>`), defaulting to `"public"`.
+pub fn installed_branch_for(app_id: AppId, install_dir: &Path) -> String {
+    let Some(steamapps) = install_dir.parent().and_then(Path::parent) else {
+        return "public".into();
+    };
+    installed_build_manifest(&steamapps.join(format!("appmanifest_{app_id}.acf"))).1
+}
+
+fn installed_build_manifest(path: &Path) -> (u64, String) {
     static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, u64, (u64, String))>>> = std::sync::Mutex::new(None);
-    cached_read(&CACHE, &manifest_file(game), parse_installed_build)
+    cached_read(&CACHE, path, parse_installed_build)
 }
 
 fn parse_installed_build(text: Option<String>) -> (u64, String) {

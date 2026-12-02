@@ -109,13 +109,24 @@ fn windows_mode(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
     let Some(exe) = executable(app, install_dir) else {
         return LaunchMode::NoSteam { reason: "no launch option for this system".into() };
     };
-    let Some(is64) = pe_is_64bit(&exe) else {
+    if !exe.is_file() {
         return LaunchMode::NoSteam { reason: "game file not found".into() };
-    };
-    if steamclient_dll(is64).is_none() {
-        return LaunchMode::NoSteam {
-            reason: if is64 { "steamclient.dll not found next to Aurora" } else { "steamclient32.dll (for 32-bit games) not found next to Aurora" }.into(),
-        };
+    }
+    match pe_is_64bit(&exe) {
+        Some(is64) => {
+            if steamclient_dll(is64).is_none() {
+                return LaunchMode::NoSteam {
+                    reason: if is64 { "steamclient.dll not found next to Aurora" } else { "steamclient32.dll (for 32-bit games) not found next to Aurora" }.into(),
+                };
+            }
+        }
+        // Script launchers (e.g. start-tModLoader.bat) spawn the real PE binary;
+        // swap_begin_both registers both 64-bit and 32-bit DLLs in the registry.
+        None => {
+            if steamclient_dll(true).is_none() && steamclient_dll(false).is_none() {
+                return LaunchMode::NoSteam { reason: "steamclient.dll not found next to Aurora".into() };
+            }
+        }
     }
     LaunchMode::Aurora
 }
@@ -286,8 +297,42 @@ fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
     pushed.then_some(out)
 }
 
+/// Pick the best launch option from `candidates` for the installed `branch`:
+/// 1. Only options matching `branch` (unkeyed or matching `beta_key`).
+/// 2. Prefer options explicitly keyed to a non-`public` installed branch over
+///    unkeyed default options.
+/// 3. Within the same tier, prefer an option whose executable exists on disk,
+///    falling back to the first matching option if none exist on disk.
+fn select_launch_option<'a>(
+    candidates: impl IntoIterator<Item = &'a model::LaunchOption>,
+    install_dir: &Path,
+    branch: &str,
+) -> Option<&'a model::LaunchOption> {
+    let mut best: Option<(&'a model::LaunchOption, bool, bool)> = None;
+    for opt in candidates {
+        if opt.executable.is_empty() || !opt.matches_branch(branch) {
+            continue;
+        }
+        let beta_match = opt.is_beta_specific(branch);
+        let on_disk = safe_install_rel(install_dir, &opt.executable).is_some_and(|p| p.is_file());
+        let better = match best {
+            None => true,
+            Some((_, best_beta, best_disk)) => (beta_match, on_disk) > (best_beta, best_disk),
+        };
+        if better {
+            best = Some((opt, beta_match, on_disk));
+        }
+    }
+    best.map(|(opt, _, _)| opt)
+}
+
+fn launch_option<'a>(app: &'a OwnedApp, install_dir: &Path) -> Option<&'a model::LaunchOption> {
+    let branch = local::manage::installed_branch_for(app.app_id, install_dir);
+    select_launch_option(app.launch.iter().filter(|o| o.runs_on_this_os()), install_dir, &branch)
+}
+
 fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
-    let opt = app.launch.iter().find(|o| o.runs_on_this_os() && !o.executable.is_empty())?;
+    let opt = launch_option(app, install_dir)?;
     safe_install_rel(install_dir, &opt.executable)
 }
 
@@ -640,10 +685,7 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         return Ok(cmd);
     }
     #[allow(unreachable_code)]
-    let opt = app
-        .launch
-        .iter()
-        .find(|o| o.runs_on_this_os() && !o.executable.is_empty())
+    let opt = launch_option(app, install_dir)
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
     let exe = safe_install_rel(install_dir, &opt.executable)
@@ -2673,15 +2715,19 @@ mod linux {
     }
 
     /// The Linux and the Windows launch options, if the game has them.
-    fn builds(app: &OwnedApp) -> (Option<&LaunchOption>, Option<&LaunchOption>) {
-        let usable = |o: &&LaunchOption| !o.executable.is_empty();
-        let native = app.launch.iter().filter(usable).find(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o)));
-        let windows = app
-            .launch
-            .iter()
-            .filter(usable)
-            .find(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o)))
-            .or_else(|| app.launch.iter().filter(usable).find(|o| o.os_list.is_empty()));
+    fn builds<'a>(app: &'a OwnedApp, install_dir: &Path) -> (Option<&'a LaunchOption>, Option<&'a LaunchOption>) {
+        let branch = local::manage::installed_branch_for(app.app_id, install_dir);
+        let native = super::select_launch_option(
+            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))),
+            install_dir,
+            &branch,
+        );
+        let windows = super::select_launch_option(
+            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))),
+            install_dir,
+            &branch,
+        )
+        .or_else(|| super::select_launch_option(app.launch.iter().filter(|o| o.os_list.is_empty()), install_dir, &branch));
         (native, windows)
     }
 
@@ -2690,7 +2736,7 @@ mod linux {
     /// build is installed too).
     pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> {
         let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
-        let (native, windows) = builds(app);
+        let (native, windows) = builds(app, install_dir);
         let native = native.is_some_and(installed);
         let windows = windows.is_some_and(installed);
         if !native {
@@ -2713,7 +2759,7 @@ mod linux {
         let forced = !want_native
             && (choice.as_deref() == Some(super::DEFAULT_PROTON) || own.is_some() || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id)));
         // A Linux build, unless the player forced a compatibility tool.
-        let (native, windows) = builds(app);
+        let (native, windows) = builds(app, install_dir);
         let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
         if let Some(o) = native {
             if use_native(forced, installed(o), windows.is_some_and(installed)) {
@@ -3340,7 +3386,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sir-crab-{}", std::process::id())).join("steamapps").join("common").join("Crab Game");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Crab Game.exe"), b"MZ").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), os_list: os.into(), ..Default::default() };
         let app = OwnedApp { app_id: 4_000_000_001, name: "Crab".into(), launch: vec![opt("Crab Game.exe", "windows"), opt("Crab Game.x86_64", "linux")], ..Default::default() };
         let plan = super::linux::plan(&app, &dir).expect("a plan");
         assert!(plan.uses_proton(), "{}", plan.describe());
@@ -3357,7 +3403,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("BinLinux")).unwrap();
         std::fs::write(dir.join("Game.exe"), b"MZ").unwrap();
         std::fs::write(dir.join("BinLinux/Game.x64"), b"").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), os_list: os.into(), ..Default::default() };
         // An app id no real Steam config maps a tool to.
         let app = OwnedApp { app_id: 4_000_000_123, name: "Both".into(), launch: vec![opt("Game.exe", "windows"), opt("BinLinux/Game.x64", "linux")], ..Default::default() };
         let runs_native = || linux::plan(&app, &dir).is_ok_and(|p| !p.uses_proton());
@@ -3376,6 +3422,83 @@ mod tests {
     }
 
     #[test]
+    fn select_launch_option_respects_betakey_and_existing_files() {
+        let dir = std::env::temp_dir().join(format!("sir-betakey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("start-tModLoader.bat"), b"@echo off\r\n").unwrap();
+
+        let opts = vec![
+            model::LaunchOption {
+                executable: "tModLoader.exe".into(),
+                os_list: "windows".into(),
+                beta_key: "1.3-legacy".into(),
+                ..Default::default()
+            },
+            model::LaunchOption {
+                executable: "start-tModLoader.bat".into(),
+                os_list: "windows".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(select_launch_option(&opts, &dir, "public").map(|o| o.executable.as_str()), Some("start-tModLoader.bat"));
+        assert_eq!(select_launch_option(&opts, &dir, "1.4-preview").map(|o| o.executable.as_str()), Some("start-tModLoader.bat"));
+        assert_eq!(select_launch_option(&opts, &dir, "1.3-legacy").map(|o| o.executable.as_str()), Some("tModLoader.exe"));
+        assert_eq!(select_launch_option(&opts, &dir, "1.3-LEGACY").map(|o| o.executable.as_str()), Some("tModLoader.exe"));
+
+        // Among equal-priority unkeyed options, prefer the one present on disk.
+        let unkeyed = vec![
+            model::LaunchOption { executable: "missing.exe".into(), os_list: "windows".into(), ..Default::default() },
+            model::LaunchOption { executable: "start-tModLoader.bat".into(), os_list: "windows".into(), ..Default::default() },
+        ];
+        assert_eq!(select_launch_option(&unkeyed, &dir, "public").map(|o| o.executable.as_str()), Some("start-tModLoader.bat"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executable_follows_installed_manifest_branch() {
+        let root = std::env::temp_dir().join(format!("sir-manifest-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let steamapps = root.join("steamapps");
+        let install_dir = steamapps.join("common").join("tModLoader");
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let (legacy_exe, default_exe, os) = if cfg!(windows) {
+            ("tModLoader.exe", "start-tModLoader.bat", "windows")
+        } else if cfg!(target_os = "macos") {
+            ("tModLoader.app/Contents/MacOS/tModLoader", "start-tModLoader.sh", "macos")
+        } else {
+            ("tModLoader", "start-tModLoader.sh", "linux")
+        };
+        std::fs::write(install_dir.join(default_exe), b"").unwrap();
+
+        let app = OwnedApp {
+            app_id: 1281930,
+            name: "tModLoader".into(),
+            launch: vec![
+                model::LaunchOption { executable: legacy_exe.into(), os_list: os.into(), beta_key: "1.3-legacy".into(), ..Default::default() },
+                model::LaunchOption { executable: default_exe.into(), os_list: os.into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+
+        // No manifest -> defaults to public -> picks default_exe.
+        assert_eq!(executable(&app, &install_dir), Some(install_dir.join(default_exe)));
+
+        // Manifest with BetaKey = 1.3-legacy -> picks legacy_exe.
+        std::fs::write(
+            steamapps.join("appmanifest_1281930.acf"),
+            "\"AppState\" { \"appid\" \"1281930\" \"UserConfig\" { \"BetaKey\" \"1.3-legacy\" } }",
+        )
+        .unwrap();
+        assert_eq!(executable(&app, &install_dir), Some(install_dir.join(legacy_exe)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn defaults_to_headless_for_regular_and_anti_cheat_games() {
         let dir = std::env::temp_dir().join(format!("aurora-headless-default-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3386,9 +3509,7 @@ mod tests {
             launch: vec![model::LaunchOption {
                 executable: executable.into(),
                 os_list: os.into(),
-                arguments: String::new(),
-                working_dir: String::new(),
-                description: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -3505,7 +3626,7 @@ mod tests {
         std::fs::write(dir.join("game.exe"), pe_with_sections(&[".text", ".bind"])).unwrap();
         let app = OwnedApp {
             app_id: 1234567,
-            launch: vec![model::LaunchOption { executable: "game.exe".into(), os_list: "windows".into(), arguments: String::new(), working_dir: String::new(), description: String::new() }],
+            launch: vec![model::LaunchOption { executable: "game.exe".into(), os_list: "windows".into(), ..Default::default() }],
             ..Default::default()
         };
         assert_eq!(mode(&app, &dir), LaunchMode::HeadlessHost { steam_drm: true });
@@ -3715,7 +3836,7 @@ mod tests {
             app_id: 1,
             name: "Test".into(),
             categories,
-            launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe.into(), os_list: "windows".into(), ..Default::default() }],
             ..Default::default()
         }
     }
@@ -3891,10 +4012,8 @@ mod tests {
             name: "TestNative".into(),
             launch: vec![model::LaunchOption {
                 executable: "game.sh".into(),
-                arguments: String::new(),
-                working_dir: String::new(),
-                description: String::new(),
                 os_list: "linux".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -4062,7 +4181,7 @@ mod dry_run {
         let app = model::OwnedApp {
             app_id,
             name: "dry run".into(),
-            launch: vec![model::LaunchOption { executable: exe, arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe, os_list: "windows".into(), ..Default::default() }],
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));

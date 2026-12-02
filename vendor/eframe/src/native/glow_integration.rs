@@ -2633,8 +2633,9 @@ fn should_paint_viewport(check: ViewportPaintCheck) -> bool {
     let wants_pixels = check.wants_paint && (!is_root || check.has_screenshot);
     let allow_first_root_frame = is_root && check.is_first_frame;
     (check.mode == PassMode::Full
-        && (!check.window_invisible_or_minimized || allow_first_root_frame)
-        && check.viewport_info_visible.unwrap_or(true))
+        && (allow_first_root_frame
+            || (!check.window_invisible_or_minimized
+                && check.viewport_info_visible.unwrap_or(true))))
         || (wants_pixels && !check.logic_only_root_ui)
 }
 
@@ -2650,6 +2651,23 @@ mod tests {
             is_first_frame: true,
             window_invisible_or_minimized: true,
             viewport_info_visible: None,
+            wants_paint: false,
+            has_screenshot: false,
+            logic_only_root_ui: false,
+        }));
+    }
+
+    #[test]
+    fn root_first_frame_paints_even_if_viewport_info_reports_not_visible() {
+        // On X11, an unmapped root window (`with_visible(false)`) can report
+        // `Occluded(true)` or `minimized == Some(true)` before frame 1 paints
+        // and `EpiIntegration::post_rendering` calls `window.set_visible(true)`.
+        assert!(should_paint_viewport(ViewportPaintCheck {
+            mode: PassMode::Full,
+            viewport_id: ViewportId::ROOT,
+            is_first_frame: true,
+            window_invisible_or_minimized: true,
+            viewport_info_visible: Some(false),
             wants_paint: false,
             has_screenshot: false,
             logic_only_root_ui: false,

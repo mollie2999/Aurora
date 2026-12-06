@@ -454,6 +454,17 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+// Inter at fixed weights, whatever the theme's preset and custom fonts.
+pub fn inter_regular() -> FontFamily {
+    FontFamily::Name("inter-regular".into())
+}
+pub fn inter_semibold() -> FontFamily {
+    FontFamily::Name("inter-semibold".into())
+}
+pub fn inter_bold() -> FontFamily {
+    FontFamily::Name("inter-bold".into())
+}
+
 // Heavy weight preset: body and medium text in Geist Bold, semibold and bold
 // in Geist ExtraBold. Balanced weight preset: Inter Regular/Medium/SemiBold/Bold.
 const GEIST_BOLD: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
@@ -891,26 +902,14 @@ pub fn install_fonts_for_theme(
     use egui::epaint::text::FontTweak;
     use std::sync::Arc;
     let mut fonts = egui::FontDefinitions::default();
-    match weight {
-        WeightPreset::Heavy => {
-            for (name, bytes) in [
-                ("geist-bold", GEIST_BOLD),
-                ("geist-extrabold", GEIST_EXTRABOLD),
-                ("inter-bold", INTER_BOLD),
-            ] {
-                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes).tweak(text_tweak()).lcd(lcd)));
-            }
-        }
-        WeightPreset::Balanced => {
-            for (name, bytes) in [
-                ("inter-regular", INTER_REGULAR),
-                ("inter-medium", INTER_MEDIUM),
-                ("inter-semibold", INTER_SEMIBOLD),
-                ("inter-bold", INTER_BOLD),
-            ] {
-                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes).tweak(text_tweak()).lcd(lcd)));
-            }
-        }
+    // Inter is always loaded: some surfaces use it under every preset.
+    let inter = [("inter-regular", INTER_REGULAR), ("inter-medium", INTER_MEDIUM), ("inter-semibold", INTER_SEMIBOLD), ("inter-bold", INTER_BOLD)];
+    let geist: &[_] = match weight {
+        WeightPreset::Heavy => &[("geist-bold", GEIST_BOLD), ("geist-extrabold", GEIST_EXTRABOLD)],
+        WeightPreset::Balanced => &[],
+    };
+    for &(name, bytes) in inter.iter().chain(geist) {
+        fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes).tweak(text_tweak()).lcd(lcd)));
     }
 
     let mut custom_regular = None;
@@ -1005,6 +1004,9 @@ pub fn install_fonts_for_theme(
             fonts.families.insert(semibold(), family(bold_primary, &["inter-semibold"]));
             fonts.families.insert(bold(), family(bold_primary, &["inter-bold"]));
         }
+    }
+    for (name, _) in inter {
+        fonts.families.insert(FontFamily::Name(name.into()), family(None, &[name]));
     }
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
     if let Some(cm) = custom_mono {

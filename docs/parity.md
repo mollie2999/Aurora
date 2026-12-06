@@ -93,7 +93,7 @@ All native, no web view.
 | Prices in your wallet's currency, "In library" marks | Done |
 | Cart (the same cart as the website), product keys, wallet balance | Done |
 | Gifts, including games you already own, with a check that Steam will deliver to the friend's region | Done |
-| Price history | Through IsThereAnyDeal, with your own free key |
+| Price history | Through IsThereAnyDeal, with your own free key; GG.deals current and historical lows beside Steam prices, with your own free key |
 | Checkout | Opens Steam's website. Steam only takes payment there |
 | Discovery queue, writing reviews, microtrailers on hover | Not yet |
 

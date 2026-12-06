@@ -5,11 +5,12 @@
 
 use super::{Load, Shared, Store, View};
 use client::Command;
-use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, SteamId};
 use store::query::{QueryItem, Sort};
+use ui::theme::{inter_bold, inter_regular, inter_semibold};
 use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
@@ -294,6 +295,7 @@ impl Store {
         if !ui.is_rect_visible(rect) {
             return false;
         }
+        self.queue_ggdeals(it.app_id);
         let dragging = self.wish.drag == Some(it.app_id);
         let hover = if dragging { 0.0 } else { ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1) };
         ui.painter().rect_filled(rect, t.corner_small(), w::mix(t.surface, t.surface_hover, hover));
@@ -361,6 +363,11 @@ impl Store {
             }
             if owned {
                 w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
+            }
+            if let Some((label, url)) = self.ggdeals_badge(it.app_id) {
+                if small_tag(ui, t, &label).on_hover_text(t!("Lowest current official-store price on GG.deals")).clicked() {
+                    crate::links::open_http(&url);
+                }
             }
         });
         if it.review_count > 0 {
@@ -963,6 +970,69 @@ impl Store {
         }
     }
 
+    // ---------- GG.deals price comparison ----------
+
+    /// The detail-page comparison required by GG.deals: official stores and
+    /// keyshops separately, current low and historical low, with attribution.
+    pub(super) fn ggdeals_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, steam: Option<&store::Price>) {
+        let unsupported = store::ggdeals::region(&self.locale.0).is_none();
+        let missing_key = self.ggdeals_key.trim().is_empty();
+        if !unsupported && !missing_key {
+            self.queue_ggdeals(id);
+        }
+        let state = self.ggdeals.get(&id).and_then(snapshot);
+        w::card(t).inner_margin(Margin::same(20)).show(ui, |ui| {
+            // 760 wide including the margins.
+            ui.set_width(ui.available_width().min(720.0));
+            // The header link is the attribution, so it shows wherever prices can.
+            let link = (unsupported || !missing_key).then(|| match &state {
+                Some(Ok(Some(game))) => game.url.as_str(),
+                _ => "https://gg.deals/",
+            });
+            egui::Sides::new().shrink_left().height(32.0).show(
+                ui,
+                |ui| {
+                    let (icon, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().rect_filled(icon, t.corner_small(), t.accent.gamma_multiply(0.16));
+                    ui.painter().text(icon.center(), Align2::CENTER_CENTER, icons::TAG, w::font(18.0), t.accent);
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(w::text(t!("Compare prices"), 18.0, t.text).family(inter_bold()));
+                        ui.add(egui::Label::new(w::text(t!("Official stores and keyshops, via GG.deals"), 12.0, t.text_dim).family(inter_regular())).truncate());
+                    });
+                },
+                |ui| {
+                    if let Some(url) = link {
+                        let label = format!("{}  {}", t!("View on GG.deals"), icons::EXTERNAL);
+                        if w::button_in(ui, t, None, &label, w::Kind::Secondary, w::Size::Sm, inter_semibold()).clicked() {
+                            crate::links::open_http(url);
+                        }
+                    }
+                },
+            );
+            ui.add_space(6.0);
+            let note = |ui: &mut Ui, text: String| {
+                ui.add(egui::Label::new(w::text(text, 13.0, t.text_dim).family(inter_regular())).wrap());
+            };
+            if unsupported {
+                note(ui, t!("GG.deals prices aren't available for this Steam region.").into());
+            } else if missing_key {
+                ggdeals_add_key(ui, t, ctx);
+            } else {
+                match &state {
+                    None => {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
+                        w::skeleton(ui, t, r, t.corner_small());
+                    }
+                    Some(Err(e)) => note(ui, t!("GG.deals prices aren't available: {error}", error = e)),
+                    Some(Ok(None)) => note(ui, t!("GG.deals doesn't have pricing for this game.").into()),
+                    Some(Ok(Some(game))) => ggdeals_tiles(ui, t, &game.prices, steam),
+                }
+            }
+        });
+    }
+
     // ---------- price history ----------
 
     /// Remember the prices we see, so there's a history even without IsThereAnyDeal.
@@ -1217,8 +1287,108 @@ fn wishlist_filter_count(v: &WishView) -> usize {
     usize::from(v.platform != 0) + usize::from(v.max_price.is_some()) + usize::from(v.on_sale) + usize::from(!v.query.trim().is_empty())
 }
 
+/// Shown in place of prices until the user supplies a GG.deals key.
+fn ggdeals_add_key(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    w::panel(t).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Sides::new().shrink_left().height(40.0).show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(w::text(t!("See if this game is cheaper elsewhere"), 13.0, t.text).family(inter_semibold())).wrap());
+                    ui.add(egui::Label::new(w::text(t!("Add a free GG.deals API key to compare official-store and keyshop prices."), 12.0, t.text_dim).family(inter_regular())).wrap());
+                });
+            },
+            |ui| {
+                if w::button_in(ui, t, Some(icons::KEY), &t!("Add API key"), w::Kind::Primary, w::Size::Md, inter_semibold()).clicked() {
+                    ctx.navigate("settings", Some("store".into()));
+                }
+                ui.add_space(12.0);
+                if ui.link(w::text(format!("{}  {}", t!("Get a key"), icons::EXTERNAL), 13.0, t.accent).family(inter_semibold())).clicked() {
+                    crate::links::open_http("https://gg.deals/settings/");
+                }
+            },
+        );
+    });
+}
+
+/// The official-store and keyshop tiles, side by side and equally tall.
+fn ggdeals_tiles(ui: &mut Ui, t: &Theme, prices: &store::ggdeals::Prices, steam: Option<&store::Price>) {
+    let frame = w::panel(t).inner_margin(Margin { left: 18, right: 18, top: 17, bottom: 12 });
+    ui.spacing_mut().item_spacing.x = 12.0;
+    ui.columns(2, |columns| {
+        let mut official = frame.begin(&mut columns[0]);
+        // GG.deals doesn't say which stores it covers, so there is no subtitle.
+        ggdeals_tile(&mut official.content_ui, t, &t!("Official stores"), "", prices, prices.current_retail, prices.historical_retail, steam);
+        let mut keyshops = frame.begin(&mut columns[1]);
+        let ui = &mut keyshops.content_ui;
+        ggdeals_tile(ui, t, &t!("Keyshops"), &t!("Third-party key resellers"), prices, prices.current_keyshops, prices.historical_keyshops, steam);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(w::text(icons::INFO, 14.0, t.away).family(inter_regular()));
+            ui.add(egui::Label::new(w::text(t!("Can exclude payment fees; not a Steam price."), 11.5, t.text_dim).family(inter_regular())).wrap());
+        });
+        let height = official.content_ui.min_rect().height().max(keyshops.content_ui.min_rect().height());
+        // Not `set_min_height`: that adds the height below what is already there.
+        for tile in [&mut official, &mut keyshops] {
+            let bottom = tile.content_ui.min_rect().top() + height;
+            tile.content_ui.expand_to_include_y(bottom);
+        }
+        official.end(&mut columns[0]);
+        keyshops.end(&mut columns[1]);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ggdeals_tile(ui: &mut Ui, t: &Theme, title: &str, subtitle: &str, prices: &store::ggdeals::Prices, current: Option<u64>, historical: Option<u64>, steam: Option<&store::Price>) {
+    ui.set_width(ui.available_width());
+    let price = |p: Option<u64>| p.map(|c| store::Price::format(c, &prices.currency)).unwrap_or_else(|| "—".into());
+    let below = current.zip(steam).and_then(|(c, s)| store::ggdeals::percent_below(c, &prices.currency, s));
+    egui::Sides::new().shrink_left().height(36.0).show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(w::text(title, 13.0, t.text).family(inter_semibold())).truncate());
+                // An empty subtitle still takes its line, so both tiles' prices align.
+                ui.add(egui::Label::new(w::text(if subtitle.is_empty() { " " } else { subtitle }, 11.5, t.text_dim).family(inter_regular())).truncate());
+            });
+        },
+        |ui| {
+            if let Some(percent) = below {
+                let text = format!("{}  {}", icons::TREND_DOWN, t!("{percent}% below Steam", percent = percent));
+                let fg = Color32::from_rgb(0xBE, 0xEE, 0x11);
+                let galley = ui.painter().layout_no_wrap(text, egui::FontId::new(11.5, inter_semibold()), fg);
+                let (r, _) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
+                ui.painter().rect_filled(r, t.corner_small(), t.discount);
+                ui.painter().galley(r.center() - galley.size() / 2.0, galley, fg);
+            }
+        },
+    );
+    // One text run, so the caption sits on the price's baseline.
+    let mut line = egui::text::LayoutJob::default();
+    for text in [w::text(price(current), 24.0, t.text).family(inter_bold()), w::text(format!("  {}", t!("current lowest")), 12.0, t.text_dim).family(inter_regular())] {
+        text.append_to(&mut line, ui.style(), egui::FontSelection::Default, Align::BOTTOM);
+    }
+    ui.label(line);
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    ui.painter().hline(rule.x_range(), rule.center().y, Stroke::new(1.0, t.surface_hover));
+    egui::Sides::new().shrink_left().height(18.0).show(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(w::text(icons::HISTORY, 14.0, t.text_faint).family(inter_regular()));
+            ui.add(egui::Label::new(w::text(t!("Historical low"), 12.5, t.text_dim).family(inter_regular())).truncate());
+        },
+        |ui| {
+            ui.label(w::text(price(historical), 12.5, t.text).family(inter_semibold()));
+        },
+    );
+}
+
 /// Compact clickable tag pill for Browse / Wishlist rows.
-fn small_tag(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
+pub(super) fn small_tag(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), w::font_semibold(11.0), t.text_dim);
     let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
@@ -1278,7 +1448,29 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WishView, browse_filter_count, discount_ends_at, wishlist_filter_count};
+    use super::{WishView, browse_filter_count, discount_ends_at, ggdeals_tiles, wishlist_filter_count};
+
+    #[test]
+    fn price_tiles_are_equally_tall_and_fit_their_content() {
+        let (ctx, theme) = (egui::Context::default(), ui::Theme::default());
+        ui::theme::install_fonts(&ctx);
+        theme.apply(&ctx);
+        let prices = store::ggdeals::Prices { current_retail: Some(2796), current_keyshops: Some(3432), currency: "AUD".into(), ..Default::default() };
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1160.0, 800.0))), ..Default::default() };
+        let mut tiles = Vec::new();
+        // Fonts load on the first frame, so measure the second.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| ggdeals_tiles(ui, &theme, &prices, None));
+            out.textures_delta.clear();
+            tiles = out.shapes.drain(..).filter_map(|s| match s.shape {
+                egui::Shape::Rect(r) if r.fill == theme.raised => Some(r.rect),
+                _ => None,
+            }).collect();
+        }
+        assert_eq!(tiles.len(), 2, "{tiles:?}");
+        assert_eq!(tiles[0].height(), tiles[1].height(), "{tiles:?}");
+        assert!(tiles[0].height() < 180.0, "{tiles:?}");
+    }
 
     #[test]
     fn counts_browse_and_wishlist_filters_accurately() {

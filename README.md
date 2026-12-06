@@ -84,7 +84,7 @@ Steam Guard, or QR code). Your credentials stay on your own PC in private
 user storage and are never sent anywhere except Steam. The entire codebase is
 MIT-licensed with **zero telemetry**—outside of Steam, Aurora only contacts
 GitHub for updates, an exchange-rate service when checking gift regions, and
-optionally IsThereAnyDeal if you supply your own API key. You can also test
+optionally IsThereAnyDeal and GG.deals if you supply your own API keys. You can also test
 everything safely first with `aurora --demo` without signing in.
 
 ### Will Aurora get me banned in VAC, Easy Anti-Cheat, or BattlEye games?
@@ -251,7 +251,7 @@ Built on [SteamInRust](https://github.com/madonchik123/SteamInRust) by
 madonchik123. Fonts: [Geist](https://github.com/vercel/geist-font) and
 [Inter](https://rsms.me/inter/) (OFL). Icons: [Phosphor](https://phosphoricons.com) (MIT).
 Protocol definitions: [SteamDatabase/Protobufs](https://github.com/SteamDatabase/Protobufs).
-Price history: [IsThereAnyDeal](https://isthereanydeal.com).
+Price history: [IsThereAnyDeal](https://isthereanydeal.com). Price comparisons: [GG.deals](https://gg.deals).
 
 ## License
 

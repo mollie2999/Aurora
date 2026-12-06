@@ -147,7 +147,7 @@ Guard или по QR-коду из мобильного приложения Ste
   запускаются через клиент Valve.
 - **Другие соединения.** Кроме Steam, приложение обращается только к GitHub
   (за обновлениями) и к сервису курсов валют (когда вы проверяете регион
-  подарка). Если вы добавите свой ключ, ещё к IsThereAnyDeal (история цен).
+  подарка). Если вы добавите свои ключи, ещё к IsThereAnyDeal (история цен) и GG.deals (сравнение цен).
   Телеметрии нет.
 - **Неофициальный.** Aurora не сделан и не одобрен Valve.
 
@@ -256,7 +256,7 @@ Conventional Commits (`feat: …`, `fix: …`): из них собираются
 
 Шрифты: [Inter](https://rsms.me/inter/) (OFL). Иконки: [Phosphor](https://phosphoricons.com) (MIT).
 Описания протокола: [SteamDatabase/Protobufs](https://github.com/SteamDatabase/Protobufs).
-История цен: [IsThereAnyDeal](https://isthereanydeal.com).
+История цен: [IsThereAnyDeal](https://isthereanydeal.com). Сравнение цен: [GG.deals](https://gg.deals).
 
 ## Лицензия
 

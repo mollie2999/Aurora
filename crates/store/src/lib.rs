@@ -8,6 +8,7 @@ pub mod browse;
 pub mod disk;
 pub mod gift;
 pub mod events;
+pub mod ggdeals;
 pub mod itad;
 pub mod points;
 pub mod query;
@@ -27,6 +28,10 @@ pub enum Error {
     NotFound(AppId),
     #[error("unexpected answer from Steam: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("GG.deals doesn't cover this store region")]
+    UnsupportedRegion,
+    #[error("GG.deals price lookup failed: {0}")]
+    GgDeals(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -148,6 +153,12 @@ impl StoreClient {
     /// Price history from IsThereAnyDeal (needs the user's API key).
     pub async fn price_history(&self, key: &str, app: AppId) -> Result<itad::PriceHistory> {
         itad::history(&self.http, key, app, &self.country).await
+    }
+
+    /// Current and historical low prices from GG.deals (needs the user's API key).
+    /// Games GG.deals doesn't know are present in the map as `None`.
+    pub async fn ggdeals_prices(&self, key: &str, ids: &[AppId]) -> Result<std::collections::HashMap<AppId, Option<ggdeals::GamePrices>>> {
+        ggdeals::prices(self, key, ids).await
     }
 
     /// Same client with a different region/language (prices and text follow them).

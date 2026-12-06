@@ -820,6 +820,11 @@ fn focus_ring(ui: &Ui, t: &Theme, response: &Response, rect: Rect) {
 
 /// The one button. `icon` is a glyph from [`crate::icons`].
 pub fn button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kind, size: Size) -> Response {
+    button_in(ui, t, icon, label, kind, size, medium())
+}
+
+/// [`button`] with its label in another font family.
+pub fn button_in(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kind, size: Size, family: egui::FontFamily) -> Response {
     let (h, fs, pad) = match size {
         Size::Sm => (28.0, 13.0, 12.0),
         Size::Md => (34.0, 13.5, 16.0),
@@ -839,7 +844,7 @@ pub fn button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kin
         Kind::Secondary => (if t.widget_style == WidgetStyle::Adwaita { t.chrome } else { t.raised }, t.text, Color32::TRANSPARENT),
         Kind::Ghost => (Color32::TRANSPARENT, t.text_dim, Color32::TRANSPARENT),
     };
-    let galley = ui.painter().layout_no_wrap(text, font_medium(fs), fg);
+    let galley = ui.painter().layout_no_wrap(text, FontId::new(fs, family), fg);
     let w = if label.is_empty() { h } else { galley.size().x + pad * 2.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if ui.is_rect_visible(rect) {

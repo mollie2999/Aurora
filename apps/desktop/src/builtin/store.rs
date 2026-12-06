@@ -139,6 +139,15 @@ pub struct Store {
     gift: Option<more::Gift>,
     history: HashMap<AppId, Shared<store::itad::PriceHistory>>,
     itad_key: String,
+    /// Per-game GG.deals lookups: `None` means GG.deals doesn't know the game.
+    ggdeals: HashMap<AppId, Shared<Option<store::ggdeals::GamePrices>>>,
+    ggdeals_pending: Vec<AppId>,
+    ggdeals_busy: Arc<Mutex<bool>>,
+    /// Rate-limit cooldown shared with the one in-flight batch.
+    ggdeals_backoff: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Incremented when key/region changes so an old 429 can't cool down the new configuration.
+    ggdeals_generation: Arc<std::sync::atomic::AtomicU64>,
+    ggdeals_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     price_log_dirty: bool,
     lists_requested: bool,
@@ -151,6 +160,7 @@ pub struct Store {
 struct Saved {
     hidden: Vec<u32>,
     itad_key: String,
+    ggdeals_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
 }
 
@@ -203,6 +213,12 @@ impl Store {
             free_pending: None,
             tag_query: String::new(),
             itad_key: String::new(),
+            ggdeals: HashMap::new(),
+            ggdeals_pending: Vec::new(),
+            ggdeals_busy: Default::default(),
+            ggdeals_backoff: Default::default(),
+            ggdeals_generation: Default::default(),
+            ggdeals_key: String::new(),
             price_log: Default::default(),
             price_log_dirty: false,
             lists_requested: false,
@@ -242,6 +258,7 @@ impl Store {
             self.browse.remove(&old);
             self.players.remove(&old);
             self.history.remove(&old);
+            self.ggdeals.remove(&old);
         }
     }
 
@@ -370,6 +387,7 @@ impl Store {
             self.tv_search = None;
             self.tags = None;
             self.ratings.lock().unwrap().clear();
+            self.clear_ggdeals();
         }
         true
     }
@@ -410,6 +428,84 @@ impl Store {
             *busy.lock().unwrap() = false;
             ctx.request_repaint();
         });
+    }
+
+    /// Queue a visible card, row or page for GG.deals. Nothing is queued for
+    /// unsupported regions: showing US prices there would be misleading.
+    pub(super) fn queue_ggdeals(&mut self, id: AppId) {
+        if self.ggdeals_key.trim().is_empty() || store::ggdeals::region(&self.locale.0).is_none() || self.ggdeals.contains_key(&id) {
+            return;
+        }
+        self.ggdeals.insert(id, Arc::new(Mutex::new(Load::Loading)));
+        self.ggdeals_pending.push(id);
+    }
+
+    /// Fetch one batch at a time; the API's quota is per game id, so visible
+    /// ids are batched but never prefetched wholesale.
+    fn flush_ggdeals(&mut self) {
+        if self.ggdeals_pending.is_empty() || *self.ggdeals_busy.lock().unwrap() {
+            return;
+        }
+        if let Some(until) = *self.ggdeals_backoff.lock().unwrap() {
+            let now = std::time::Instant::now();
+            if until > now {
+                self.egui.request_repaint_after(until.saturating_duration_since(now));
+                return;
+            }
+            *self.ggdeals_backoff.lock().unwrap() = None;
+        }
+        let take = self.ggdeals_pending.len().min(100);
+        let ids: Vec<AppId> = self.ggdeals_pending.drain(..take).collect();
+        let entries: Vec<(AppId, Shared<Option<store::ggdeals::GamePrices>>)> = ids.iter().filter_map(|id| self.ggdeals.get(id).map(|slot| (*id, slot.clone()))).collect();
+        if entries.is_empty() {
+            return;
+        }
+        *self.ggdeals_busy.lock().unwrap() = true;
+        let (api, key, busy, backoff, generation, ctx) = (self.api.clone(), self.ggdeals_key.trim().to_string(), self.ggdeals_busy.clone(), self.ggdeals_backoff.clone(), self.ggdeals_generation.clone(), self.egui.clone());
+        let expected_generation = generation.load(std::sync::atomic::Ordering::SeqCst);
+        self.rt.spawn(async move {
+            match api.ggdeals_prices(&key, &ids).await {
+                Ok(mut prices) => {
+                    // The slots themselves were removed by clear_ggdeals if the
+                    // key or region changed, so writing them can't repopulate state.
+                    for (id, slot) in entries {
+                        *slot.lock().unwrap() = Load::Ready(prices.remove(&id).unwrap_or(None));
+                    }
+                }
+                Err(e) => {
+                    let error = e.to_string();
+                    if error.contains("429") && generation.load(std::sync::atomic::Ordering::SeqCst) == expected_generation {
+                        // Both minute and hourly quotas can produce 429; a short
+                        // cooldown keeps newly visible rows from hammering the API.
+                        *backoff.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(15 * 60));
+                    }
+                    for (_, slot) in entries {
+                        *slot.lock().unwrap() = Load::Failed(error.clone());
+                    }
+                }
+            }
+            *busy.lock().unwrap() = false;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Clear every lookup after a key or locale change. In-flight batches only
+    /// hold orphaned slot handles afterwards, so their writes can't come back.
+    fn clear_ggdeals(&mut self) {
+        self.ggdeals_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ggdeals.clear();
+        self.ggdeals_pending.clear();
+        *self.ggdeals_backoff.lock().unwrap() = None;
+    }
+
+    /// Compact current official-store low for a card or row: (label, GG.deals URL).
+    pub(super) fn ggdeals_badge(&self, id: AppId) -> Option<(String, String)> {
+        if self.ggdeals_key.trim().is_empty() || store::ggdeals::region(&self.locale.0).is_none() {
+            return None;
+        }
+        let Load::Ready(Some(game)) = &*self.ggdeals.get(&id)?.lock().unwrap() else { return None };
+        let cents = game.prices.current_retail?;
+        Some((format!("GG.deals {}", store::Price::format(cents, &game.prices.currency)), game.url.clone()))
     }
 
     fn open(&mut self, view: View) {
@@ -775,6 +871,7 @@ impl Extension for Store {
             }
         }
         self.flush_ratings();
+        self.flush_ggdeals();
         self.micro_end_frame();
         self.gift_dialog(ui, &t, ctx);
         self.cart_popup_ui(ui, &t, ctx);
@@ -807,6 +904,18 @@ impl Extension for Store {
                 crate::links::open_http("https://isthereanydeal.com/apps/my/");
             }
         });
+        ui.add_space(10.0);
+        ui.label(w::text_semibold(t!("GG.deals price comparison"), 15.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("Paste a free GG.deals API key to compare current and historical low prices from official stores and keyshops. Get one at gg.deals/settings/."), 12.5, t.text_dim)).wrap());
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.ggdeals_key).password(true).hint_text(t!("API key")).desired_width(320.0).margin(vec2(10.0, 8.0))).with_edit_menu();
+            if r.changed() {
+                self.clear_ggdeals();
+            }
+            if ui.link(w::text(t!("Get a key"), 12.5, t.accent)).clicked() {
+                crate::links::open_http("https://gg.deals/settings/");
+            }
+        });
         true
     }
 
@@ -815,13 +924,14 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
+        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), itad_key: self.itad_key.clone(), ggdeals_key: self.ggdeals_key.clone(), price_log: self.price_log.clone() }).ok()
     }
 
     fn load(&mut self, data: &str) {
         if let Ok(saved) = serde_json::from_str::<Saved>(data) {
             self.hidden = saved.hidden.into_iter().collect();
             self.itad_key = saved.itad_key;
+            self.ggdeals_key = saved.ggdeals_key;
             self.price_log = saved.price_log;
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
@@ -1493,6 +1603,8 @@ impl Store {
                 });
             });
             ui.add_space(12.0);
+            self.ggdeals_section(ui, t, ctx, id, d.price.as_ref());
+            ui.add_space(12.0);
             self.reviews_card(ui, t, id, &d.name, owned);
             ui.add_space(28.0);
 
@@ -1722,17 +1834,21 @@ impl Store {
     /// Store game card with hover microtrailer playback, keeping `"In library"`
     /// painted above any playing preview clip.
     pub(super) fn store_card(&mut self, ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> egui::Response {
-        let (r, img) = card(ui, t, item, width, owned);
+        let ggdeals = self.ggdeals_badge(item.app_id);
+        let (r, img) = card(ui, t, item, width, owned, ggdeals);
         self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
-        if owned && ui.is_rect_visible(img) {
-            in_library_badge(ui, t, img);
+        if ui.is_rect_visible(img) {
+            self.queue_ggdeals(item.app_id);
+            if owned {
+                in_library_badge(ui, t, img);
+            }
         }
         r
     }
 }
 
 /// One store card: header art, name, price. Returns the card response and art rect.
-fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::Response, Rect) {
+fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool, ggdeals: Option<(String, String)>) -> (egui::Response, Rect) {
     let h = width * 215.0 / 460.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h + 64.0), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -1761,6 +1877,11 @@ fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if item.windows {
                 ui.label(w::text(icons::WINDOWS, 13.0, t.text_faint));
+            }
+            if let Some((label, url)) = ggdeals {
+                if more::small_tag(ui, t, &label).on_hover_text(t!("Lowest current official-store price on GG.deals")).clicked() {
+                    crate::links::open_http(&url);
+                }
             }
         });
     });

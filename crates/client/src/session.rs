@@ -2070,10 +2070,14 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
-                let licenses: Vec<(u32, u64)> = list
+                let licenses: Vec<pics::License> = list
                     .licenses
                     .iter()
-                    .map(|l| (l.package_id(), l.access_token()))
+                    .map(|l| pics::License {
+                        package_id: l.package_id(),
+                        access_token: l.access_token(),
+                        created_at: Some(l.time_created() as u64).filter(|t| *t > 0),
+                    })
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);

@@ -24,6 +24,15 @@ const PARSE_VERSION: u32 = 3;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
+/// An owned package license, with the metadata PICS needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct License {
+    pub package_id: u32,
+    pub access_token: u64,
+    /// Unix seconds. Steam omits it (or sends zero) for some licenses.
+    pub created_at: Option<u64>,
+}
+
 /// What the last library refresh found, so the next sign-in only asks
 /// Steam for what changed since (PICS change numbers, like Steam's own
 /// appinfo cache) instead of every app the account owns.
@@ -53,7 +62,7 @@ fn unix_now() -> u64 {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Vec<OwnedApp>> {
+pub async fn resolve(conn: &Connection, licenses: &[License], steam_id: model::SteamId) -> Result<Vec<OwnedApp>> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
     let saved: Option<Cache> = crate::offline::read(&path)
@@ -72,7 +81,9 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
+    let acquisitions = app_acquisition_times(licenses, &cache.packages);
     let mut apps = cache.apps.clone();
+    annotate_acquired(&mut apps, &acquisitions);
     if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
     }
@@ -87,7 +98,7 @@ async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsCh
 }
 
 /// Everything, from scratch.
-async fn full(conn: &Connection, licenses: &[(u32, u64)]) -> Result<Cache> {
+async fn full(conn: &Connection, licenses: &[License]) -> Result<Cache> {
     let packages = package_apps(conn, licenses).await?;
     let ids: BTreeSet<AppId> = packages.values().flatten().copied().collect();
     tracing::info!("{} licenses -> {} app ids", licenses.len(), ids.len());
@@ -97,13 +108,13 @@ async fn full(conn: &Connection, licenses: &[(u32, u64)]) -> Result<Cache> {
 }
 
 /// Only what changed: new or changed packages, then new or changed apps.
-async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse) -> Result<(Cache, usize)> {
+async fn update(conn: &Connection, licenses: &[License], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse) -> Result<(Cache, usize)> {
     let changed_packages: HashSet<u32> = ch.package_changes.iter().map(|p| p.packageid()).collect();
     let stale = stale_packages(&mut cache, licenses, &changed_packages);
     if !stale.is_empty() {
         let fresh = package_apps(conn, &stale).await?;
-        for (p, _) in &stale {
-            cache.packages.insert(*p, fresh.get(p).cloned().unwrap_or_default());
+        for license in &stale {
+            cache.packages.insert(license.package_id, fresh.get(&license.package_id).cloned().unwrap_or_default());
         }
     }
     let changed_apps: HashSet<AppId> = ch.app_changes.iter().map(|a| a.appid()).collect();
@@ -116,10 +127,29 @@ async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch
 }
 
 /// Forget packages no longer owned; the owned ones that are new or changed.
-fn stale_packages(cache: &mut Cache, licenses: &[(u32, u64)], changed: &HashSet<u32>) -> Vec<(u32, u64)> {
-    let owned: HashSet<u32> = licenses.iter().map(|l| l.0).collect();
+fn stale_packages(cache: &mut Cache, licenses: &[License], changed: &HashSet<u32>) -> Vec<License> {
+    let owned: HashSet<u32> = licenses.iter().map(|l| l.package_id).collect();
     cache.packages.retain(|p, _| owned.contains(p));
-    licenses.iter().copied().filter(|(p, _)| !cache.packages.contains_key(p) || changed.contains(p)).collect()
+    licenses.iter().copied().filter(|l| !cache.packages.contains_key(&l.package_id) || changed.contains(&l.package_id)).collect()
+}
+
+/// Newest license creation time per app, through the owned package -> app map.
+fn app_acquisition_times(licenses: &[License], packages: &BTreeMap<u32, Vec<AppId>>) -> BTreeMap<AppId, u64> {
+    let mut out: BTreeMap<AppId, u64> = BTreeMap::new();
+    for license in licenses {
+        let Some(created) = license.created_at.filter(|t| *t > 0) else { continue };
+        let Some(apps) = packages.get(&license.package_id) else { continue };
+        for app in apps {
+            out.entry(*app).and_modify(|time| *time = (*time).max(created)).or_insert(created);
+        }
+    }
+    out
+}
+
+fn annotate_acquired(apps: &mut [OwnedApp], acquisitions: &BTreeMap<AppId, u64>) {
+    for app in apps {
+        app.acquired_at = acquisitions.get(&app.app_id).copied();
+    }
 }
 
 /// Forget apps no longer owned and changed ones; the apps to fetch (new or changed).
@@ -164,15 +194,15 @@ async fn product_info(
 }
 
 /// Each package's app ids.
-async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTreeMap<u32, Vec<AppId>>> {
+async fn package_apps(conn: &Connection, licenses: &[License]) -> Result<BTreeMap<u32, Vec<AppId>>> {
     let mut out: BTreeMap<u32, Vec<AppId>> = BTreeMap::new();
     for chunk in licenses.chunks(500) {
         let req = CMsgClientPicsProductInfoRequest {
             packages: chunk
                 .iter()
-                .map(|&(id, token)| c_msg_client_pics_product_info_request::PackageInfo {
-                    packageid: Some(id),
-                    access_token: Some(token),
+                .map(|license| c_msg_client_pics_product_info_request::PackageInfo {
+                    packageid: Some(license.package_id),
+                    access_token: Some(license.access_token),
                 })
                 .collect(),
             ..Default::default()
@@ -441,6 +471,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
         art: art_paths(common),
+        acquired_at: None,
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
         deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
@@ -631,6 +662,10 @@ mod cache_tests {
         OwnedApp { app_id: id, kind: "game".into(), ..Default::default() }
     }
 
+    fn license(package_id: u32, created_at: Option<u64>) -> License {
+        License { package_id, access_token: 0, created_at }
+    }
+
     #[test]
     fn only_new_or_changed_things_are_fetched() {
         let mut cache = Cache {
@@ -641,9 +676,9 @@ mod cache_tests {
         };
         cache.packages.get_mut(&1).unwrap().push(12);
         // Package 3 refunded, package 4 new, package 2 changed.
-        let licenses = [(1, 0), (2, 0), (4, 0)];
+        let licenses = [license(1, None), license(2, None), license(4, None)];
         let stale = stale_packages(&mut cache, &licenses, &HashSet::from([2]));
-        assert_eq!(stale, vec![(2, 0), (4, 0)]);
+        assert_eq!(stale, vec![license(2, None), license(4, None)]);
         assert!(!cache.packages.contains_key(&3));
         // Package 2 now also has 21; package 4 brings 40.
         cache.packages.insert(2, vec![20, 21]);
@@ -659,9 +694,36 @@ mod cache_tests {
     #[test]
     fn nothing_changed_fetches_nothing() {
         let mut cache = Cache { packages: BTreeMap::from([(1, vec![10])]), apps: vec![app(10)], ..Default::default() };
-        assert!(stale_packages(&mut cache, &[(1, 0)], &HashSet::new()).is_empty());
+        assert!(stale_packages(&mut cache, &[license(1, None)], &HashSet::new()).is_empty());
         assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
         assert_eq!(cache.apps.len(), 1);
+    }
+
+    #[test]
+    fn license_times_reach_apps_and_newest_duplicate_wins() {
+        let licenses = [
+            license(1, Some(100)),
+            license(2, Some(300)),
+            license(3, Some(200)),
+            license(4, None),
+            license(5, Some(0)),
+            license(99, Some(999)),
+        ];
+        let packages = BTreeMap::from([(1, vec![10, 11]), (2, vec![10]), (4, vec![12]), (5, vec![13])]);
+
+        let times = app_acquisition_times(&licenses, &packages);
+        assert_eq!(times.get(&10), Some(&300), "the newer package wins for a duplicate app");
+        assert_eq!(times.get(&11), Some(&100));
+        assert!(!times.contains_key(&12), "a missing license time is not an acquisition");
+        assert!(!times.contains_key(&13), "a zero license time is not an acquisition");
+        assert!(!times.contains_key(&99), "a license without package contents contributes nothing");
+
+        let mut apps = vec![app(10), app(11), app(12), app(20)];
+        annotate_acquired(&mut apps, &times);
+        assert_eq!(apps[0].acquired_at, Some(300));
+        assert_eq!(apps[1].acquired_at, Some(100));
+        assert_eq!(apps[2].acquired_at, None);
+        assert_eq!(apps[3].acquired_at, None);
     }
 
     #[test]

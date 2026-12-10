@@ -166,10 +166,11 @@ Get the latest build from
 | File | Platform & install |
 | --- | --- |
 | `Aurora-<version>-x86_64.AppImage` | **Linux x86_64 (AppImage)** — portable for SteamOS, Bazzite, and immutable distros; supports [Gear Lever](https://mijorus.it/projects/gearlever/) & `.zsync` updates |
-| `aurora-bin-<version>-1-x86_64.pkg.tar.zst` | **Arch Linux / CachyOS / EndeavourOS** — `sudo pacman -U ./aurora-bin-….pkg.tar.zst` (`PKGBUILD` also attached) |
-| `aurora_<version>_amd64.deb` | **Debian, Ubuntu 22.04+, Linux Mint, Pop!_OS** — `sudo apt install ./aurora_…_amd64.deb` |
-| `aurora-<version>-1.x86_64.rpm` | **Fedora, openSUSE, RHEL-based** — `sudo dnf install ./aurora-….rpm` |
-| `Aurora-Linux-x86_64.tar.gz` | **Generic Linux x86_64** — unpack and run `./aurora` |
+| `Aurora-<version>-aarch64.AppImage` | **Linux ARM64 (AppImage)** — portable for ARM64 Linux; supports [Gear Lever](https://mijorus.it/projects/gearlever/) & `.zsync` updates |
+| `aurora-bin-<version>-1-x86_64.pkg.tar.zst` | **Arch Linux / CachyOS / EndeavourOS** — `sudo pacman -U ./aurora-bin-….pkg.tar.zst` (`PKGBUILD` also attached, supports `x86_64` & `aarch64`) |
+| `aurora_<version>_amd64.deb` / `aurora_<version>_arm64.deb` | **Debian, Ubuntu, Linux Mint, Pop!_OS** — `sudo apt install ./aurora_….deb` (`amd64`: Ubuntu 22.04+, `arm64`: Ubuntu 24.04+) |
+| `aurora-<version>-1.x86_64.rpm` / `aurora-<version>-1.aarch64.rpm` | **Fedora, openSUSE, RHEL-based** — `sudo dnf install ./aurora-….rpm` |
+| `Aurora-Linux-x86_64.tar.gz` / `Aurora-Linux-aarch64.tar.gz` | **Generic Linux (`x86_64` / `aarch64`)** — unpack and run `./aurora` |
 | `Aurora-<version>-x86_64.flatpak` | **Experimental Flatpak** — `flatpak install --user ./Aurora-….flatpak` (Flathub submission planned once ready) |
 | `Aurora-Setup-<version>.exe` | **Windows 10 / 11 (64-bit)** — user-level installer with automatic updates |
 | `Aurora-<version>-portable.zip` | **Windows 10 / 11 (64-bit)** — portable archive, no installer |

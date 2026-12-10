@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Package the prebuilt x86_64 Linux release archive into an AppImage with
-# Gear Lever / AppImageUpdate zsync update metadata.
+# Package a prebuilt Linux release archive (x86_64 or aarch64) into an AppImage
+# with Gear Lever / AppImageUpdate zsync update metadata.
 #
 # Usage:
 #   build-appimage.sh LINUX_RELEASE_ARCHIVE OUTPUT.AppImage [VERSION]
 #
 # Environment:
 #   APPIMAGETOOL        Path to appimagetool executable (default: appimagetool on PATH)
+#   APPIMAGE_ARCH       Target architecture (default: host uname -m: x86_64 or aarch64)
 #   APPIMAGE_UPDATE_INFO Override the embedded update information string
 set -euo pipefail
 
@@ -19,11 +20,21 @@ archive=$1
 output=$2
 version=${3:-}
 
+arch=${APPIMAGE_ARCH:-$(uname -m)}
+case "$arch" in
+    x86_64|aarch64) ;;
+    arm64) arch=aarch64 ;;
+    *)
+        echo "Unsupported AppImage architecture: $arch (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+esac
+
 appimagetool=${APPIMAGETOOL:-appimagetool}
 if [[ "$appimagetool" == */* ]]; then
     appimagetool=$(cd -- "$(dirname -- "$appimagetool")" && printf '%s/%s' "$PWD" "$(basename -- "$appimagetool")")
 fi
-update_info=${APPIMAGE_UPDATE_INFO:-"gh-releases-zsync|mollie2999|Aurora|latest|Aurora-*-x86_64.AppImage.zsync"}
+update_info=${APPIMAGE_UPDATE_INFO:-"gh-releases-zsync|mollie2999|Aurora|latest|Aurora-*-${arch}.AppImage.zsync"}
 id=io.github.mollie2999.Aurora
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -31,7 +42,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 tar -xzf "$archive" -C "$work"
-src="$work/Aurora-Linux-x86_64"
+src="$work/Aurora-Linux-${arch}"
 appdir="$work/Aurora.AppDir"
 
 # Keep steamhost, libVkLayer_aurora_overlay.so, and steamclient*.dll alongside
@@ -94,7 +105,7 @@ out_abs="$out_dir/$out_name"
 # Run from out_dir so appimagetool writes the companion .zsync beside the AppImage.
 (
     cd "$out_dir"
-    ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" \
+    ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" \
         -u "$update_info" \
         "$appdir" \
         "$out_abs"

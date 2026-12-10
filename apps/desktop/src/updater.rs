@@ -102,8 +102,8 @@ fn updates_dir() -> PathBuf {
     client::store::config_dir().join("updates")
 }
 
-pub(crate) fn is_safe_setup_name(name: &str) -> bool {
-    if name.len() <= 4
+fn is_safe_asset_name(name: &str) -> bool {
+    if name.is_empty()
         || name.starts_with('.')
         || name.ends_with(['.', ' '])
         || name != name.trim()
@@ -113,11 +113,12 @@ pub(crate) fn is_safe_setup_name(name: &str) -> bool {
     {
         return false;
     }
-    if !name.to_ascii_lowercase().ends_with(".exe") {
-        return false;
-    }
     let mut comps = std::path::Path::new(name).components();
     matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
+pub(crate) fn is_safe_setup_name(name: &str) -> bool {
+    name.len() > 4 && is_safe_asset_name(name) && name.to_ascii_lowercase().ends_with(".exe")
 }
 
 fn is_valid_sha256(h: &str) -> bool {
@@ -271,7 +272,7 @@ fn install_dir() -> Option<PathBuf> {
 /// Installed with the setup (it leaves `uninstall.exe` next to the app).
 /// Copies run from a build folder or a portable zip aren't replaced.
 pub fn is_installed() -> bool {
-    install_dir().is_some_and(|d| d.join("uninstall.exe").exists())
+    cfg!(windows) && install_dir().is_some_and(|d| d.join("uninstall.exe").exists())
 }
 
 /// Parse a version into a comparable tuple `(major, minor, patch, stage, pre_label, num)`.
@@ -466,6 +467,59 @@ struct ApiAsset {
     browser_download_url: String,
 }
 
+fn select_asset_for<'a>(assets: &'a [ApiAsset], os: &str, arch: &str) -> Option<(&'a ApiAsset, Option<&'a ApiAsset>)> {
+    match os {
+        "windows" => {
+            // "SteamInRust-Setup…" is the same setup under its name from before the rename.
+            let setup_named = |prefix: &str| assets.iter().find(|a| a.name.starts_with(prefix) && is_safe_setup_name(&a.name));
+            let setup = setup_named("Aurora-Setup").or_else(|| setup_named("SteamInRust-Setup"))?;
+            let sums = assets.iter().find(|a| a.name == "SHA256SUMS.txt");
+            Some((setup, sums))
+        }
+        "linux" => {
+            let (arch_tokens, deb_token): (&[&str], &str) = match arch {
+                "x86_64" => (&["x86_64", "amd64"], "amd64"),
+                "aarch64" => (&["aarch64", "arm64"], "arm64"),
+                _ => return None,
+            };
+            let matches_arch = |lower: &str| arch_tokens.iter().any(|tok| lower.contains(tok));
+            let is_metadata = |lower: &str| lower.ends_with(".sha256") || lower.ends_with(".zsync") || lower.ends_with(".sig");
+            let find_by_ext = |ext: &str| {
+                assets.iter().find(|a| {
+                    if !is_safe_asset_name(&a.name) {
+                        return false;
+                    }
+                    let lower = a.name.to_ascii_lowercase();
+                    !is_metadata(&lower) && lower.ends_with(ext) && matches_arch(&lower)
+                })
+            };
+            let find_deb = || {
+                assets.iter().find(|a| {
+                    if !is_safe_asset_name(&a.name) {
+                        return false;
+                    }
+                    let lower = a.name.to_ascii_lowercase();
+                    !is_metadata(&lower) && lower.ends_with(".deb") && lower.contains(&format!("_{deb_token}.deb"))
+                })
+            };
+            // Prefer AppImage or generic tarball for the running architecture,
+            // then native distro packages (.deb / .rpm / .pkg.tar.zst).
+            let asset = find_by_ext(".appimage")
+                .or_else(|| find_by_ext(".tar.gz"))
+                .or_else(find_deb)
+                .or_else(|| find_by_ext(".rpm"))
+                .or_else(|| find_by_ext(".pkg.tar.zst"))?;
+            let sidecar_name = format!("{}.sha256", asset.name);
+            let sums = assets
+                .iter()
+                .find(|a| a.name == sidecar_name)
+                .or_else(|| assets.iter().find(|a| a.name == "SHA256SUMS.txt"));
+            Some((asset, sums))
+        }
+        _ => None,
+    }
+}
+
 async fn latest() -> Result<Option<Release>, String> {
     let resp = http().get(format!("https://api.github.com/repos/{REPO}/releases/latest")).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
     // Private repository or no release yet.
@@ -476,16 +530,16 @@ async fn latest() -> Result<Option<Release>, String> {
     if rel.draft || rel.prerelease {
         return Ok(None);
     }
-    // "SteamInRust-Setup…" is the same setup under its name from before the rename.
-    let setup_named = |prefix: &str| rel.assets.iter().find(|a| a.name.starts_with(prefix) && is_safe_setup_name(&a.name));
-    let Some(setup) = setup_named("Aurora-Setup").or_else(|| setup_named("SteamInRust-Setup")) else { return Ok(None) };
+    let Some((setup, sums)) = select_asset_for(&rel.assets, std::env::consts::OS, std::env::consts::ARCH) else {
+        return Ok(None);
+    };
     Ok(Some(Release {
         version: rel.tag_name.trim_start_matches('v').to_string(),
         notes: rel.body.unwrap_or_default(),
         page: rel.html_url,
         setup_url: setup.browser_download_url.clone(),
         setup_name: setup.name.clone(),
-        sums_url: rel.assets.iter().find(|a| a.name == "SHA256SUMS.txt").map(|a| a.browser_download_url.clone()),
+        sums_url: sums.map(|a| a.browser_download_url.clone()),
     }))
 }
 
@@ -918,5 +972,78 @@ mod tests {
         assert!(!staged.exists(), "tampered installer must be unlinked");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selects_release_asset_for_platform_and_arch() {
+        let asset = |name: &str| super::ApiAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+        };
+        let full_release = vec![
+            asset("Aurora-Setup-1.0.0.exe"),
+            asset("Aurora-1.0.0-portable.zip"),
+            asset("SHA256SUMS.txt"),
+            asset("Aurora-Linux-x86_64.tar.gz"),
+            asset("Aurora-Linux-x86_64.tar.gz.sha256"),
+            asset("Aurora-1.0.0-x86_64.AppImage.zsync"),
+            asset("Aurora-1.0.0-x86_64.AppImage.sha256"),
+            asset("Aurora-1.0.0-x86_64.AppImage"),
+            asset("aurora_1.0.0_amd64.deb"),
+            asset("aurora-1.0.0-1.x86_64.rpm"),
+            asset("Aurora-Linux-aarch64.tar.gz"),
+            asset("Aurora-Linux-aarch64.tar.gz.sha256"),
+            asset("Aurora-1.0.0-aarch64.AppImage.zsync"),
+            asset("Aurora-1.0.0-aarch64.AppImage.sha256"),
+            asset("Aurora-1.0.0-aarch64.AppImage"),
+            asset("aurora_1.0.0_arm64.deb"),
+            asset("aurora-1.0.0-1.aarch64.rpm"),
+        ];
+
+        // Windows picks the setup installer and SHA256SUMS.txt.
+        let (win_asset, win_sums) = super::select_asset_for(&full_release, "windows", "x86_64").unwrap();
+        assert_eq!(win_asset.name, "Aurora-Setup-1.0.0.exe");
+        assert_eq!(win_sums.unwrap().name, "SHA256SUMS.txt");
+
+        // Linux x86_64 picks the x86_64 AppImage and its matching .sha256 sidecar.
+        let (x64_asset, x64_sums) = super::select_asset_for(&full_release, "linux", "x86_64").unwrap();
+        assert_eq!(x64_asset.name, "Aurora-1.0.0-x86_64.AppImage");
+        assert_eq!(x64_sums.unwrap().name, "Aurora-1.0.0-x86_64.AppImage.sha256");
+
+        // Linux aarch64 picks the aarch64 AppImage and its matching .sha256 sidecar, never x86_64.
+        let (arm_asset, arm_sums) = super::select_asset_for(&full_release, "linux", "aarch64").unwrap();
+        assert_eq!(arm_asset.name, "Aurora-1.0.0-aarch64.AppImage");
+        assert_eq!(arm_sums.unwrap().name, "Aurora-1.0.0-aarch64.AppImage.sha256");
+
+        // Linux aarch64 falls back cleanly to tarball, arm64 deb, or aarch64 rpm when AppImage is absent.
+        let tarball_only = vec![
+            asset("Aurora-Linux-x86_64.tar.gz"),
+            asset("Aurora-Linux-aarch64.tar.gz"),
+            asset("Aurora-Linux-aarch64.tar.gz.sha256"),
+        ];
+        let (tb_asset, tb_sums) = super::select_asset_for(&tarball_only, "linux", "aarch64").unwrap();
+        assert_eq!(tb_asset.name, "Aurora-Linux-aarch64.tar.gz");
+        assert_eq!(tb_sums.unwrap().name, "Aurora-Linux-aarch64.tar.gz.sha256");
+
+        let deb_only = vec![asset("aurora_1.0.0_amd64.deb"), asset("aurora_1.0.0_arm64.deb")];
+        let (deb_asset, _) = super::select_asset_for(&deb_only, "linux", "aarch64").unwrap();
+        assert_eq!(deb_asset.name, "aurora_1.0.0_arm64.deb");
+
+        // An x86_64-only release does not match Linux aarch64.
+        let x64_only = vec![
+            asset("Aurora-Setup-1.0.0.exe"),
+            asset("Aurora-1.0.0-x86_64.AppImage"),
+            asset("Aurora-Linux-x86_64.tar.gz"),
+            asset("aurora_1.0.0_amd64.deb"),
+        ];
+        assert!(super::select_asset_for(&x64_only, "linux", "aarch64").is_none());
+
+        // Metadata-only or unsafe filenames are never selected.
+        let bad_arm = vec![
+            asset("Aurora-1.0.0-aarch64.AppImage.sha256"),
+            asset("Aurora-1.0.0-aarch64.AppImage.zsync"),
+            asset("../Aurora-1.0.0-aarch64.AppImage"),
+        ];
+        assert!(super::select_asset_for(&bad_arm, "linux", "aarch64").is_none());
     }
 }

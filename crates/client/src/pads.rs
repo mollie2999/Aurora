@@ -329,6 +329,10 @@ pub struct TouchpadFinger {
     pub click: bool,
     pub x: f32,
     pub y: f32,
+    /// Normalized analog touchpad pressure in `0.0..=1.0` (e.g. Steam Deck HIDAPI).
+    pub pressure: f32,
+    /// True when the controller reports continuous analog pressure rather than binary touch.
+    pub has_pressure: bool,
 }
 
 /// Normalized gamepad snapshot streamed to Aurora's launcher / Big Picture UI.
@@ -774,8 +778,9 @@ mod sdl_dyn {
         (buttons, misc, touchpad, paddles, sticks, triggers, motion)
     }
 
-    pub fn read_touchpads(sdl: &Sdl, gp: Gp, touchpad_btn: bool) -> [super::TouchpadFinger; 2] {
-        let mut out = [super::TouchpadFinger::default(); 2];
+    pub fn read_touchpads(sdl: &Sdl, gp: Gp, vendor: u16, touchpad_btn: bool) -> [super::TouchpadFinger; 2] {
+        let has_pressure = vendor == 0x28de;
+        let mut out = [super::TouchpadFinger { has_pressure, ..Default::default() }; 2];
         let (Some(n_pads), Some(n_fingers), Some(get_finger)) =
             (sdl.num_touchpads, sdl.num_touchpad_fingers, sdl.touchpad_finger)
         else {
@@ -790,6 +795,7 @@ mod sdl_dyn {
                     slot.down = true;
                     slot.x = x.clamp(0.0, 1.0);
                     slot.y = y.clamp(0.0, 1.0);
+                    slot.pressure = pressure.clamp(0.0, 1.0);
                     break;
                 }
             }
@@ -845,6 +851,83 @@ static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAUNCHER_SUB: OnceLock<Mutex<Option<std::sync::mpsc::Sender<LauncherPadFrame>>>> = OnceLock::new();
 static VPAD_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static VPAD_INCLUDE_XBOX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DESKTOP_CONTROLS_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DESKTOP_CONTROLS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Request whether Steam Deck hardware desktop controls ("lizard mode": trackpad mouse,
+/// trigger clicks, scroll) should be active when the Steam/Guide button is not held.
+///
+/// Aurora enables this in Desktop mode (outside Big Picture, outside running games, and
+/// while the on-screen keyboard overlay is closed) so Steam Deck users retain desktop
+/// mouse/keyboard bindings after exiting Big Picture.
+pub fn set_desktop_controls_mode(enabled: bool) {
+    DESKTOP_CONTROLS_REQUESTED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether desktop controls are currently active (either because Desktop mode
+/// requested them or because a controller's Steam/Guide button is currently held).
+pub fn desktop_controls_active() -> bool {
+    DESKTOP_CONTROLS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pure decision: should Steam Deck desktop controls ("lizard mode") be active right now?
+pub fn should_enable_desktop_controls(desktop_mode_requested: bool, guide_held: bool, game_active: bool) -> bool {
+    guide_held || (desktop_mode_requested && !game_active)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DesktopControlsTracker {
+    lizard_enabled: Option<bool>,
+    last_asserted: Option<std::time::Instant>,
+}
+
+impl DesktopControlsTracker {
+    /// Returns `Some(true)` to enable lizard mode, `Some(false)` to disable it, or `None`
+    /// when no HID report is needed this tick. Re-asserts every 1.5s while enabled so SDL3's
+    /// internal 4-second Steam Deck watchdog does not turn desktop controls back off.
+    pub(crate) fn update(&mut self, want_enabled: bool, now: std::time::Instant) -> Option<bool> {
+        let changed = self.lizard_enabled != Some(want_enabled);
+        let refresh = want_enabled
+            && self
+                .last_asserted
+                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(1500));
+        if changed || refresh {
+            self.lizard_enabled = Some(want_enabled);
+            self.last_asserted = Some(now);
+            Some(want_enabled)
+        } else {
+            None
+        }
+    }
+}
+
+/// While the Steam/Guide button is held, suppress gamepad inputs sent to a running game
+/// so the user can temporarily use desktop mouse/click bindings without stray game inputs.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn neutralize_state_for_guide(mut state: shm::State, guide_held: bool) -> shm::State {
+    if guide_held {
+        state.buttons = 0;
+        state.paddles = 0;
+        state.lx = 0;
+        state.ly = 0;
+        state.rx = 0;
+        state.ry = 0;
+        state.lt = 0;
+        state.rt = 0;
+    }
+    state
+}
+
+pub(crate) fn neutralize_vpad_for_guide(
+    state: crate::vpad::VirtualPadState,
+    guide_held: bool,
+) -> crate::vpad::VirtualPadState {
+    if guide_held {
+        crate::vpad::VirtualPadState::default()
+    } else {
+        state
+    }
+}
 
 fn snapshot_lock() -> &'static Mutex<DetectionSnapshot> {
     SNAPSHOT.get_or_init(|| Mutex::new(DetectionSnapshot::default()))
@@ -1356,7 +1439,8 @@ mod platform {
                 let ry_f = sticks[3] as f32 / 32767.0;
                 let lt_f = triggers[0].max(0) as f32 / 32767.0;
                 let rt_f = triggers[1].max(0) as f32 / 32767.0;
-                let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
+                let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, o.vendor, touchpad);
+                let guide_held = buttons & super::shm::GUIDE != 0;
                 launcher_pads.push(LauncherPadSample {
                     id: o.id,
                     buttons,
@@ -1423,7 +1507,7 @@ mod platform {
                     && super::should_publish_to_shm(o.family, o.has_hid_path, &cfg.families, real_xinput_count, &mut xbox_skipped);
                 if want_shm {
                     if let Some(s) = shared {
-                        let mut calibrated = cal.apply_to_state(raw_state);
+                        let mut calibrated = super::neutralize_state_for_guide(cal.apply_to_state(raw_state), guide_held);
                         calibrated.packet = o.last_shm.packet;
                         if calibrated != o.last_shm {
                             calibrated.packet = calibrated.packet.wrapping_add(1);
@@ -1460,15 +1544,18 @@ mod platform {
                     }
                     if let Some(vp) = o.vpad.as_mut() {
                         let calibrated = cal.apply_to_state(raw_state);
-                        let _ = vp.update(crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        });
+                        let _ = vp.update(super::neutralize_vpad_for_guide(
+                            crate::vpad::VirtualPadState {
+                                buttons: calibrated.buttons,
+                                lx: calibrated.lx,
+                                ly: calibrated.ly,
+                                rx: calibrated.rx,
+                                ry: calibrated.ry,
+                                lt: calibrated.lt,
+                                rt: calibrated.rt,
+                            },
+                            guide_held,
+                        ));
                         if let Some((low, high)) = vp.poll_rumble() {
                             if cal.rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
@@ -1522,6 +1609,13 @@ mod platform {
                 true
             });
 
+            let any_guide = launcher_pads.iter().any(|p| p.buttons & shm::GUIDE != 0);
+            let want_desktop = super::should_enable_desktop_controls(
+                super::DESKTOP_CONTROLS_REQUESTED.load(Ordering::Relaxed),
+                any_guide,
+                game_active || virtual_on,
+            );
+            super::DESKTOP_CONTROLS_ACTIVE.store(want_desktop, Ordering::Relaxed);
             super::dispatch_sdl_haptic(sdl, pads.iter().map(|pad| (pad.gp, pad.vendor)));
             publish_summary(summary);
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
@@ -1844,16 +1938,22 @@ mod platform {
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher: Option<LauncherPadFrame> = None;
         let mut scanned: Option<Instant> = None;
+        let mut desktop_tracker = super::DesktopControlsTracker::default();
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
+                    let had_deck = pads.iter().any(|o| o.vendor == 0x28de);
                     for o in pads.drain(..) {
                         drop(o.vpad);
                         unsafe { (sdl.close)(o.gp) };
                     }
                     unsafe { (sdl.quit_subsystem)(init_flags) };
+                    #[cfg(target_os = "linux")]
+                    if had_deck {
+                        hidraw_set_lizard_mode(true);
+                    }
                     *running = false;
                     return;
                 }
@@ -1960,7 +2060,8 @@ mod platform {
                 let ry_f = (sticks[3] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let lt_f = (triggers[0].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let rt_f = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
-                let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
+                let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, o.vendor, touchpad);
+                let guide_held = buttons & super::shm::GUIDE != 0;
                 launcher_pads.push(LauncherPadSample {
                     id: o.id,
                     buttons,
@@ -2022,15 +2123,18 @@ mod platform {
                             ..Default::default()
                         };
                         let calibrated = cal.apply_to_state(raw_state);
-                        let _ = vp.update(crate::vpad::VirtualPadState {
-                            buttons: calibrated.buttons,
-                            lx: calibrated.lx,
-                            ly: calibrated.ly,
-                            rx: calibrated.rx,
-                            ry: calibrated.ry,
-                            lt: calibrated.lt,
-                            rt: calibrated.rt,
-                        });
+                        let _ = vp.update(super::neutralize_vpad_for_guide(
+                            crate::vpad::VirtualPadState {
+                                buttons: calibrated.buttons,
+                                lx: calibrated.lx,
+                                ly: calibrated.ly,
+                                rx: calibrated.rx,
+                                ry: calibrated.ry,
+                                lt: calibrated.lt,
+                                rt: calibrated.rt,
+                            },
+                            guide_held,
+                        ));
                         if let Some((low, high)) = vp.poll_rumble() {
                             if cal.rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
@@ -2090,6 +2194,19 @@ mod platform {
                 }
                 true
             });
+            let any_guide = launcher_pads.iter().any(|p| p.buttons & super::shm::GUIDE != 0);
+            let want_desktop = super::should_enable_desktop_controls(
+                super::DESKTOP_CONTROLS_REQUESTED.load(Ordering::Relaxed),
+                any_guide,
+                virtual_on,
+            );
+            super::DESKTOP_CONTROLS_ACTIVE.store(want_desktop, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if pads.iter().any(|p| p.vendor == 0x28de)
+                && let Some(enable) = desktop_tracker.update(want_desktop, Instant::now())
+            {
+                hidraw_set_lizard_mode(enable);
+            }
             super::dispatch_sdl_haptic(sdl, pads.iter().map(|pad| (pad.gp, pad.vendor)));
             publish_summary(summary);
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
@@ -2451,6 +2568,32 @@ mod platform {
     }
 
     #[cfg(target_os = "linux")]
+    fn hidraw_send_deck_reports(reports: &mut [[u8; 65]]) {
+        let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return };
+        let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
+        for node in nodes.flatten() {
+            let Ok(info) = std::fs::read_to_string(node.path().join("device/uevent")) else { continue };
+            if !info.lines().filter_map(|line| line.strip_prefix("HID_ID=")).any(|id| {
+                matches!(id.split_once(':').map(|(_, ids)| ids), Some("000028DE:00001205" | "000028DE:00001206"))
+            }) {
+                continue;
+            }
+            let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
+                .open(Path::new("/dev").join(node.file_name())) else { continue };
+            let mut ok = true;
+            for report in reports.iter_mut() {
+                if unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) } < 0 {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn hidraw_haptic(side: super::HapticSide, kind: super::TouchpadHaptic) {
         use super::{HapticSide, TouchpadHaptic};
 
@@ -2468,20 +2611,31 @@ mod platform {
             TouchpadHaptic::PressClick => 0,
             TouchpadHaptic::LongPress => 4,
         };
-        let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return };
-        for node in nodes.flatten() {
-            let Ok(info) = std::fs::read_to_string(node.path().join("device/uevent")) else { continue };
-            if !info.lines().filter_map(|line| line.strip_prefix("HID_ID=")).any(|id| {
-                matches!(id.split_once(':').map(|(_, ids)| ids), Some("000028DE:00001205" | "000028DE:00001206"))
-            }) {
-                continue;
-            }
-            let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
-                .open(Path::new("/dev").join(node.file_name())) else { continue };
-            let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
-            if unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) } >= 0 {
-                return;
-            }
+        hidraw_send_deck_reports(std::slice::from_mut(&mut report));
+    }
+
+    /// Toggle Steam Deck hardware "lizard mode" (desktop trackpad mouse, trigger clicks,
+    /// scroll, and arrow/enter/escape bindings) via hidraw feature reports.
+    #[cfg(target_os = "linux")]
+    pub(super) fn hidraw_set_lizard_mode(enable: bool) {
+        if enable {
+            let mut load_defaults = [0u8; 65];
+            load_defaults[1] = 0x8e; // ID_LOAD_DEFAULT_SETTINGS
+            let mut default_mappings = [0u8; 65];
+            default_mappings[1] = 0x85; // ID_SET_DEFAULT_DIGITAL_MAPPINGS
+            hidraw_send_deck_reports(&mut [load_defaults, default_mappings]);
+        } else {
+            let mut clear_mappings = [0u8; 65];
+            clear_mappings[1] = 0x81; // ID_CLEAR_DIGITAL_MAPPINGS
+            let mut disable_trackpads = [0u8; 65];
+            disable_trackpads[1..15].copy_from_slice(&[
+                0x87, 12, // ID_SET_SETTINGS_VALUES, 4 registers * 3 bytes
+                0x07, 0x07, 0x00, // SETTING_LEFT_TRACKPAD_MODE = TRACKPAD_NONE
+                0x08, 0x07, 0x00, // SETTING_RIGHT_TRACKPAD_MODE = TRACKPAD_NONE
+                0x18, 0x00, 0x00, // SETTING_SMOOTH_ABSOLUTE_MOUSE = 0
+                0x30, 0x00, 0x00, // SETTING_GYRO_MODE = 0
+            ]);
+            hidraw_send_deck_reports(&mut [clear_mappings, disable_trackpads]);
         }
     }
 
@@ -2489,6 +2643,7 @@ mod platform {
         let mut nodes: Vec<(SysfsPad, OpenNode)> = Vec::new();
         let mut scanned: Option<Instant> = None;
         let mut last_launcher: Option<LauncherPadFrame> = None;
+        let mut desktop_tracker = super::DesktopControlsTracker::default();
         loop {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -2605,6 +2760,19 @@ mod platform {
                         live,
                     });
                 }
+            }
+            let any_guide = launcher_pads.iter().any(|p| p.buttons & super::shm::GUIDE != 0);
+            let want_desktop = super::should_enable_desktop_controls(
+                super::DESKTOP_CONTROLS_REQUESTED.load(Ordering::Relaxed),
+                any_guide,
+                vpad_active(),
+            );
+            super::DESKTOP_CONTROLS_ACTIVE.store(want_desktop, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if nodes.iter().any(|(pad, _)| pad.vendor_id == 0x28de)
+                && let Some(enable) = desktop_tracker.update(want_desktop, Instant::now())
+            {
+                hidraw_set_lizard_mode(enable);
             }
             #[cfg(target_os = "linux")]
             if let Some((side, kind)) = super::next_haptic() {
@@ -2936,5 +3104,66 @@ mod tests {
         platform::apply_evdev_event(&bounds, &mut generic, false, 0x03, 0x02, 255);
         assert_eq!(generic.buttons & 0x0004, 0x0004);
         assert!((generic.lt - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn desktop_controls_mode_and_guide_chord_override_transitions() {
+        // In Big Picture (desktop_mode_requested=false), desktop controls stay off until Guide is held.
+        assert!(!should_enable_desktop_controls(false, false, false));
+        assert!(should_enable_desktop_controls(false, true, false));
+
+        // In a running game, desktop controls stay off unless Guide is held.
+        assert!(!should_enable_desktop_controls(true, false, true));
+        assert!(should_enable_desktop_controls(true, true, true));
+
+        // In Desktop mode outside games, desktop controls stay enabled.
+        assert!(should_enable_desktop_controls(true, false, false));
+
+        // Tracker emits on transitions and periodically refreshes while enabled to beat SDL3 watchdog.
+        let mut tracker = DesktopControlsTracker::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(tracker.update(false, t0), Some(false));
+        assert_eq!(tracker.update(false, t0 + std::time::Duration::from_secs(5)), None);
+        assert_eq!(tracker.update(true, t0 + std::time::Duration::from_secs(6)), Some(true));
+        assert_eq!(tracker.update(true, t0 + std::time::Duration::from_millis(6500)), None);
+        assert_eq!(tracker.update(true, t0 + std::time::Duration::from_millis(7600)), Some(true));
+        assert_eq!(tracker.update(false, t0 + std::time::Duration::from_millis(7700)), Some(false));
+    }
+
+    #[test]
+    fn guide_hold_neutralizes_game_and_virtual_pad_outputs() {
+        let active_shm = shm::State {
+            packet: 7,
+            buttons: 0x1000 | shm::GUIDE,
+            paddles: 0x03,
+            lx: 12000,
+            ly: -8000,
+            rx: 5000,
+            ry: -4000,
+            lt: 200,
+            rt: 255,
+            family: shm::SLOT_FAMILY_GENERIC,
+            device_id: 42,
+            ..Default::default()
+        };
+        let suppressed = neutralize_state_for_guide(active_shm, true);
+        assert_eq!(suppressed.buttons, 0);
+        assert_eq!(suppressed.paddles, 0);
+        assert_eq!((suppressed.lx, suppressed.ly, suppressed.rx, suppressed.ry), (0, 0, 0, 0));
+        assert_eq!((suppressed.lt, suppressed.rt), (0, 0));
+        assert_eq!((suppressed.packet, suppressed.device_id), (7, 42));
+        assert_eq!(neutralize_state_for_guide(active_shm, false), active_shm);
+
+        let vpad = crate::vpad::VirtualPadState {
+            buttons: 0x1000,
+            lx: 10000,
+            ly: -10000,
+            rx: 5000,
+            ry: -5000,
+            lt: 128,
+            rt: 255,
+        };
+        assert_eq!(neutralize_vpad_for_guide(vpad, true), crate::vpad::VirtualPadState::default());
+        assert_eq!(neutralize_vpad_for_guide(vpad, false), vpad);
     }
 }

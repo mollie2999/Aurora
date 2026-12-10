@@ -210,6 +210,29 @@ impl HeldDirections {
         }
         self.prev_misc = sample.misc;
 
+        // While the Steam / Guide button is held, gamepad navigation is switched off
+        // into temporary desktop controls (mouse/clicks via lizard mode). Only explicit
+        // Steam chords (Guide+A QuickAccess, Guide+X ToggleOsk) fire; any other pad
+        // activity marks the hold as chorded so releasing Steam does not open the menu.
+        if self.guide_down {
+            let dpad_any = sample.buttons & (BTN_DPAD_UP | BTN_DPAD_DOWN | BTN_DPAD_LEFT | BTN_DPAD_RIGHT) != 0;
+            let stick_any = sample.lx.abs() > 0.35
+                || sample.ly.abs() > 0.35
+                || sample.rx.abs() > 0.35
+                || sample.ry.abs() > 0.35;
+            let trigger_any = sample.lt > TRIGGER_PRESS_THRESHOLD || sample.rt > TRIGGER_PRESS_THRESHOLD;
+            let touchpad_any = sample.touchpads.iter().any(|t| t.down || t.click);
+            if dpad_any || stick_any || trigger_any || touchpad_any {
+                self.guide_chorded = true;
+            }
+            self.dpad = [false; 4];
+            self.stick = [false; 4];
+            self.scroll_dir = 0;
+            self.lt_down = false;
+            self.rt_down = false;
+            return;
+        }
+
         // D-pad.
         self.dpad[0] = sample.buttons & BTN_DPAD_UP != 0;
         self.dpad[1] = sample.buttons & BTN_DPAD_DOWN != 0;
@@ -273,6 +296,10 @@ impl HeldDirections {
                 }
                 return None;
             }
+            if pressed {
+                self.guide_chorded = true;
+            }
+            return None;
         }
         pressed.then(|| button_press(bit, swap)).flatten()
     }
@@ -368,12 +395,17 @@ fn read_pads(frames: mpsc::Receiver<LauncherPadFrame>, tx: mpsc::Sender<PadEvent
                             return;
                         }
                     }
-                    let touchpads = frame
-                        .pads
-                        .iter()
-                        .find(|p| p.touchpads.iter().any(|t| t.down || t.click))
-                        .map(|p| p.touchpads)
-                        .unwrap_or_default();
+                    let any_guide = frame.pads.iter().any(|p| p.buttons & BTN_GUIDE != 0);
+                    let touchpads = if any_guide {
+                        [client::TouchpadFinger::default(); 2]
+                    } else {
+                        frame
+                            .pads
+                            .iter()
+                            .find(|p| p.touchpads.iter().any(|t| t.down || t.click))
+                            .map(|p| p.touchpads)
+                            .unwrap_or_default()
+                    };
                     if touchpads != last_touchpads {
                         last_touchpads = touchpads;
                         if !send(PadEvent::Touchpads(touchpads)) {
@@ -602,6 +634,39 @@ mod tests {
         let held = HashMap::new();
         let now = Instant::now();
         assert_eq!(next_poll_timeout(&held, now), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn holding_guide_suppresses_gamepad_navigation_and_cancels_menu_after_desktop_use() {
+        SWAP_AB.store(false, Ordering::Relaxed);
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+        let now = Instant::now();
+        let (first, repeat) = repeat_times(1);
+
+        // Hold Guide + move stick, press D-pad, pull RT, press B, touch right trackpad.
+        held.update_sample(
+            &client::LauncherPadSample {
+                id: 1,
+                buttons: BTN_GUIDE | BTN_DPAD_RIGHT | BTN_B,
+                lx: 0.9,
+                ry: -0.9,
+                rt: 0.8,
+                touchpads: [
+                    Default::default(),
+                    client::TouchpadFinger { down: true, x: 0.5, y: 0.5, ..Default::default() },
+                ],
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert!(out.is_empty(), "gamepad buttons/triggers must be suppressed while Guide is held");
+        assert!(held.due(now, first, repeat).next().is_none(), "D-pad/stick must be suppressed while Guide is held");
+        assert_eq!(held.due_scroll(now), None, "right stick scroll must be suppressed while Guide is held");
+
+        // Releasing Guide after using desktop trackpad/RT must NOT open the Steam menu.
+        held.update_sample(&client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() }, &mut out);
+        assert!(out.is_empty(), "releasing Guide after chorded desktop use should not emit Press::Guide");
     }
 }
 

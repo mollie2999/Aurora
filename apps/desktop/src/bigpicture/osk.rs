@@ -18,6 +18,35 @@ const KEYS_RU_SHIFT: [&str; 4] = ["!\"№;%:?*()_", "ЙЦУКЕНГШЩЗХ", "�
 const KEYS_SYM: [&str; 4] = ["!@#$%^&*()", "-_=+[]{};:", "/?,.<>'\"~`", "|\\€£¥°•·+*"];
 
 const LONG_PRESS_SECS: f64 = 0.38;
+/// Steam Deck touchpad analog pressure threshold for a normal key tap (soft press, ~16% of full range).
+const PRESSURE_TAP_ON: f32 = 0.16;
+/// Hysteresis release threshold so light finger wobble does not double-tap.
+const PRESSURE_TAP_OFF: f32 = 0.10;
+/// Harder touchpad pressure threshold to immediately trigger a key's secondary/special symbol.
+const PRESSURE_HARD_ON: f32 = 0.55;
+
+/// Active input source driving the OSK, used to hide D-pad focus selection during touchpad typing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OskInputSource {
+    #[default]
+    Dpad,
+    Touchpad,
+}
+
+fn resolve_pad_pressed(finger: client::TouchpadFinger, was_pressed: bool) -> bool {
+    if finger.click {
+        return true;
+    }
+    if finger.down && finger.has_pressure {
+        let threshold = if was_pressed { PRESSURE_TAP_OFF } else { PRESSURE_TAP_ON };
+        return finger.pressure >= threshold;
+    }
+    false
+}
+
+fn is_hard_press(finger: client::TouchpadFinger) -> bool {
+    finger.down && finger.has_pressure && finger.pressure >= PRESSURE_HARD_ON
+}
 
 #[derive(Clone, Copy)]
 struct HoldState {
@@ -44,7 +73,9 @@ pub struct OskState {
     pub selected_all: bool,
     active_target: Option<Id>,
     pub focus: Focus,
+    pub input_source: OskInputSource,
     touchpads: [client::TouchpadFinger; 2],
+    pad_pressed: [bool; 2],
     pad_clicks: Vec<(usize, client::TouchpadFinger)>,
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
@@ -74,7 +105,9 @@ impl Default for OskState {
             selected_all: false,
             active_target: None,
             focus: Focus::default(),
+            input_source: OskInputSource::Dpad,
             touchpads: [client::TouchpadFinger::default(); 2],
+            pad_pressed: [false; 2],
             pad_clicks: Vec::new(),
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
@@ -145,10 +178,20 @@ impl OskState {
         }
     }
 
+    /// Whether the D-pad/stick key focus highlight should be rendered.
+    /// Hidden while the user is typing with touchpads so stale D-pad selection is not distracting.
+    pub fn show_dpad_selection(&self) -> bool {
+        self.input_source == OskInputSource::Dpad
+    }
+
     pub fn update_touchpads(&mut self, pads: [client::TouchpadFinger; 2], accept_clicks: bool) {
         if accept_clicks {
+            if pads.iter().any(|finger| finger.down || finger.click) {
+                self.input_source = OskInputSource::Touchpad;
+            }
             for (index, &finger) in pads.iter().enumerate() {
-                if finger.click && !self.touchpads[index].click {
+                let pressed = resolve_pad_pressed(finger, self.pad_pressed[index]);
+                if pressed && !self.pad_pressed[index] {
                     self.pad_clicks.push((index, finger));
                     let side = if index == 0 {
                         client::HapticSide::Left
@@ -157,11 +200,13 @@ impl OskState {
                     };
                     client::trigger_touchpad_haptic(side, client::TouchpadHaptic::PressClick);
                 }
+                self.pad_pressed[index] = pressed;
             }
         } else {
             self.pad_clicks.clear();
             self.pad_holds = [None; 2];
             self.last_hovered_key = [None; 2];
+            self.pad_pressed = [false; 2];
         }
         self.touchpads = pads;
     }
@@ -178,6 +223,8 @@ impl OskState {
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
         self.focus.current = None;
+        self.input_source = OskInputSource::Dpad;
+        self.pad_pressed = [false; 2];
         self.pad_clicks.clear();
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
@@ -963,6 +1010,9 @@ fn draw_panel(
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
     panel_ui.set_clip_rect(panel.intersect(screen));
+    if input.dir.is_some() || input.confirm {
+        state.input_source = OskInputSource::Dpad;
+    }
     state.focus.begin(&panel_ui, input.dir, input.confirm);
 
     let mut caps: Vec<RenderedCap> = Vec::with_capacity(80);
@@ -1225,8 +1275,9 @@ fn draw_panel(
                     StrokeKind::Outside,
                 );
             }
-            let radius = (15.0 * s).clamp(11.0, 22.0) * if finger.click { 0.85 } else { 1.0 };
-            let reticle_fill = if finger.click { t.accent.gamma_multiply(0.45) } else { t.accent.gamma_multiply(0.20) };
+            let pressed = state.pad_pressed[idx];
+            let radius = (15.0 * s).clamp(11.0, 22.0) * if pressed { 0.85 } else { 1.0 };
+            let reticle_fill = if pressed { t.accent.gamma_multiply(0.45) } else { t.accent.gamma_multiply(0.20) };
             tp_paint.circle_filled(pos, radius, reticle_fill);
             tp_paint.circle_stroke(pos, radius, Stroke::new((2.0 * s).max(1.4), Color32::from_white_alpha(220)));
             tp_paint.text(
@@ -1315,12 +1366,12 @@ fn draw_panel(
         }
     }
 
-    // Dual-trackpad rising clicks & long-press holds.
+    // Dual-trackpad rising clicks & long-press / hard-press holds.
     for (index, finger) in state.pad_clicks.drain(..) {
         let pos = project_trackpad_pos(keys_rect, index, finger.x, finger.y);
         if screen.contains(pos) && let Some(cap) = find_key_at(&caps, pos) {
             state.focus.current = Some(cap.id);
-            if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
+            if let Some(sec) = cap.secondary_op && state.pad_pressed[index] {
                 // If an earlier hold was still pending, commit its primary before starting the new hold.
                 if let Some(prev) = state.pad_holds[index].take() && !prev.long_fired {
                     operations.push((prev.id, prev.primary));
@@ -1340,9 +1391,10 @@ fn draw_panel(
     }
     for idx in 0..2usize {
         if let Some(mut hold) = state.pad_holds[idx] {
-            if state.touchpads[idx].click {
+            if state.pad_pressed[idx] {
                 let elapsed = now - hold.started_at;
-                if !hold.long_fired && elapsed >= LONG_PRESS_SECS {
+                let hard = is_hard_press(state.touchpads[idx]);
+                if !hold.long_fired && (elapsed >= LONG_PRESS_SECS || hard) {
                     hold.long_fired = true;
                     operations.push((hold.id, hold.secondary));
                     let side = if idx == 0 {
@@ -1365,12 +1417,22 @@ fn draw_panel(
     }
 
     // Paint floating secondary-symbol preview pill above any key currently being long-pressed.
-    let active_holds = [state.pad_holds[0], state.pad_holds[1], state.pointer_hold, state.confirm_hold];
-    for hold in active_holds.into_iter().flatten() {
+    let active_holds = [
+        (state.pad_holds[0], Some(state.touchpads[0])),
+        (state.pad_holds[1], Some(state.touchpads[1])),
+        (state.pointer_hold, None),
+        (state.confirm_hold, None),
+    ];
+    for (hold, pad_finger) in active_holds.into_iter().filter_map(|(h, f)| h.map(|hold| (hold, f))) {
         if let Some(cap) = caps.iter().find(|c| c.id == hold.id)
             && let Some(sec_label) = cap.secondary_label.as_deref()
         {
-            let progress = ((now - hold.started_at) / LONG_PRESS_SECS).clamp(0.0, 1.0) as f32;
+            let time_progress = ((now - hold.started_at) / LONG_PRESS_SECS).clamp(0.0, 1.0) as f32;
+            let pressure_progress = pad_finger
+                .filter(|f| f.has_pressure && f.down)
+                .map(|f| ((f.pressure - PRESSURE_TAP_ON) / (PRESSURE_HARD_ON - PRESSURE_TAP_ON)).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let progress = time_progress.max(pressure_progress);
             let pill_w = (cap.rect.width().max(38.0 * s)).min(74.0 * s);
             let pill_h = (34.0 * s).clamp(24.0, 44.0);
             let pill = Rect::from_center_size(
@@ -1403,7 +1465,9 @@ fn draw_panel(
     }
 
     state.focus.end(&[home_id], home_id);
-    state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
+    if state.show_dpad_selection() {
+        state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
+    }
 
     let mut actions: Vec<_> = shortcut.into_iter().collect();
     for (id, op) in operations {
@@ -1520,6 +1584,9 @@ fn paint_key_cap(
     now: f64,
 ) -> (bool, bool) {
     let hit = state.focus.item(ui, id, rect, clip.intersect(ui.clip_rect()), Place::Page);
+    let show_focus = state.show_dpad_selection();
+    let focused = hit.focused && show_focus;
+    let glow = if show_focus { hit.glow } else { 0.0 };
     let ptr_down = ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
     if hit.activated {
         state.key_pop = Some((id, now));
@@ -1533,7 +1600,7 @@ fn paint_key_cap(
     if pop.is_some() {
         ui.ctx().request_repaint();
     }
-    let shown = paint::grow(rect, 1.0 + 0.03 * hit.glow - bump);
+    let shown = paint::grow(rect, 1.0 + 0.03 * glow - bump);
     let radius = (8.0 * s).clamp(5.0, 12.0);
     let base = match style {
         CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
@@ -1543,18 +1610,18 @@ fn paint_key_cap(
         CapStyle::Accent => t.accent,
     };
     let fill = if matches!(style, CapStyle::Accent) {
-        w::mix(base, Color32::WHITE, hit.glow * 0.22)
-    } else if hit.focused {
+        w::mix(base, Color32::WHITE, glow * 0.22)
+    } else if focused {
         w::mix(base, Color32::WHITE, 0.16)
     } else {
-        w::mix(base, t.accent, hit.glow * 0.25)
+        w::mix(base, t.accent, glow * 0.25)
     };
     let p = ui.painter();
     p.rect_filled(shown, paint::radius(radius), fill);
     let border_col = match style {
         CapStyle::Accent => Color32::TRANSPARENT,
         CapStyle::ActiveModifier => t.accent,
-        _ => Color32::from_white_alpha(if hit.focused { 90 } else { 24 }),
+        _ => Color32::from_white_alpha(if focused { 90 } else { 24 }),
     };
     if border_col != Color32::TRANSPARENT {
         p.rect_stroke(shown, paint::radius(radius), Stroke::new(1.0, border_col), StrokeKind::Inside);
@@ -1562,7 +1629,7 @@ fn paint_key_cap(
 
     let text_col = if matches!(style, CapStyle::Accent) {
         t.on_accent
-    } else if hit.focused && matches!(style, CapStyle::Char) {
+    } else if focused && matches!(style, CapStyle::Char) {
         Color32::WHITE
     } else {
         t.text
@@ -1605,7 +1672,7 @@ fn paint_key_cap(
         p.text(br.center(), Align2::CENTER_CENTER, b, w::font_bold((11.0 * s).clamp(9.0, 14.0)), Color32::from_white_alpha(230));
     }
 
-    if hit.focused {
+    if focused {
         state.focus.ring_around_clipped(shown, radius, clip);
     }
     (hit.activated, ptr_down)
@@ -1824,7 +1891,7 @@ mod tests {
             assert_eq!(actions, [OverlayAction::Backspace]);
         }).textures_delta.clear();
 
-        let contact = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false };
+        let contact = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false, ..Default::default() };
         let clicked = client::TouchpadFinger { click: true, ..contact };
         state.update_touchpads([contact; 2], true);
         state.update_touchpads([clicked; 2], true);
@@ -1858,7 +1925,7 @@ mod tests {
         }).textures_delta.clear();
 
         // Touch and hold left pad near top-left ('1' / '!' key in Row 0).
-        let contact = client::TouchpadFinger { down: true, x: 0.16, y: 0.08, click: false };
+        let contact = client::TouchpadFinger { down: true, x: 0.16, y: 0.08, click: false, ..Default::default() };
         let clicked = client::TouchpadFinger { click: true, ..contact };
         state.update_touchpads([contact, Default::default()], true);
         state.update_touchpads([clicked, Default::default()], true);
@@ -1911,5 +1978,92 @@ mod tests {
         });
         assert_eq!(take_physical_tab(&ctx), -1);
         assert!(ctx.input(|i| i.events.is_empty()));
+    }
+
+    #[test]
+    fn steam_deck_pressure_taps_softly_and_hard_press_emits_secondary() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
+        let mut state = OskState::default();
+
+        // Settle slide-in.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.0, "Search", OskInput::default()).is_empty());
+        }).textures_delta.clear();
+
+        // Light resting touch on '1'/'!' does NOT trigger a tap.
+        let rest = client::TouchpadFinger { down: true, x: 0.16, y: 0.08, click: false, pressure: 0.05, has_pressure: true };
+        state.update_touchpads([rest, Default::default()], true);
+        assert!(!state.pad_pressed[0]);
+
+        // Soft press (>= PRESSURE_TAP_ON) starts hold without requiring full hardware click.
+        let soft = client::TouchpadFinger { pressure: 0.20, ..rest };
+        state.update_touchpads([soft, Default::default()], true);
+        assert!(state.pad_pressed[0]);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.2, "Search", OskInput::default()).is_empty());
+        }).textures_delta.clear();
+
+        // Hysteresis: slight wobble above PRESSURE_TAP_OFF stays pressed.
+        let wobble = client::TouchpadFinger { pressure: 0.12, ..rest };
+        state.update_touchpads([wobble, Default::default()], true);
+        assert!(state.pad_pressed[0]);
+
+        // Releasing below PRESSURE_TAP_OFF commits primary ('1').
+        state.update_touchpads([rest, Default::default()], true);
+        assert!(!state.pad_pressed[0]);
+        let mut primary_actions = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            primary_actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.25, "Search", OskInput::default());
+        }).textures_delta.clear();
+        assert_eq!(primary_actions, [OverlayAction::Char('1')]);
+
+        // Pressing harder (>= PRESSURE_HARD_ON) immediately emits secondary ('!') without waiting for LONG_PRESS_SECS.
+        state.update_touchpads([soft, Default::default()], true);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.3, "Search", OskInput::default()).is_empty());
+        }).textures_delta.clear();
+        let hard = client::TouchpadFinger { pressure: 0.60, ..rest };
+        state.update_touchpads([hard, Default::default()], true);
+        let mut hard_actions = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            hard_actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.32, "Search", OskInput::default());
+        }).textures_delta.clear();
+        assert_eq!(hard_actions, [OverlayAction::Char('!')]);
+
+        // Non-pressure pads (e.g. DualSense reporting pressure=1.0 on touch) must NOT false-click on touch.
+        let ds_touch = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false, pressure: 1.0, has_pressure: false };
+        assert!(!resolve_pad_pressed(ds_touch, false));
+        assert!(resolve_pad_pressed(client::TouchpadFinger { click: true, ..ds_touch }, false));
+    }
+
+    #[test]
+    fn dpad_selection_hides_during_touchpad_input_and_restores_on_dpad() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
+        let mut state = OskState::default();
+        assert!(state.show_dpad_selection());
+
+        // Touching a trackpad hides the D-pad focus highlight.
+        let contact = client::TouchpadFinger { down: true, x: 0.4, y: 0.4, click: false, pressure: 0.05, has_pressure: true };
+        state.update_touchpads([contact, Default::default()], true);
+        assert_eq!(state.input_source, OskInputSource::Touchpad);
+        assert!(!state.show_dpad_selection());
+
+        // Lifting the finger keeps D-pad selection hidden so typing does not flicker.
+        state.update_touchpads([Default::default(); 2], true);
+        assert!(!state.show_dpad_selection());
+
+        // Moving with D-pad restores D-pad focus selection.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(
+                &mut state, ui, &theme, 0.72, screen, 1.0, "Search",
+                OskInput { dir: Some(Dir::Right), ..Default::default() },
+            );
+        }).textures_delta.clear();
+        assert_eq!(state.input_source, OskInputSource::Dpad);
+        assert!(state.show_dpad_selection());
     }
 }

@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
-# Package the prebuilt x86_64 release archive. Run on an x86_64 host
-# with Flatpak and org.freedesktop.Platform//25.08 installed.
+# Package a prebuilt Linux release archive (x86_64 or aarch64). Run on a matching
+# host with Flatpak and org.freedesktop.Platform//25.08 installed.
 set -euo pipefail
 
 if [[ $# != 2 ]]; then
     echo "Usage: $0 LINUX_RELEASE_ARCHIVE OUTPUT.flatpak" >&2
     exit 2
 fi
+
+arch=${FLATPAK_ARCH:-$(uname -m)}
+case "$arch" in
+    x86_64|aarch64) ;;
+    arm64) arch=aarch64 ;;
+    *)
+        echo "Unsupported Flatpak architecture: $arch (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+esac
 
 id=io.github.mollie2999.Aurora
 platform=org.freedesktop.Platform
@@ -17,10 +27,10 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 tar -xzf "$1" -C "$work"
-src="$work/Aurora-Linux-x86_64"
+src="$work/Aurora-Linux-${arch}"
 build="$work/build"
 # The platform doubles as the SDK here because the payload is prebuilt.
-flatpak build-init --arch=x86_64 "$build" "$id" "$platform" "$platform" "$branch"
+flatpak build-init --arch="$arch" "$build" "$id" "$platform" "$platform" "$branch"
 install -Dm755 "$src/aurora" "$build/files/bin/aurora"
 install -Dm755 "$src/steamhost" "$build/files/bin/steamhost"
 install -Dm755 "$src/libVkLayer_aurora_overlay.so" "$build/files/bin/libVkLayer_aurora_overlay.so"
@@ -52,5 +62,5 @@ fi
 flatpak build-finish --command=aurora \
     --share=network --share=ipc "${devices[@]}" \
     --socket=wayland --socket=fallback-x11 --socket=pulseaudio "$build"
-flatpak build-export --arch=x86_64 "$work/repo" "$build"
-flatpak build-bundle --arch=x86_64 --runtime-repo="$runtime_repo" "$work/repo" "$2" "$id"
+flatpak build-export --arch="$arch" "$work/repo" "$build"
+flatpak build-bundle --arch="$arch" --runtime-repo="$runtime_repo" "$work/repo" "$2" "$id"

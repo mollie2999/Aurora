@@ -228,8 +228,9 @@ impl HeldDirections {
             self.dpad = [false; 4];
             self.stick = [false; 4];
             self.scroll_dir = 0;
-            self.lt_down = false;
-            self.rt_down = false;
+            // Keep a held trigger latched, or it would press LT/RT when Guide is let go first.
+            self.lt_down = sample.lt > TRIGGER_RELEASE_THRESHOLD;
+            self.rt_down = sample.rt > TRIGGER_RELEASE_THRESHOLD;
             return;
         }
 
@@ -664,7 +665,10 @@ mod tests {
         assert!(held.due(now, first, repeat).next().is_none(), "D-pad/stick must be suppressed while Guide is held");
         assert_eq!(held.due_scroll(now), None, "right stick scroll must be suppressed while Guide is held");
 
-        // Releasing Guide after using desktop trackpad/RT must NOT open the Steam menu.
+        // Releasing Guide after using desktop trackpad/RT must NOT open the Steam menu,
+        // nor press RT when it is let go after Guide.
+        held.update_sample(&client::LauncherPadSample { id: 1, buttons: 0, rt: 0.8, ..Default::default() }, &mut out);
+        assert!(out.is_empty(), "a trigger held through the Guide release is not a new press");
         held.update_sample(&client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() }, &mut out);
         assert!(out.is_empty(), "releasing Guide after chorded desktop use should not emit Press::Guide");
     }

@@ -15,6 +15,8 @@ use ui::{Theme, icons, widgets as w};
 pub enum PropTab {
     #[default]
     General,
+    #[cfg(not(windows))]
+    Compatibility,
     Updates,
     Files,
     Betas,
@@ -25,8 +27,10 @@ pub enum PropTab {
     Customization,
 }
 
-const TABS: [(PropTab, &str); 9] = [
+const TABS: &[(PropTab, &str)] = &[
     (PropTab::General, "General"),
+    #[cfg(not(windows))]
+    (PropTab::Compatibility, "Compatibility"),
     (PropTab::Updates, "Updates"),
     (PropTab::Files, "Installed files"),
     (PropTab::Betas, "Versions & betas"),
@@ -244,6 +248,35 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
+/// Big Picture saves "Native" or "Default Proton" even when that is what runs
+/// without a choice; here both count as no choice. `native` is
+/// [`client::native_build`]'s answer.
+#[cfg(not(windows))]
+fn is_default_choice(saved: &str, native: Option<(bool, bool)>) -> bool {
+    match native {
+        Some((true, _)) => saved == client::NATIVE,
+        Some((false, windows)) => windows && saved == client::DEFAULT_PROTON,
+        None => false,
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod compatibility_tests {
+    use super::is_default_choice;
+
+    #[test]
+    fn choices_saved_by_big_picture_match_the_default_row() {
+        assert!(is_default_choice(client::NATIVE, Some((true, true))));
+        assert!(is_default_choice(client::NATIVE, Some((true, false))));
+        assert!(is_default_choice(client::DEFAULT_PROTON, Some((false, true))));
+        // Real overrides stay.
+        assert!(!is_default_choice(client::DEFAULT_PROTON, Some((true, true))));
+        assert!(!is_default_choice(client::NATIVE, Some((false, true))));
+        assert!(!is_default_choice("proton_10", Some((true, true))));
+        assert!(!is_default_choice(client::NATIVE, None));
+    }
+}
+
 impl Library {
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
@@ -264,7 +297,7 @@ impl Library {
                 .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin::same(14)))
                 .show(ui, |ui| {
                     let current = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
-                    for (tab, label) in TABS {
+                    for &(tab, label) in TABS {
                         if custom.is_some() && !NON_STEAM_TABS.contains(&tab) {
                             continue;
                         }
@@ -287,6 +320,8 @@ impl Library {
                             self.tab_cloud(ui, t, ctx, app_id, &name, installed.as_ref(), owned.as_ref());
                             self.tab_general(ui, t, ctx, app_id, owned.as_ref());
                         }
+                        #[cfg(not(windows))]
+                        PropTab::Compatibility => self.tab_compatibility(ui, t, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Updates => self.tab_updates(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Files => self.tab_files(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Betas => self.tab_betas(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
@@ -681,6 +716,66 @@ impl Library {
                         ui.selectable_value(&mut s.language, l.clone(), l);
                     }
                 });
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn tab_compatibility(&mut self, ui: &mut Ui, t: &Theme, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
+        let builds = client::proton_builds();
+        let native = owned.zip(installed).and_then(|(o, g)| client::native_build(o, &g.install_dir));
+        let current = client::app_proton(app).filter(|saved| !is_default_choice(saved, native));
+        let default = match client::default_proton(app) {
+            Some(d) => t!("Default ({tool})", tool = d),
+            None => t!("Default").to_string(),
+        };
+        let mut choices: Vec<(Option<String>, String)> = Vec::new();
+        match native {
+            Some((by_default, windows)) => {
+                choices.push(((!by_default).then(|| client::NATIVE.to_string()), t!("Native (Linux)").to_string()));
+                if windows {
+                    choices.push((by_default.then(|| client::DEFAULT_PROTON.to_string()), default));
+                    for (name, display) in &builds {
+                        choices.push((Some(name.clone()), display.clone()));
+                    }
+                }
+            }
+            None => {
+                choices.push((None, default));
+                for (name, display) in &builds {
+                    choices.push((Some(name.clone()), display.clone()));
+                }
+            }
+        }
+        let mut selected = choices.iter().position(|(choice, _)| match (current.as_deref(), choice.as_deref()) {
+            (None, None) => true,
+            (Some(saved), Some(name)) => saved.eq_ignore_ascii_case(name),
+            _ => false,
+        });
+        let heading = if native.is_some() { t!("Run with:") } else { t!("Run with this Proton:") };
+        section(ui, t, t!("Launch preference"), heading, |ui| {
+            if selected.is_none() && current.is_some() {
+                ui.add(egui::Label::new(w::text(t!("The saved compatibility choice is unavailable for this installation."), 12.5, t.text_dim)).wrap());
+                ui.add_space(4.0);
+            }
+            for (idx, (choice, label)) in choices.iter().enumerate() {
+                if w::radio_value(ui, t, &mut selected, Some(idx), label).changed() {
+                    client::set_app_proton(app, choice.clone());
+                }
+            }
+            if builds.is_empty() && !matches!(native, Some((_, false))) {
+                ui.add_space(4.0);
+                ui.label(w::text(t!("No installed Proton versions found."), 12.5, t.text_dim));
+            }
+        });
+        if let Some(g) = installed
+            && let Some(pfx) = local::compat::prefix_dir(&g.install_dir, app)
+        {
+            let path = pfx.display().to_string();
+            section(ui, t, t!("Proton prefix"), &path, |ui| {
+                if w::button(ui, t, Some(icons::FOLDER), t!("Browse Proton prefix"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    local::open_folder(&pfx);
+                }
             });
         }
     }

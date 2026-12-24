@@ -41,6 +41,7 @@ GPU with [egui](https://github.com/emilk/egui) in **one process**—idling at
   Quick Access menu (`aurora --bigpicture` or `aurora --steam-deck`).
 - **Custom themes & Rhai plugins:** declarative theme support (with Native
   Adwaita and Aurora Desktop themes bundled out of the box) and sandboxed Rhai plugins.
+  See [Writing plugins](docs/plugins.md) and [Theme authoring](docs/THEMING.md).
 - **Try without signing in:** run `aurora --demo` to explore the interface with
   sample data before ever entering your Steam account.
 

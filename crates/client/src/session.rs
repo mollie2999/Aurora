@@ -384,6 +384,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -400,6 +401,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -568,7 +570,8 @@ struct Online {
     /// When Steam last sent anything (to spot a connection gone silent).
     last_rx: std::time::Instant,
     probing: bool,
-    /// The status the player chose (set again after reconnecting).
+    /// The status the player chose (set again after reconnecting
+    /// and at the next sign-in).
     persona_state: PersonaState,
     /// Games running while not connected: (start, in offline mode).
     unconnected_play: HashMap<AppId, (u64, bool)>,
@@ -692,7 +695,8 @@ async fn online(
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
-        persona_state: PersonaState::Online,
+        // From the store: `account` lacks it after a password or QR sign-in.
+        persona_state: starting_status(startup_status(), store::find(&account.account_name).and_then(|a| a.persona_state)),
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: true,
@@ -937,6 +941,7 @@ async fn online(
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
+                    store::update(&st.account, |a| a.persona_state = Some(s));
                     let _ = set_persona(&conn, s);
                 }
                 Some(Command::JoinRunningGame { app_id, friend, connect }) => {
@@ -2015,6 +2020,30 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
         Some(t) => tokio::time::sleep_until(t).await,
         None => std::future::pending().await,
     }
+}
+
+static STARTUP_STATUS: std::sync::Mutex<Option<PersonaState>> = std::sync::Mutex::new(None);
+
+/// The status to sign in with, whatever it was last time (`None`: as last time).
+pub fn set_startup_status(s: Option<PersonaState>) {
+    *STARTUP_STATUS.lock().unwrap() = s;
+}
+
+fn startup_status() -> Option<PersonaState> {
+    *STARTUP_STATUS.lock().unwrap()
+}
+
+fn starting_status(setting: Option<PersonaState>, last: Option<PersonaState>) -> PersonaState {
+    setting.or(last).unwrap_or(PersonaState::Online)
+}
+
+#[cfg(test)]
+#[test]
+fn startup_setting_wins_over_the_last_status() {
+    use PersonaState::*;
+    assert_eq!(starting_status(None, None), Online);
+    assert_eq!(starting_status(None, Some(Away)), Away);
+    assert_eq!(starting_status(Some(Invisible), Some(Online)), Invisible);
 }
 
 fn set_persona(conn: &Connection, s: PersonaState) -> Result<(), Error> {

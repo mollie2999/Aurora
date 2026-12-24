@@ -68,8 +68,8 @@ pub use input_config::{
 pub use pads::{
     ConnectedPadSummary, ConnectionKind, ControllerFamily, ControllerSettings, DetectedController, DetectionSnapshot,
     FamilyToggles, HapticSide, TouchpadHaptic, LauncherPadFrame, LauncherPadSample, LiveInput, PadCalibration, SteamInputDecision, TouchpadFinger,
-    app_controller, connected_summary as connected_pad_summary, effective_controller_override, poll_ui as poll_controllers,
-    refresh_ui as refresh_controllers, resolve_steam_input, set_app_controller, set_app_controllers,
+    app_controller, connected_summary as connected_pad_summary, desktop_controls_active, effective_controller_override, poll_ui as poll_controllers,
+    refresh_ui as refresh_controllers, resolve_steam_input, set_app_controller, set_app_controllers, set_desktop_controls_mode,
     set_settings as set_controller_settings, settings as controller_settings, subscribe_launcher_pads,
     trigger_touchpad_haptic, trigger_test_rumble, virtual_pad_available, virtual_pad_backend, virtual_pad_hint,
 };

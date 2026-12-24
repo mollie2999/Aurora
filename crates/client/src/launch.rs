@@ -3043,6 +3043,12 @@ mod linux {
     }
 
     impl Plan {
+        #[cfg(test)]
+        pub fn native_for_test(executable: &str, arguments: &str, steam_root: &Path) -> Plan {
+            let option = LaunchOption { executable: executable.into(), arguments: arguments.into(), ..Default::default() };
+            Plan { option, tool: None, steam_root: Some(steam_root.to_path_buf()) }
+        }
+
         pub fn uses_proton(&self) -> bool {
             self.tool.is_some()
         }
@@ -3090,7 +3096,18 @@ mod linux {
                     // Installed before Aurora kept the files' executable flag
                     // ("Permission denied"): fix it, like Steam would have set it.
                     make_executable(&exe);
-                    let mut c = Command::new(&exe);
+                    // Like Steam: with the scout runtime's libraries, unless
+                    // the game is made for a newer runtime. (A missing program
+                    // is started directly, for a clear error.)
+                    let scout = self.steam_root.as_deref().filter(|_| !app.newer_linux_runtime && exe.is_file()).and_then(compat::scout_run_script);
+                    let mut c = match scout {
+                        Some(run) => {
+                            let mut c = Command::new(run);
+                            c.arg(&exe);
+                            c
+                        }
+                        None => Command::new(&exe),
+                    };
                     c.args(split_args(&o.arguments));
                     c
                 }
@@ -3502,6 +3519,30 @@ mod tests {
         let plan = super::linux::plan(&app, &dir).expect("a plan");
         assert!(plan.uses_proton(), "{}", plan.describe());
         let _ = std::fs::remove_dir_all(dir.ancestors().nth(3).unwrap());
+    }
+
+    /// Nuclear Throne needs scout's libcrypto.so.1.0.0; tModLoader is made
+    /// for sniper and gets no scout libraries.
+    #[cfg(not(windows))]
+    #[test]
+    fn native_games_start_through_the_scout_runtime() {
+        let root = std::env::temp_dir().join(format!("sir-scout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("steamapps/common/Game");
+        let run = root.join("ubuntu12_32/steam-runtime/run.sh");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(run.parent().unwrap()).unwrap();
+        std::fs::write(&run, b"").unwrap();
+        std::fs::write(game.join("game"), b"").unwrap();
+        let plan = |exe: &str| linux::Plan::native_for_test(exe, "-a \"b c\"", &root);
+        let words = |c: &Command| std::iter::once(c.get_program()).chain(c.get_args()).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        let app = OwnedApp { app_id: 4_000_000_205, ..Default::default() };
+        assert_eq!(words(&plan("game").command(&app, &game)), [path(run), path(game.join("game")), "-a".into(), "b c".into()]);
+        assert_eq!(words(&plan("gone").command(&app, &game)), [path(game.join("gone")), "-a".into(), "b c".into()]);
+        let newer = OwnedApp { newer_linux_runtime: true, ..app };
+        assert_eq!(words(&plan("game").command(&newer, &game)), [path(game.join("game")), "-a".into(), "b c".into()]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A game with both builds on disk (like BeamNG.drive): native unless

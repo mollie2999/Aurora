@@ -530,6 +530,9 @@ struct Online {
     /// shown at start-up). Installs wait for it: the saved depot info may be
     /// out of date.
     apps_fresh: bool,
+    /// The library being asked from Steam (again after a failure), stopped
+    /// when a newer request, a new connection or a sign-out replaces it.
+    library_load: tokio::task::JoinSet<()>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -671,6 +674,7 @@ async fn online(
         active_req: None,
         downloads_restored: false,
         apps_fresh: false,
+        library_load: Default::default(),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -2059,6 +2063,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why a game that isn't in the library can't start. `loaded`: the library is
+/// complete (or offline, where nothing more will come), so waiting won't help.
+fn missing_app_message(loaded: bool) -> &'static str {
+    if loaded {
+        "Steam doesn't list this game in your library, so Aurora can't start it. Check that you're signed in to the account that owns it."
+    } else {
+        "Library is still loading, try again in a moment"
+    }
+}
+
 impl Online {
     /// Returns `Some` when the server ends the session.
     fn handle(
@@ -2077,12 +2091,27 @@ impl Online {
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
-                tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, me).await {
-                        Ok(apps) => {
-                            let _ = tx.send(apps);
+                self.library_load.abort_all();
+                self.library_load.spawn(async move {
+                    // Steam sends the licenses once per connection, so without
+                    // another try one lost answer leaves no library, and no
+                    // game that can start, until the next sign-in.
+                    let mut attempt = 0;
+                    loop {
+                        match pics::resolve(&conn, &licenses, me).await {
+                            Ok(apps) => {
+                                let _ = tx.send(apps);
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!("could not load the library: {e}");
+                                if attempt == 0 {
+                                    sink(Event::Error(format!("Could not load library: {e}")));
+                                }
+                            }
                         }
-                        Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_secs(backoff(attempt) as u64)).await;
                     }
                 });
             }
@@ -3259,7 +3288,7 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.apps.get(&app_id) else {
-            sink(Event::Error("Library is still loading, try again in a moment".into()));
+            sink(Event::Error(missing_app_message(self.apps_fresh || self.link == Link::Offline).into()));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {
@@ -4064,6 +4093,8 @@ impl Online {
             self.save_cache();
         }
         self.conn = Connection::closed();
+        // The next connection brings the licenses again.
+        self.library_load.abort_all();
         self.generation += 1;
         self.probing = false;
         self.from_offline = false;

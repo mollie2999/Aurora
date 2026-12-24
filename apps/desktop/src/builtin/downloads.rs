@@ -158,9 +158,11 @@ impl Extension for Downloads {
                 ui.add_space(20.0);
                 self.active(ui, &t, ctx);
 
+                // Newer builds the manifest's own state doesn't show.
+                let updates = ctx.with_ext::<super::library::Library, _>("library", |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
                 // Games already downloading or queued are listed above, not here.
                 let busy = |id: model::AppId| running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
-                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !busy(g.app_id)).collect();
+                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| (matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.iter().any(|u| u.0 == g.app_id)) && !busy(g.app_id)).collect();
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                 w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
                 if queue.is_empty() {
@@ -174,6 +176,14 @@ impl Extension for Downloads {
                             });
                         });
                     });
+                }
+                if queue.len() > 1 {
+                    if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Download all"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        for g in &queue {
+                            ctx.request(&format!("update:{}", g.app_id));
+                        }
+                    }
+                    ui.add_space(8.0);
                 }
                 for g in &queue {
                     row(ui, &t, ctx, g.app_id, &g.name, &if g.state == InstallState::Downloading { t!("Downloading").to_string() } else { t!("Update required").to_string() }, &ui::bytes(g.size_on_disk), true);

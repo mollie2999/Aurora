@@ -2721,3 +2721,8 @@
 "Official Steam client" = "Client Steam officiel"
 "Windowless Steam host" = "Hôte Steam sans fenêtre"
 "Start through official Steam" = "Lancer via Steam officiel"
+"Window backdrop" = "Arrière-plan de la fenêtre"
+"Translucent glass effect behind the window using Windows DWM (requires Windows 11 22H2 or newer)." = "Effet de verre translucide derrière la fenêtre via Windows DWM (nécessite Windows 11 22H2 ou plus récent)."
+"Mica" = "Mica"
+"Acrylic" = "Acrylique"
+"Mica Alt" = "Mica Alt"

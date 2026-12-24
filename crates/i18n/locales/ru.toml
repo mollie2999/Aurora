@@ -2830,3 +2830,8 @@
 "Official Steam client" = "Официальный клиент Steam"
 "Windowless Steam host" = "Фоновый хост Steam без окна"
 "Start through official Steam" = "Запустить через официальный Steam"
+"Window backdrop" = "Фон окна"
+"Translucent glass effect behind the window using Windows DWM (requires Windows 11 22H2 or newer)." = "Полупрозрачный эффект стекла за окном через Windows DWM (требуется Windows 11 22H2 или новее)."
+"Mica" = "Mica"
+"Acrylic" = "Acrylic"
+"Mica Alt" = "Mica Alt"

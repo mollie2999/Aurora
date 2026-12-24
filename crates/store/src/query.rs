@@ -122,6 +122,21 @@ pub struct QueryItem {
     pub discount_ends: u64,
 }
 
+/// The query's price filter. Steam ignores fields it doesn't know.
+fn price_filters(f: &Filters) -> serde_json::Map<String, serde_json::Value> {
+    let mut price = serde_json::Map::new();
+    if let Some(max) = f.max_price {
+        price.insert("max_price_cents".into(), max.into());
+    }
+    if f.only_discounted {
+        price.insert("min_discount_percent".into(), 1.into());
+    }
+    if f.only_free {
+        price.insert("only_free_items".into(), true.into());
+    }
+    price
+}
+
 impl StoreClient {
     /// One page of results and the total number of matches.
     pub async fn query(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, u64)> {
@@ -143,16 +158,7 @@ impl StoreClient {
         if !f.exclude_tags.is_empty() {
             filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
         }
-        let mut price = serde_json::Map::new();
-        if let Some(max) = f.max_price {
-            price.insert("max_price_cents".into(), max.into());
-        }
-        if f.only_discounted {
-            price.insert("only_discounted".into(), true.into());
-        }
-        if f.only_free {
-            price.insert("only_free_items".into(), true.into());
-        }
+        let price = price_filters(f);
         if !price.is_empty() {
             filters["price_filters"] = price.into();
         }
@@ -279,7 +285,7 @@ impl From<RawItem> for QueryItem {
         let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
             Some(b) => (parse(&b.final_price_in_cents), parse(&b.original_price_in_cents), b.discount_pct.unwrap_or(0)),
-            None => (Some(0), None, 0),
+            None => (i.is_free.unwrap_or(false).then_some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
         QueryItem {
@@ -287,7 +293,14 @@ impl From<RawItem> for QueryItem {
             name: i.name,
             header,
             capsule,
-            price: Price { initial: initial.or(final_), final_, discount, currency: String::new() },
+            price: Price {
+                initial: initial.or(final_),
+                final_,
+                discount,
+                currency: String::new(),
+                formatted: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
+                formatted_initial: bpo.as_ref().and_then(|b| b.formatted_original_price.clone()),
+            },
             formatted_price: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
             formatted_original: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone()),
             package_id: bpo.as_ref().and_then(|b| b.packageid),
@@ -465,6 +478,30 @@ struct RawPlatforms {
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn only_free_items_are_free() {
+        // Trimmed from a real IStoreBrowseService/GetItems answer (country KZ).
+        let json = r#"{"response":{"store_items":[{"appid":4165890,"type":10,"name":"Steam Frame"},{"appid":570,"type":0,"name":"Dota 2","is_free":true}]}}"#;
+        let r: GetItems = serde_json::from_str(json).unwrap();
+        let labels: Vec<String> = r.response.store_items.into_iter().map(|i| QueryItem::from(i).price.label()).collect();
+        assert_eq!(labels, ["", "Free"]);
+    }
+
+    #[test]
+    fn discounted_only_uses_steams_field() {
+        let f = Filters { only_discounted: true, ..Default::default() };
+        assert_eq!(serde_json::Value::from(price_filters(&f)), serde_json::json!({ "min_discount_percent": 1 }));
+    }
+
+    #[test]
+    fn keeps_steams_price_text() {
+        // Trimmed from a real IStoreQueryService/Query answer (country PL).
+        let json = r#"{"response":{"store_items":[{"appid":1326470,"name":"Sons Of The Forest","best_purchase_option":{"packageid":463209,"final_price_in_cents":"3752","original_price_in_cents":"13899","formatted_final_price":"37,52 zł","formatted_original_price":"138,99 zł","discount_pct":73}}]}}"#;
+        let r: Envelope = serde_json::from_str(json).unwrap();
+        let q = QueryItem::from(r.response.store_items.into_iter().next().unwrap());
+        assert_eq!((q.price.label().as_str(), q.price.original_label().as_deref()), ("37,52 zł", Some("138,99 zł")));
+    }
 
     #[test]
     fn reads_package_ids_from_id() {

@@ -116,6 +116,119 @@ pub fn custom_art(app: AppId, kind: &str) -> Option<String> {
     found
 }
 
+const STEAM_GRID_REVALIDATE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct SteamGridCache {
+    key: (std::path::PathBuf, Vec<u32>),
+    at: std::time::Instant,
+    capsules: std::collections::HashMap<AppId, String>,
+}
+
+static STEAM_GRID_CACHE: std::sync::LazyLock<Mutex<Option<SteamGridCache>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn steam_grid_ext_rank(ext: &str) -> Option<u8> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some(0),
+        "jpg" => Some(1),
+        "jpeg" => Some(2),
+        "webp" => Some(3),
+        _ => None,
+    }
+}
+
+/// Scan Steam's `userdata/<account>/config/grid/` folders for custom vertical
+/// library capsules (`<appid>p.{png,jpg,jpeg,webp}`).
+fn scan_steam_grid_capsules(steam_root: &std::path::Path, account_ids: &[u32]) -> std::collections::HashMap<AppId, String> {
+    let mut best: std::collections::HashMap<AppId, (usize, u8, String)> = std::collections::HashMap::new();
+    if steam_root.as_os_str().is_empty() {
+        return std::collections::HashMap::new();
+    }
+    for (acct_idx, acct) in account_ids.iter().enumerate() {
+        let grid_dir = steam_root.join("userdata").join(acct.to_string()).join("config").join("grid");
+        let Ok(entries) = std::fs::read_dir(&grid_dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else { continue };
+            let Some(rank) = steam_grid_ext_rank(ext) else { continue };
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let Some(app_str) = stem.strip_suffix('p') else { continue };
+            let Ok(app_id) = app_str.parse::<AppId>() else { continue };
+            let uri = format!("file://{}", path.display().to_string().replace('\\', "/"));
+            match best.get(&app_id) {
+                Some(&(prev_acct, prev_rank, _)) if (prev_acct, prev_rank) <= (acct_idx, rank) => {}
+                _ => {
+                    best.insert(app_id, (acct_idx, rank, uri));
+                }
+            }
+        }
+    }
+    best.into_iter().map(|(id, (_, _, uri))| (id, uri)).collect()
+}
+
+/// Look up custom vertical capsule artwork from Steam's local
+/// `userdata/<id>/config/grid/<appid>p.{png,jpg,jpeg,webp}`.
+pub fn steam_grid_capsule(
+    steam_root: &std::path::Path,
+    steam_id: model::SteamId,
+    accounts: &[model::LocalAccount],
+    app: AppId,
+) -> Option<String> {
+    if steam_root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut account_ids = Vec::new();
+    if steam_id != 0 {
+        let id = model::account_id(steam_id);
+        if id != 0 {
+            account_ids.push(id);
+        }
+    }
+    for a in accounts {
+        let id = model::account_id(a.steam_id);
+        if id != 0 && !account_ids.contains(&id) {
+            account_ids.push(id);
+        }
+    }
+    if account_ids.is_empty() {
+        return None;
+    }
+    let key = (steam_root.to_path_buf(), account_ids);
+    if let Ok(mut guard) = STEAM_GRID_CACHE.lock() {
+        if let Some(cache) = guard.as_ref()
+            && cache.key == key
+            && cache.at.elapsed() < STEAM_GRID_REVALIDATE_TTL
+        {
+            return cache.capsules.get(&app).cloned();
+        }
+        let capsules = scan_steam_grid_capsules(&key.0, &key.1);
+        let found = capsules.get(&app).cloned();
+        *guard = Some(SteamGridCache {
+            key,
+            at: std::time::Instant::now(),
+            capsules,
+        });
+        return found;
+    }
+    scan_steam_grid_capsules(&key.0, &key.1).remove(&app)
+}
+
+/// Preferred vertical capsule URL for a game: Aurora custom art first, then
+/// Steam's local `userdata/<id>/config/grid/<appid>p.*`, then Steam CDN.
+pub fn capsule_for(
+    app: AppId,
+    steam_root: &std::path::Path,
+    steam_id: model::SteamId,
+    accounts: &[model::LocalAccount],
+) -> String {
+    custom_art(app, "capsule")
+        .or_else(|| steam_grid_capsule(steam_root, steam_id, accounts, app))
+        .unwrap_or_else(|| art::capsule(app))
+}
+
 pub fn capsule(app: AppId) -> String {
     custom_art(app, "capsule").unwrap_or_else(|| art::capsule(app))
 }
@@ -1010,7 +1123,12 @@ impl Library {
                         _ => logo(app),
                     };
                     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                    if !w::paint_cover(ui, r, &url, t.corner_small()) {
+                    let drawn = if kind == "capsule" {
+                        w::paint_capsule_first(ui, r, &[&url, &art::header(app)], t.corner_small())
+                    } else {
+                        w::paint_cover(ui, r, &url, t.corner_small())
+                    };
+                    if !drawn {
                         w::placeholder(ui, t, r, "", t.corner_small());
                     }
                     ui.vertical(|ui| {
@@ -1210,4 +1328,32 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_steam_userdata_vertical_grid_capsules() {
+        let base = std::env::temp_dir().join(format!("aurora-grid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let grid = base.join("userdata").join("12345").join("config").join("grid");
+        std::fs::create_dir_all(&grid).unwrap();
+
+        // Portrait capsule (<appid>p.*) should be picked up, preferring png over jpg.
+        std::fs::write(grid.join("202990p.jpg"), b"jpg").unwrap();
+        std::fs::write(grid.join("202990p.png"), b"png").unwrap();
+        std::fs::write(grid.join("212910p.webp"), b"webp").unwrap();
+        // Horizontal grid (<appid>.png) and hero (<appid>_hero.png) must be ignored.
+        std::fs::write(grid.join("400.png"), b"horiz").unwrap();
+        std::fs::write(grid.join("400_hero.png"), b"hero").unwrap();
+
+        let found = scan_steam_grid_capsules(&base, &[12345]);
+        assert!(found.get(&202990).is_some_and(|u| u.ends_with("/202990p.png")));
+        assert!(found.get(&212910).is_some_and(|u| u.ends_with("/212910p.webp")));
+        assert!(!found.contains_key(&400));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

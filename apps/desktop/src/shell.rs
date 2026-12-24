@@ -69,7 +69,7 @@ pub fn show_with_theme(
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
         let panel_rect = ui.max_rect();
         if let (Some(tex), Some(res)) = (bg_tex, resolved) {
-            crate::theme_renderer::paint_background_texture(ui, panel_rect, tex, res.background_fit, res.background_opacity, res.background_tint);
+            crate::theme_renderer::paint_background_texture(ui, panel_rect, tex, res.background_fit, res.background_opacity, res.background_tint, egui::CornerRadius::ZERO);
         }
         if let Some(f) = paint_bg.as_deref_mut() {
             f(ui.painter(), panel_rect);
@@ -111,8 +111,9 @@ pub fn show_small_mode(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action
             });
         });
 
+    let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin::symmetric(10, 8)))
+        .frame(egui::Frame::new().fill(t.bg).corner_radius(round).inner_margin(Margin::symmetric(10, 8)))
         .show(ui, |ui| {
             let env = Env {
                 state: &app.state,

@@ -116,9 +116,10 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
         app.login.qr_requested = true;
         app.client.send(Command::LoginQr);
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
+    let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| {
         let full = ui.max_rect();
-        background(ui, &t, full);
+        background(ui, &t, full, round);
 
         // Title strip: drag to move, minimize and close.
         let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR));
@@ -186,8 +187,8 @@ fn language(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
 
 /// A simple top-to-bottom gradient: a hint of the accent color fading into
 /// the background.
-fn background(ui: &Ui, t: &Theme, rect: Rect) {
-    w::gradient(ui.painter(), rect, w::mix(t.bg, t.accent, 0.16), t.bg, false);
+fn background(ui: &Ui, t: &Theme, rect: Rect, round: egui::CornerRadius) {
+    w::gradient_rounded(ui.painter(), rect, w::mix(t.bg, t.accent, 0.16), t.bg, false, round);
 }
 
 /// Small splash while a saved account signs in.

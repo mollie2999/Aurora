@@ -42,6 +42,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // Our own title bar, like the main window (no Windows frame).
     let builder = egui::ViewportBuilder::default()
         .with_title(t!("Friends & Chat"))
+        .with_transparent(true)
         .with_inner_size([width, 720.0])
         .with_min_inner_size([300.0, 420.0])
         .with_decorations(false)
@@ -91,13 +92,15 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // No title bar row, like Steam's friends window: the window buttons
     // sit in the header (top right), and the header drags the window.
     if let Some(target) = app.friends_window.chat {
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
         egui::Panel::left("fw-list")
             .exact_size(340.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
+            .frame(egui::Frame::new().fill(t.chrome).corner_radius(round).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
             .show(ui, |ui| list(app, ui, actions));
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 16 }))
+            .frame(egui::Frame::new().fill(t.bg).corner_radius(round).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 16 }))
             .show(ui, |ui| {
                 // Window buttons on the top edge of the chat side.
                 let top = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), 30.0));
@@ -110,8 +113,9 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
             });
     } else {
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
+            .frame(egui::Frame::new().fill(t.chrome).corner_radius(round).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
             .show(ui, |ui| list(app, ui, actions));
     }
     crate::chrome::resize_edges(ui);

@@ -48,6 +48,26 @@ pub fn window_rounding(ctx: &egui::Context) -> egui::CornerRadius {
     }
 }
 
+/// Corners for a panel about to be shown on `side` of `ui`: rounded where it
+/// reaches a corner of the window, so it doesn't fill the area outside
+/// [`border`]. Square everywhere else.
+pub fn panel_rounding(ui: &Ui, side: themes::PanelSide) -> egui::CornerRadius {
+    use themes::PanelSide as S;
+    let wr = window_rounding(ui.ctx());
+    let (room, window) = (ui.available_rect_before_wrap(), ui.ctx().content_rect());
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let left = side != S::Right && near(room.left(), window.left());
+    let right = side != S::Left && near(room.right(), window.right());
+    let top = side != S::Bottom && near(room.top(), window.top());
+    let bottom = side != S::Top && near(room.bottom(), window.bottom());
+    egui::CornerRadius {
+        nw: if top && left { wr.nw } else { 0 },
+        ne: if top && right { wr.ne } else { 0 },
+        sw: if bottom && left { wr.sw } else { 0 },
+        se: if bottom && right { wr.se } else { 0 },
+    }
+}
+
 /// Minimize, maximize/restore and close, right to left (call inside a
 /// right-to-left layout). `height` is the bar height.
 pub fn window_buttons(ui: &mut Ui, t: &Theme, height: f32, can_maximize: bool) {
@@ -374,6 +394,33 @@ mod tests {
         });
         out.textures_delta.clear();
         (hovered, clicked, out.platform_output.cursor_icon)
+    }
+
+    #[test]
+    fn panels_round_only_the_window_corners_they_touch() {
+        use egui::CornerRadius;
+        use themes::PanelSide as S;
+        let run = |maximized: bool| {
+            let ctx = Context::default();
+            let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() };
+            raw.viewports.insert(egui::ViewportId::ROOT, ViewportInfo { maximized: Some(maximized), ..Default::default() });
+            let mut got = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                got.clear();
+                // A layout with a top bar, a side list and no bottom bar.
+                got.push(panel_rounding(ui, S::Top));
+                egui::Panel::top("t").exact_size(40.0).show(ui, |_| {});
+                got.push(panel_rounding(ui, S::Left));
+                egui::Panel::left("l").exact_size(200.0).show(ui, |_| {});
+                got.push(panel_rounding(ui, S::Center));
+                egui::CentralPanel::default().show(ui, |ui| got.push(panel_rounding(ui, S::Top)));
+            });
+            out.textures_delta.clear();
+            got
+        };
+        let z = CornerRadius::ZERO;
+        assert_eq!(run(false), [CornerRadius { nw: 12, ne: 12, ..z }, CornerRadius { sw: 12, ..z }, CornerRadius { se: 12, ..z }, z]);
+        assert_eq!(run(true), [z; 4], "maximized windows are square");
     }
 
     #[test]

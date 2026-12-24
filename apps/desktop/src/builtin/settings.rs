@@ -178,10 +178,11 @@ impl Extension for Settings {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
         egui::Panel::left("settings-nav")
             .exact_size(240.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 22, bottom: 10 }))
+            .frame(egui::Frame::new().fill(t.chrome).corner_radius(round).inner_margin(Margin { left: 14, right: 10, top: 22, bottom: 10 }))
             .show(ui, |ui| {
                 ui.label(w::text_bold(t!("Settings"), 18.0, t.text));
                 ui.add_space(12.0);
@@ -209,7 +210,8 @@ impl Extension for Settings {
                     }
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(28.0);
                 w::centered(ui, 820.0, 32.0, |ui| match self.section {

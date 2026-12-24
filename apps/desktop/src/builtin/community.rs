@@ -105,10 +105,11 @@ impl Extension for Community {
         }
 
         let mut actions = Vec::new();
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
         egui::Panel::left("community-friends")
             .exact_size(300.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
+            .frame(egui::Frame::new().fill(t.chrome).corner_radius(round).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -139,7 +140,8 @@ impl Extension for Community {
                 }
             });
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match self.selected {
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| match self.selected {
             Some(ChatTarget::Friend(id)) => self.conversation(ui, &t, ctx, id),
             Some(ChatTarget::Group(gid)) => self.group_conversation(ui, &t, ctx, gid, &mut actions),
             None => self.overview(ui, &t, ctx),

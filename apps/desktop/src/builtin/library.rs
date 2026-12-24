@@ -601,12 +601,14 @@ impl Extension for Library {
         if !custom_layout.is_empty() {
             crate::theme_renderer::render_library(self, &custom_layout, ui, &t, ctx);
         } else {
+            let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
             egui::Panel::left("library-list")
                 .exact_size(280.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 12, right: 6, top: 14, bottom: 8 }))
+                .frame(egui::Frame::new().fill(t.chrome).corner_radius(round).inner_margin(Margin { left: 12, right: 6, top: 14, bottom: 8 }))
                 .show(ui, |ui| self.sidebar(ui, &t, ctx));
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match (self.collections_view, self.custom_selected, self.selected) {
+            let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| match (self.collections_view, self.custom_selected, self.selected) {
                 (Some(CollectionsView::Overview), _, _) => self.collections_overview(ui, &t, ctx),
                 (Some(CollectionsView::Detail(i)), _, _) => self.collection_detail(i, ui, &t, ctx),
                 (None, Some(i), _) => self.custom_page(i, ui, &t, ctx),

@@ -85,6 +85,25 @@ pub fn gradient(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, hor
     painter.add(mesh);
 }
 
+/// [`gradient`] with rounded corners.
+pub fn gradient_rounded(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, horizontal: bool, radius: CornerRadius) {
+    if radius == CornerRadius::ZERO {
+        return gradient(painter, rect, a, b, horizontal);
+    }
+    let mut path = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(&mut path, egui::epaint::RoundedRect::new(rect, radius));
+    let mut mesh = egui::Mesh::default();
+    for &p in &path {
+        let k = if horizontal { (p.x - rect.left()) / rect.width() } else { (p.y - rect.top()) / rect.height() };
+        mesh.colored_vertex(p, a.lerp_to_gamma(b, k));
+    }
+    // The outline is convex: a fan from its first point fills it.
+    for i in 1..(path.len() as u32).saturating_sub(1) {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(mesh);
+}
+
 /// Fade `rect` from transparent (top) to `color` (bottom), starting at `from` (0..1).
 pub fn fade_down(ui: &Ui, rect: Rect, color: Color32, from: f32) {
     let top = rect.top() + rect.height() * from;

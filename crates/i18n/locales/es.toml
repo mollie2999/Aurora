@@ -2716,3 +2716,8 @@
 "Keyboard touchpad haptics" = "Vibración táctil de los paneles en el teclado"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Vibración sutil al desplazarse por las teclas del teclado en pantalla con los paneles táctiles."
 "Imported launch options from Steam" = "Opciones de lanzamiento importadas desde Steam"
+"Window backdrop" = "Fondo translúcido de la ventana"
+"Translucent glass effect behind the window using Windows DWM (requires Windows 11 22H2 or newer)." = "Efecto de cristal translúcido detrás de la ventana mediante Windows DWM (requiere Windows 11 22H2 o posterior)."
+"Mica" = "Mica"
+"Acrylic" = "Acrílico"
+"Mica Alt" = "Mica Alt"

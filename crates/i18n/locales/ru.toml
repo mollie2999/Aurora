@@ -2825,3 +2825,8 @@
 "Keyboard touchpad haptics" = "Тактильный отклик трекпадов на клавиатуре"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Лёгкая вибрация при перемещении по клавишам экранной клавиатуры с помощью трекпадов."
 "Imported launch options from Steam" = "Параметры запуска импортированы из Steam"
+"Window backdrop" = "Фон окна"
+"Translucent glass effect behind the window using Windows DWM (requires Windows 11 22H2 or newer)." = "Полупрозрачный эффект стекла за окном через Windows DWM (требуется Windows 11 22H2 или новее)."
+"Mica" = "Mica"
+"Acrylic" = "Acrylic"
+"Mica Alt" = "Mica Alt"

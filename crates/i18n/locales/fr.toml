@@ -2716,3 +2716,8 @@
 "Keyboard touchpad haptics" = "Retour haptique des pavés tactiles du clavier"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Légère vibration lors du passage sur les touches du clavier virtuel avec les pavés tactiles."
 "Imported launch options from Steam" = "Options de lancement importées depuis Steam"
+"Launch route" = "Mode de lancement"
+"Choose whether this game starts through the windowless Steam host or the official Steam client." = "Choisissez si ce jeu démarre via l’hôte Steam sans fenêtre ou le client Steam officiel."
+"Official Steam client" = "Client Steam officiel"
+"Windowless Steam host" = "Hôte Steam sans fenêtre"
+"Start through official Steam" = "Lancer via Steam officiel"

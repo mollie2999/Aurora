@@ -7,7 +7,7 @@ pkgrel=1
 # The release tag can differ from pkgver, e.g. v1.0.0-rc2 uses 1.0.0rc2.
 _tag=v$pkgver
 pkgdesc="Aurora: an unofficial Steam client written in Rust"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/mollie2999/Aurora"
 license=('MIT')
 # Linked: glibc, gcc-libs, dbus, OpenSSL 3 (built on Ubuntu 22.04). Loaded at
@@ -22,11 +22,13 @@ provides=('aurora')
 conflicts=('aurora' 'steamonrust-bin' 'steamonrust')
 replaces=('steamonrust-bin')
 options=('!strip' '!debug')
-source=("Aurora-Linux-x86_64-${_tag#v}.tar.gz::$url/releases/download/$_tag/Aurora-Linux-x86_64.tar.gz")
-sha256sums=('SKIP')
+source_x86_64=("Aurora-Linux-x86_64-${_tag#v}.tar.gz::$url/releases/download/$_tag/Aurora-Linux-x86_64.tar.gz")
+source_aarch64=("Aurora-Linux-aarch64-${_tag#v}.tar.gz::$url/releases/download/$_tag/Aurora-Linux-aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
 
 package() {
-  cd Aurora-Linux-x86_64
+  cd "Aurora-Linux-$CARCH"
 
   # steamhost, libVkLayer_aurora_overlay.so and the steamclient DLLs must sit beside
   # aurora (it looks for them next to its own executable, symlinks resolved).

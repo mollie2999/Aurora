@@ -24,7 +24,7 @@ impl Shortcut {
         let n = self.name.trim();
         let n = if n.is_empty() { Path::new(&self.exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() } else { n.to_string() };
         match n.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() && ["exe", "bat", "cmd", "lnk", "sh", "appimage", "x86_64"].contains(&ext.to_lowercase().as_str()) => stem.to_string(),
+            Some((stem, ext)) if !stem.is_empty() && ["exe", "bat", "cmd", "lnk", "sh", "appimage", "x86_64", "aarch64", "arm64"].contains(&ext.to_lowercase().as_str()) => stem.to_string(),
             _ => n,
         }
     }

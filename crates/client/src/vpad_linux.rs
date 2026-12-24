@@ -270,7 +270,7 @@ mod tests {
             [315, 314, 317, 318, 310, 311, 316, 304, 305, 307, 308]
         );
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn linux_uapi_numbers() {
         assert_eq!([_IO(U, 1), _IO(U, 2)], [0x5501, 0x5502]);

@@ -1183,6 +1183,10 @@ impl SteamApp {
             return;
         }
         if !accepts {
+            // No overlay to show a player in: their Steam page, in the browser.
+            if let Some(url) = dialog.strip_prefix("user:").and_then(|_| crate::links::profile_url(target)) {
+                crate::links::open_http(&url);
+            }
             return;
         }
         let (page, arg) = match dialog {

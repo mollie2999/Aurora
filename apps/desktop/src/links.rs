@@ -48,6 +48,14 @@ pub fn open_http(url: &str) -> bool {
     open::that_detached(parsed.as_str()).is_ok()
 }
 
+/// The web page of a player's profile, from a Steam ID a game gave us.
+pub(crate) fn profile_url(steam_id: &str) -> Option<String> {
+    let id = steam_id.parse::<u64>().ok()?;
+    // Only players have a profile page, not lobbies, groups or servers.
+    let player = id >> 52 == 0x11 && id as u32 != 0;
+    player.then(|| format!("https://steamcommunity.com/profiles/{id}"))
+}
+
 /// The page in Aurora a Steam web link stands for, if Aurora has one:
 /// profiles (`/profiles/<id>` and custom `/id/<name>` URLs), store pages,
 /// and the community pages the hub shows (workshop, guides, discussions…).
@@ -865,6 +873,17 @@ mod tests {
         assert!(is_aurora_link("https://store.steampowered.com/app/620/"));
         assert!(!is_aurora_link("steam://unknown"));
         assert!(!is_aurora_link("https://example.org/"));
+    }
+
+    #[test]
+    fn profile_pages_only_for_players() {
+        let url = profile_url("76561197999984396").unwrap();
+        assert_eq!(url, "https://steamcommunity.com/profiles/76561197999984396");
+        assert!(validate_http_url(&url).is_some());
+        // Nobody, a lobby, a group, and things that aren't a Steam ID.
+        for bad in ["0", "76561197960265728", "109775240917155840", "103582791429521412", "", "https://example.org/", "76561197999984396/../x"] {
+            assert_eq!(profile_url(bad), None, "{bad}");
+        }
     }
 
     #[test]

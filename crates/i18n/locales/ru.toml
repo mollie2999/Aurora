@@ -2865,3 +2865,4 @@
 "How games are grouped in the library sidebar. Theme default follows the active theme." = "Как игры группируются на боковой панели. По умолчанию используется настройка активной темы."
 "Theme default" = "По умолчанию темы"
 "Alphabetical (flat)" = "По алфавиту (единый список)"
+"Page {page}" = "Страница {page}"

@@ -2756,3 +2756,4 @@
 "How games are grouped in the library sidebar. Theme default follows the active theme." = "Comment les jeux sont regroupés dans la barre latérale. Par défaut suit le thème actif."
 "Theme default" = "Par défaut du thème"
 "Alphabetical (flat)" = "Alphabétique (liste unique)"
+"Page {page}" = "Page {page}"

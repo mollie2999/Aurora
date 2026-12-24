@@ -545,7 +545,7 @@ struct Online {
     /// when a newer request, a new connection or a sign-out replaces it.
     library_load: tokio::task::JoinSet<()>,
     /// Owned packages and their access tokens, as Steam last sent them.
-    licenses: Vec<(u32, u64)>,
+    licenses: Vec<pics::License>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -4901,6 +4901,8 @@ mod reorder_tests {
             active_req: None,
             downloads_restored: false,
             apps_fresh: false,
+            library_load: Default::default(),
+            licenses: Vec::new(),
             verifying: HashMap::new(),
             active: None,
             limit_kbps: 0,

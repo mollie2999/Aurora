@@ -158,6 +158,16 @@ pub fn app_dir(root: &Path, app: AppId) -> Option<PathBuf> {
     })
 }
 
+/// `run.sh` of the Steam "scout" runtime, which starts a program with the
+/// libraries older native games expect (`libcrypto.so.1.0.0`…) behind the
+/// system's own: from "Steam Linux Runtime 1.0 (scout)" if it's installed,
+/// else the copy the Steam client carries.
+pub fn scout_run_script(root: &Path) -> Option<PathBuf> {
+    const SCOUT: AppId = 1070560;
+    let dirs = [app_dir(root, SCOUT), Some(root.join("ubuntu12_32"))];
+    dirs.into_iter().flatten().map(|d| d.join("steam-runtime").join("run.sh")).find(|p| p.is_file())
+}
+
 /// The game's Proton prefix folder, `<library>/steamapps/compatdata/<app>`
 /// (Steam keeps it in the library the game is installed in).
 pub fn compat_data(install_dir: &Path, app: AppId) -> Option<PathBuf> {

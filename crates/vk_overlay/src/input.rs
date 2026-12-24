@@ -48,11 +48,17 @@ pub fn set_surface(kind: SurfaceKind) {
     }
 }
 
-/// Start the background input capture thread once.
+/// Start the background input capture thread, unless it runs already (it ends
+/// when the game drops its last Vulkan instance).
 pub fn ensure_started() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("aurora-vk-overlay-input".into()).spawn(input_loop);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("aurora-vk-overlay-input".into()).spawn(|| {
+        if input_loop() {
+            STARTED.store(false, Ordering::SeqCst);
+        }
     });
 }
 
@@ -1018,7 +1024,8 @@ fn wait_native_wayland(logged_once: &mut bool) {
     }
 }
 
-fn input_loop() {
+/// Returns whether it may run again later (false: no X11 to read from).
+fn input_loop() -> bool {
     let mut wayland_logged = false;
     let x11_opt = unsafe { X11::load() };
     let dpy = x11_opt
@@ -1027,7 +1034,7 @@ fn input_loop() {
         .unwrap_or(std::ptr::null_mut());
     if dpy.is_null() {
         wait_native_wayland(&mut wayland_logged);
-        return;
+        return shared().is_shutdown();
     }
     let x11 = x11_opt.unwrap();
     OUR_DISPLAY.store(dpy as usize, Ordering::Release);
@@ -1526,6 +1533,7 @@ fn input_loop() {
     }
 
     unsafe { (x11.XCloseDisplay)(dpy) };
+    true
 }
 
 #[cfg(test)]

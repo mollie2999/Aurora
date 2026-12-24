@@ -4609,7 +4609,13 @@ impl ActivityGroup {
             Self::Month(std::cmp::Reverse((year, month))) => {
                 let months = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
                 let name = months[(month - 1) as usize];
-                if year == current_year { name.to_string() } else { format!("{name} {year}") }
+                if year == current_year {
+                    name.to_string()
+                } else if i18n::language() == i18n::Lang::Chinese {
+                    format!("{year}年{name}")
+                } else {
+                    format!("{name} {year}")
+                }
             }
         }
     }

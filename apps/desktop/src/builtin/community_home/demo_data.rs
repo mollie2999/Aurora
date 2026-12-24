@@ -207,7 +207,7 @@ pub fn events() -> Vec<Event> {
 /// Hours the way the reader writes numbers ("1,204.5", "1 204,5").
 fn hours(h: f32) -> String {
     let (thousands, decimal) = match i18n::language().steam_name() {
-        "english" => (",", "."),
+        "english" | "schinese" => (",", "."),
         "russian" | "french" => ("\u{a0}", ","),
         _ => (".", ","),
     };

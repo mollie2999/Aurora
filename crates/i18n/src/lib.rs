@@ -22,10 +22,11 @@ pub enum Lang {
     Russian,
     French,
     Spanish,
+    Chinese,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 4] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian];
+    pub const ALL: [Lang; 5] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian, Lang::Chinese];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -33,6 +34,7 @@ impl Lang {
             Lang::Russian => "ru",
             Lang::French => "fr",
             Lang::Spanish => "es",
+            Lang::Chinese => "zh",
         }
     }
     /// The language's own name.
@@ -42,6 +44,7 @@ impl Lang {
             Lang::Russian => "Русский",
             Lang::French => "Français",
             Lang::Spanish => "Español",
+            Lang::Chinese => "简体中文",
         }
     }
     /// Name Steam's store API expects (`l=` parameter).
@@ -51,6 +54,7 @@ impl Lang {
             Lang::Russian => "russian",
             Lang::French => "french",
             Lang::Spanish => "spanish",
+            Lang::Chinese => "schinese",
         }
     }
     pub fn from_code(code: &str) -> Option<Lang> {
@@ -73,6 +77,7 @@ pub fn language() -> Lang {
         1 => Lang::Russian,
         2 => Lang::French,
         3 => Lang::Spanish,
+        4 => Lang::Chinese,
         _ => Lang::English,
     }
 }
@@ -81,11 +86,13 @@ fn table(lang: Lang) -> Option<&'static HashMap<String, &'static str>> {
     static RU: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     static FR: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     static ES: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    static ZH: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     match lang {
         Lang::English => None,
         Lang::Russian => Some(RU.get_or_init(|| load(include_str!("../locales/ru.toml")))),
         Lang::French => Some(FR.get_or_init(|| load(include_str!("../locales/fr.toml")))),
         Lang::Spanish => Some(ES.get_or_init(|| load(include_str!("../locales/es.toml")))),
+        Lang::Chinese => Some(ZH.get_or_init(|| load(include_str!("../locales/zh.toml")))),
     }
 }
 
@@ -193,7 +200,34 @@ mod tests {
         set_language(Lang::Russian);
         assert_eq!(t!("Sign in"), "Войти");
         assert_eq!(t!("Playing {game}", game = "Dota 2"), "Играет в Dota 2");
+        // Every language survives the round trip through the stored number.
+        for lang in Lang::ALL {
+            set_language(lang);
+            assert_eq!(language(), lang);
+        }
         set_language(Lang::English);
+    }
+
+    #[test]
+    fn system_locales_pick_a_language() {
+        for code in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans-CN"] {
+            assert_eq!(Lang::from_code(code), Some(Lang::Chinese), "{code}");
+        }
+        assert_eq!(Lang::from_code("fr-FR"), Some(Lang::French));
+        assert_eq!(Lang::from_code("ja-JP"), None);
+        assert_eq!(Lang::Chinese.steam_name(), "schinese");
+    }
+
+    /// Every language file has the same strings, so none falls behind.
+    #[test]
+    fn languages_have_the_same_strings() {
+        let french = table(Lang::French).unwrap();
+        for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::English) {
+            let table = table(lang).unwrap();
+            let mut odd: Vec<&String> = french.keys().filter(|k| !table.contains_key(*k)).chain(table.keys().filter(|k| !french.contains_key(*k))).collect();
+            odd.sort();
+            assert!(odd.is_empty(), "{lang:?} and French don't have the same strings: {odd:?}");
+        }
     }
 
     /// Every `t!("...")` in the app, as written in the code.

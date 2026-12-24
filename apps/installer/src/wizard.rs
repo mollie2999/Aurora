@@ -65,9 +65,15 @@ pub fn fonts(ctx: &egui::Context) {
             fonts.font_data.insert("segoe-bold".into(), Arc::new(egui::FontData::from_owned(b)));
             let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
             let mut prop = vec!["segoe".to_string()];
-            prop.extend(fallback.iter().cloned());
             let mut bold = vec!["segoe-bold".to_string()];
-            bold.extend(fallback);
+            // Segoe UI has no Chinese: Microsoft YaHei, part of every Windows, does.
+            for (family, file) in [(&mut prop, "msyh.ttc"), (&mut bold, "msyhbd.ttc")] {
+                if let Some(bytes) = ui::theme::map_font(&dir.join(file)) {
+                    fonts.font_data.insert(file.into(), Arc::new(egui::FontData::from_static(bytes)));
+                    family.push(file.to_string());
+                }
+                family.extend(fallback.iter().cloned());
+            }
             fonts.families.insert(FontFamily::Proportional, prop);
             fonts.families.insert(FontFamily::Name("bold".into()), bold);
             ctx.set_fonts(fonts);

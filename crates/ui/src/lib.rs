@@ -84,7 +84,9 @@ pub fn calendar_date(unix: u64) -> (i64, u32, u32) {
 pub fn date(unix: u64) -> String {
     let (y, m, d) = calendar_date(unix);
     let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
-    format!("{d} {} {y}", months[(m - 1) as usize])
+    let month = months[(m - 1) as usize];
+    // Chinese goes from the largest unit to the smallest: 2026年10月7日.
+    if i18n::language() == i18n::Lang::Chinese { format!("{y}年{month}{d}日") } else { format!("{d} {month} {y}") }
 }
 
 #[cfg(test)]
@@ -95,5 +97,14 @@ mod calendar_tests {
         assert_eq!(super::calendar_date(1_582_934_400), (2020, 2, 29));
         assert_eq!(super::calendar_date(1_767_225_599), (2025, 12, 31));
         assert_eq!(super::calendar_date(1_767_225_600), (2026, 1, 1));
+    }
+
+    #[test]
+    fn chinese_dates_start_with_the_year() {
+        i18n::set_language(i18n::Lang::Chinese);
+        let date = super::date(1_582_934_400);
+        i18n::set_language(i18n::Lang::English);
+        assert_eq!(date, "2020年2月29日");
+        assert_eq!(super::date(1_582_934_400), "29 Feb 2020");
     }
 }

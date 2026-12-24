@@ -79,6 +79,7 @@ impl StoreClient {
     pub async fn events(&self, app: AppId, count: u32) -> Result<Vec<GameEvent>> {
         let lang = match self.language.as_str() {
             "russian" => "8_0",
+            "schinese" => "6_0",
             _ => "0",
         };
         // Saved for an hour: news doesn't change that often.

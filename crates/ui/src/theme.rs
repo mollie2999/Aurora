@@ -494,7 +494,7 @@ fn text_tweak() -> egui::epaint::text::FontTweak {
 /// A system font file, mapped into memory instead of copied: only the parts
 /// actually drawn get loaded, and they count as shared file cache rather than
 /// the app's own memory (the CJK fonts are 70+ MB together).
-fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
+pub fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
@@ -1146,6 +1146,13 @@ mod tests {
             assert!(galley.size().x > 0.0);
             assert_eq!(galley.rows.len(), 1);
             assert!(galley.rows[0].glyphs.iter().all(|g| g.advance_width > 0.0 || g.chr == ' '));
+            // With a CJK font on the system, Chinese must not show as empty boxes.
+            if discovered.iter().any(|f| f.path.to_string_lossy().contains("CJK")) {
+                for fam in [FontFamily::Proportional, medium(), semibold(), bold()] {
+                    let covered = ui.fonts_mut(|f| f.has_glyphs(&egui::FontId::new(14.0, fam.clone()), "简体中文：设置、库与好友（已安装）"));
+                    assert!(covered, "no Chinese glyphs in {fam:?}");
+                }
+            }
             if !discovered.is_empty() {
                 ui.fonts(|f| {
                     let defs = f.definitions();

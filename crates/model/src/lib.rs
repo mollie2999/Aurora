@@ -135,6 +135,10 @@ pub struct OwnedApp {
     /// install folder (app info `extended/installscript`), when declared.
     #[serde(default)]
     pub install_script: Option<String>,
+    /// The Linux build is made for a newer Steam Linux Runtime than scout
+    /// (app info `config/app_mappings`), so it doesn't expect scout's libraries.
+    #[serde(default)]
+    pub newer_linux_runtime: bool,
 }
 
 /// A game's Steam Cloud setup, from its app info (`ufs`).

@@ -1766,9 +1766,11 @@ impl eframe::App for SteamApp {
             if !launch_dialog {
                 crate::launch_popup::show(self, &ctx);
             }
+            crate::bigpicture::show_desktop_osk(self, ui);
             crate::tray::show(self, &ctx);
         } else {
             crate::login::show(self, ui);
+            crate::bigpicture::show_desktop_osk(self, ui);
             crate::tray::show(self, &ctx);
         }
 
@@ -1790,10 +1792,14 @@ impl eframe::App for SteamApp {
         };
         self.registry.tick(env);
         self.apply_actions(&ctx, actions);
-        let keyboard_open = big_picture && if signed_in {
-            !launch_dialog && self.bigpicture.osk_open()
+        let keyboard_open = if big_picture {
+            if signed_in {
+                !launch_dialog && self.bigpicture.osk_open()
+            } else {
+                self.login.bp_osk_open
+            }
         } else {
-            self.login.bp_osk_open
+            self.bigpicture.desktop_osk_open
         };
         let desktop_osk_open = !signed_in && !big_picture && crate::login::desktop_osk_visible(self);
         let want_ime = !(keyboard_open || desktop_osk_open);

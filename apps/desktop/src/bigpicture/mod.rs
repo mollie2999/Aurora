@@ -233,6 +233,10 @@ pub struct BigPicture {
     query_changed: f64,
     submitted: String,
     pub(crate) search_osk_open: bool,
+    /// Overlay OSK toggled via `Steam + X` while in Desktop mode (outside Big Picture).
+    pub desktop_osk_open: bool,
+    desktop_osk_events: Vec<egui::Event>,
+    last_desktop_focus: Option<Id>,
     pub(crate) osk: osk::OskState,
     /// Chat: the message being typed, Enter pressed on a real keyboard, and
     /// conversations whose history was asked for.
@@ -346,6 +350,9 @@ impl BigPicture {
         self.chat_keys = false;
         self.library_search_open = false;
         self.search_osk_open = false;
+        self.desktop_osk_open = false;
+        self.desktop_osk_events.clear();
+        self.last_desktop_focus = None;
         self.osk.reset_focus();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -383,7 +390,20 @@ impl BigPicture {
     fn handle_pad_press(&mut self, ctx: &egui::Context, press: Press, focused: bool, playing: bool) -> bool {
         if focused && self.active {
             self.queued.push(press);
+        } else if !self.active && focused && press == Press::ToggleOsk {
+            self.desktop_osk_open = !self.desktop_osk_open;
+            if self.desktop_osk_open {
+                self.osk.reset_focus();
+            } else {
+                self.queued.clear();
+            }
+            self.device = Device::Pad;
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else if !self.active && focused && self.desktop_osk_open && press != Press::Guide {
+            self.queued.push(press);
+            self.device = Device::Pad;
         } else if press == Press::Guide && (focused || !playing) {
+            self.desktop_osk_open = false;
             if !self.active {
                 self.enter_requested(ctx, false, false);
             }
@@ -428,6 +448,9 @@ impl BigPicture {
     }
 
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
+        if !self.desktop_osk_events.is_empty() {
+            raw.events.append(&mut self.desktop_osk_events);
+        }
         for (key, modifiers) in self.modal_keys.drain(..) {
             for pressed in [true, false] {
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
@@ -655,18 +678,31 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
             PadEvent::Touchpads(pads) => {
-                let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
-                bp.osk.update_touchpads(pads, focused && bp.active && open);
+                let open = if bp.active {
+                    if signed_in { bp.osk_open() } else { app.login.bp_osk_open }
+                } else {
+                    bp.desktop_osk_open
+                };
+                bp.osk.update_touchpads(pads, focused && open);
             }
             PadEvent::ConfirmDown(down) => {
                 bp.osk.set_confirm_down(down);
             }
-            PadEvent::Press(press) if signed_in || bp.active => {
-                show_window |= bp.handle_pad_press(ctx, press, focused, playing);
+            PadEvent::Press(press) if signed_in || bp.active || press == Press::ToggleOsk || bp.desktop_osk_open => {
+                if press != Press::Guide || signed_in || bp.active {
+                    show_window |= bp.handle_pad_press(ctx, press, focused, playing);
+                }
             }
             PadEvent::Press(_) => {}
         }
     }
+    let osk_open = if bp.active {
+        if signed_in { bp.osk_open() } else { app.login.bp_osk_open }
+    } else {
+        bp.desktop_osk_open
+    };
+    // Keep Steam Deck desktop bindings (lizard mode) active in Desktop mode when not in a game or OSK.
+    client::set_desktop_controls_mode(!bp.active && !playing && !osk_open);
     bp.pad = Some(rx);
     show_window
 }
@@ -706,6 +742,138 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool) -> f32 {
 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
     login::show(app, ui);
+}
+
+fn push_desktop_key(events: &mut Vec<egui::Event>, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+    }
+}
+
+/// Convert an overlay OSK action into `egui::Event`s for Desktop mode text fields.
+/// Returns `true` when the overlay should be dismissed.
+fn queue_desktop_osk_action(
+    osk: &mut osk::OskState,
+    action: osk::OverlayAction,
+    events: &mut Vec<egui::Event>,
+    ctx: &egui::Context,
+) -> bool {
+    use egui::{Key, Modifiers};
+    use osk::OverlayAction;
+
+    if osk.ctrl
+        && let OverlayAction::Char(ch) = action
+    {
+        osk.ctrl = false;
+        osk.alt = false;
+        osk.shift = false;
+        match ch.to_ascii_lowercase() {
+            'a' | 'ф' => push_desktop_key(events, Key::A, Modifiers::COMMAND),
+            'c' | 'с' => events.push(egui::Event::Copy),
+            'v' | 'м' => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            'x' | 'ч' => events.push(egui::Event::Cut),
+            _ => {}
+        }
+        return false;
+    }
+
+    match action {
+        OverlayAction::Char(ch) => {
+            events.push(egui::Event::Text(ch.to_string()));
+            osk.shift = false;
+            osk.alt = false;
+        }
+        OverlayAction::Tab => {
+            let mods = if osk.shift { Modifiers::SHIFT } else { Modifiers::NONE };
+            osk.shift = false;
+            push_desktop_key(events, Key::Tab, mods);
+        }
+        OverlayAction::BackTab => {
+            osk.shift = false;
+            push_desktop_key(events, Key::Tab, Modifiers::SHIFT);
+        }
+        OverlayAction::Backspace => {
+            let mut mods = Modifiers::NONE;
+            if osk.ctrl {
+                mods.ctrl = true;
+                mods.command = true;
+            }
+            if osk.alt {
+                mods.alt = true;
+            }
+            osk.ctrl = false;
+            osk.alt = false;
+            push_desktop_key(events, Key::Backspace, mods);
+        }
+        OverlayAction::ForwardDelete => {
+            osk.alt = false;
+            push_desktop_key(events, Key::Delete, Modifiers::NONE);
+        }
+        OverlayAction::CaretLeft => push_desktop_key(events, Key::ArrowLeft, Modifiers::NONE),
+        OverlayAction::CaretRight => push_desktop_key(events, Key::ArrowRight, Modifiers::NONE),
+        OverlayAction::Home => push_desktop_key(events, Key::Home, Modifiers::NONE),
+        OverlayAction::End => push_desktop_key(events, Key::End, Modifiers::NONE),
+        OverlayAction::PageUp => push_desktop_key(events, Key::PageUp, Modifiers::NONE),
+        OverlayAction::PageDown => push_desktop_key(events, Key::PageDown, Modifiers::NONE),
+        OverlayAction::SelectAll => push_desktop_key(events, Key::A, Modifiers::COMMAND),
+        OverlayAction::Copy => events.push(egui::Event::Copy),
+        OverlayAction::Cut => events.push(egui::Event::Cut),
+        OverlayAction::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+        OverlayAction::Submit => push_desktop_key(events, Key::Enter, Modifiers::NONE),
+        OverlayAction::Hide | OverlayAction::Escape => return true,
+        OverlayAction::FunctionKey(n) => {
+            if let Some(&key) = [
+                Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
+                Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12,
+            ]
+            .get(usize::from(n.saturating_sub(1)))
+            {
+                push_desktop_key(events, key, Modifiers::NONE);
+            }
+        }
+    }
+    false
+}
+
+/// Draw the SteamOS overlay keyboard in Desktop mode when toggled via `Steam + X`.
+pub fn show_desktop_osk(app: &mut SteamApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+        app.bigpicture.last_desktop_focus = Some(focused_id);
+    }
+    if !app.bigpicture.desktop_osk_open {
+        return;
+    }
+    let screen = ui.max_rect();
+    let now = ctx.input(|i| i.time);
+    let t = app.prefs.theme.clone();
+    let bp = &mut app.bigpicture;
+    bp.osk.hover_haptics = app.prefs.osk_touchpad_haptics;
+    let s = bp.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
+
+    let mut osk_input = osk::OskInput::default();
+    for press in bp.queued.drain(..) {
+        osk_input.handle_press(press, false);
+    }
+    let actions = osk::draw_overlay(&mut bp.osk, ui, &t, s, screen, now, t!("Done"), osk_input);
+    let mut emitted = false;
+    for action in actions {
+        emitted = true;
+        if queue_desktop_osk_action(&mut bp.osk, action, &mut bp.desktop_osk_events, &ctx) {
+            bp.desktop_osk_open = false;
+            bp.queued.clear();
+            break;
+        }
+    }
+    if emitted {
+        // Restore focus to the last Desktop text field if a pointer/touch click on the OSK cleared it.
+        if ctx.memory(|m| m.focused()).is_none()
+            && let Some(prev_focus) = bp.last_desktop_focus
+        {
+            ctx.memory_mut(|m| m.request_focus(prev_focus));
+        }
+        ctx.request_repaint();
+    }
 }
 
 /// Draw Big Picture over the whole window.
@@ -1990,5 +2158,41 @@ mod layout_tests {
         assert!(bp.chat_keys && bp.osk_open());
         assert!(bp.close_osk());
         assert!(!bp.chat_keys && bp.page() == Page::Chat(ChatTarget::Friend(42)));
+    }
+
+    #[test]
+    fn leaving_big_picture_keeps_desktop_osk_and_event_forwarding_active() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.leave(&ctx);
+        assert!(!bp.active);
+        assert!(!bp.desktop_osk_open);
+
+        // Steam + X in Desktop mode toggles the overlay OSK open and queues subsequent pad presses.
+        assert!(!bp.handle_pad_press(&ctx, Press::ToggleOsk, true, false));
+        assert!(bp.desktop_osk_open);
+        assert!(!bp.handle_pad_press(&ctx, Press::Move(Dir::Right), true, false));
+        assert_eq!(bp.queued, [Press::Move(Dir::Right)]);
+
+        // Translating OSK actions queues egui events that feed_input injects on the next frame.
+        let mut events = Vec::new();
+        assert!(!queue_desktop_osk_action(&mut bp.osk, osk::OverlayAction::Char('a'), &mut events, &ctx));
+        assert!(!queue_desktop_osk_action(&mut bp.osk, osk::OverlayAction::Backspace, &mut events, &ctx));
+        assert!(!queue_desktop_osk_action(&mut bp.osk, osk::OverlayAction::Submit, &mut events, &ctx));
+        assert!(queue_desktop_osk_action(&mut bp.osk, osk::OverlayAction::Hide, &mut events, &ctx));
+        assert!(events.iter().any(|e| matches!(e, egui::Event::Text(s) if s == "a")));
+        assert!(events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. })));
+        assert!(events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })));
+
+        bp.desktop_osk_events = events;
+        let mut raw = egui::RawInput::default();
+        bp.feed_input(&mut raw);
+        assert!(bp.desktop_osk_events.is_empty());
+        assert!(!raw.events.is_empty());
+
+        // Steam + X again closes Desktop OSK cleanly.
+        assert!(!bp.handle_pad_press(&ctx, Press::ToggleOsk, true, false));
+        assert!(!bp.desktop_osk_open);
+        assert!(bp.queued.is_empty());
     }
 }

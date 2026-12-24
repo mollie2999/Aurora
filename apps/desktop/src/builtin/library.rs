@@ -2385,7 +2385,8 @@ impl Library {
         }
     }
 
-    fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    /// Find Steam's ids for non-Steam games saved without one, once.
+    fn backfill_shortcuts(&mut self, ctx: &Ctx) {
         if !self.shortcuts_backfilled && !ctx.local.steam_root.as_os_str().is_empty() && self.custom.iter().any(|g| g.steam_app_id.is_none()) {
             let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
             let shortcuts = local::shortcuts::load(&ctx.local.steam_root, account);
@@ -2397,6 +2398,35 @@ impl Library {
             }
             self.shortcuts_backfilled = true;
         }
+    }
+
+    /// Start a non-Steam game (the library's Play button and Big Picture's).
+    /// Whether it started; if not, a toast says why.
+    pub(crate) fn launch_custom(&mut self, ctx: &mut Ctx, i: usize) -> bool {
+        self.backfill_shortcuts(ctx);
+        let Some(g) = self.custom.get(i) else { return false };
+        // Windows programs run with Proton on Linux; shortcuts and
+        // admin-only programs go through the shell on Windows.
+        match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id) {
+            Ok(Some(mut child)) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                ctx.toast(e);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The non-Steam games' names, in `launch_custom`'s order.
+    pub(crate) fn custom_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.iter().map(|g| g.name.as_str())
+    }
+
+    fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i).cloned() else {
             self.custom_selected = None;
             return;
@@ -2410,15 +2440,7 @@ impl Library {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg).clicked() {
-                    // Windows programs run with Proton on Linux; shortcuts and
-                    // admin-only programs go through the shell on Windows.
-                    match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id) {
-                        Ok(Some(mut child)) => {
-                            std::thread::spawn(move || child.wait());
-                        }
-                        Ok(None) => {}
-                        Err(e) => ctx.toast(e),
-                    }
+                    self.launch_custom(ctx, i);
                 }
                 if let Some(dir) = std::path::Path::new(g.exe.trim().trim_matches('"')).parent() {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse local files"), w::Kind::Secondary, w::Size::Lg).clicked() {
@@ -5615,6 +5637,13 @@ mod themed_library_tests {
         let fallback = lib.sidebar_groups_with_history(&items, None, themes::LibraryGrouping::Installed, "Not installed", false);
         let fallback_labels: Vec<&str> = fallback.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(fallback_labels, vec!["Favorites", "Not installed"]);
+    }
+
+    #[test]
+    fn saved_non_steam_games_keep_their_order_for_big_picture() {
+        let mut lib = Library::default();
+        lib.load(r#"{"custom":[{"name":"Tekken 8","exe":"/games/t8.exe","args":"-dx12"},{"name":"Celeste","exe":"/games/celeste","args":""}]}"#);
+        assert_eq!(lib.custom_names().collect::<Vec<_>>(), ["Tekken 8", "Celeste"]);
     }
 
     #[test]

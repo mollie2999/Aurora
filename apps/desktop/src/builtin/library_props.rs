@@ -100,7 +100,7 @@ fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
         .iter()
         .map(|ext| dir.join(format!("{kind}.{ext}")))
         .find(|p| p.exists())
-        .map(|p| format!("file://{}", p.display().to_string().replace('\\', "/")))
+        .map(|p| crate::local_art::uri(&p))
 }
 
 /// Custom art the user picked for a game (capsule, hero, logo).
@@ -166,7 +166,7 @@ fn scan_steam_grid_capsules(steam_root: &std::path::Path, account_ids: &[u32]) -
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             let Some(app_str) = stem.strip_suffix('p') else { continue };
             let Ok(app_id) = app_str.parse::<AppId>() else { continue };
-            let uri = format!("file://{}", path.display().to_string().replace('\\', "/"));
+            let uri = crate::local_art::uri(&path);
             match best.get(&app_id) {
                 Some(&(prev_acct, prev_rank, _)) if (prev_acct, prev_rank) <= (acct_idx, rank) => {}
                 _ => {

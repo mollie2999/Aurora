@@ -107,6 +107,8 @@ pub const USER_SWITCH: &str = "\u{E756}";
 pub const QUESTION: &str = "\u{E3E8}";
 pub const SPEAKER_HIGH: &str = "\u{E44A}";
 pub const SPEAKER_X: &str = "\u{E45C}";
+pub const TREND_DOWN: &str = "\u{E4AC}";
+pub const HISTORY: &str = "\u{E1A0}";
 
 /// Map a short icon name (used in plugin manifests) to a glyph.
 pub fn by_name(name: &str) -> &'static str {

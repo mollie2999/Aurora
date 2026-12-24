@@ -485,7 +485,7 @@ pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Opt
     let opts = UserOptions::parse(&args.user);
     let mut cmd = finish(app, install_dir, &opts, command(app, install_dir, &opts, &connect)?);
     #[cfg(target_os = "linux")]
-    apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
+    apply_vk_overlay_env(&mut cmd, overlay, vk_overlay_allowed(app, install_dir));
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
@@ -1772,7 +1772,7 @@ fn spawn_for_host(
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
     {
-        apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
+        apply_vk_overlay_env(&mut cmd, overlay, vk_overlay_allowed(app, install_dir));
         apply_html_shim_env(&mut cmd, app, install_dir);
     }
     #[cfg(not(target_os = "linux"))]
@@ -2054,6 +2054,13 @@ fn apply_vk_overlay_env_with(cmd: &mut Command, port: u16, token: &str, lib: &Pa
         cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RO", pv_ro);
     }
     apply_hotkey_env(cmd);
+}
+
+/// The Vulkan layer runs inside the game, so games with anti-cheat never get
+/// it: the overlay is a window over the game there.
+#[cfg(target_os = "linux")]
+fn vk_overlay_allowed(app: &OwnedApp, install_dir: &Path) -> bool {
+    app_overlay_enabled(app.app_id) && anti_cheat(app, install_dir).is_none()
 }
 
 #[cfg(target_os = "linux")]
@@ -3872,6 +3879,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         // VAC comes from the store category.
         assert_eq!(anti_cheat(&app(vec![8], "game.exe"), &dir).as_deref(), Some("Valve Anti-Cheat"));
+        #[cfg(target_os = "linux")]
+        assert!(!vk_overlay_allowed(&app(vec![8], "game.exe"), &dir));
         // Clean folder: none.
         assert_eq!(anti_cheat(&app(vec![2, 22], "game.exe"), &dir), None);
         // Launch option through EAC's bootstrapper.

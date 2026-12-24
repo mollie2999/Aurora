@@ -84,6 +84,22 @@ impl Session {
         self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
     }
 
+    /// Whether this is the Linux Vulkan layer: only it reports the frame rate.
+    pub fn is_vulkan_layer(&self) -> bool {
+        self.fps.is_some()
+    }
+
+    /// Stop drawing and reacting to keys: another part of the same game (the
+    /// steamclient DLL and the Vulkan layer both connect under Proton) has
+    /// the overlay. Staying connected keeps the two from replacing each other.
+    pub fn stand_by(&mut self, main: &egui::Context) {
+        // No key has this code, so the hotkeys are off.
+        const NO_KEY: u32 = 0xFF;
+        self.send_config(0, NO_KEY, 0, NO_KEY);
+        self.set_open(false);
+        self.run(main, false, |_| {});
+    }
+
     pub fn take_screenshot(&self) {
         self.conn.send(&ToGame::TakeScreenshot);
     }
@@ -166,7 +182,7 @@ impl Session {
         }
     }
 
-    fn wake_now(&self) {
+    pub fn wake_now(&self) {
         *self.wake_at.lock().unwrap() = Some(Instant::now());
     }
 

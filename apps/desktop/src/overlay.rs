@@ -156,6 +156,8 @@ pub struct Overlay {
     preview: Option<String>,
     /// The running game draws the overlay itself.
     pub ingame: Option<crate::ingame::Session>,
+    /// Other connections of the running game, which only report the FPS.
+    standby: Vec<crate::ingame::Session>,
     /// Actions from in-game overlay frames, for the main window to apply.
     pending: Vec<Action>,
     /// Live FPS reported by the in-game hook.
@@ -241,6 +243,7 @@ impl Overlay {
             achievement_window_visible: false,
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
             ingame: None,
+            standby: Vec::new(),
             pending: Vec::new(),
             fps: None,
             screenshots: Vec::new(),
@@ -379,6 +382,7 @@ impl Overlay {
             st.cancel_placement();
         }
         self.ingame = None;
+        self.standby.clear();
         self.open = false;
         self.suspended = false;
         self.fps = None;
@@ -792,6 +796,45 @@ mod linux_tests {
     }
 }
 
+/// Let `next` draw the overlay and take its keys; returns the one that did so far.
+fn make_current(current: &mut Option<crate::ingame::Session>, next: crate::ingame::Session, ctx: &egui::Context) -> Option<crate::ingame::Session> {
+    // Shift+Tab to toggle overlay, F12 to take a screenshot.
+    next.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
+    let mut old = current.replace(next);
+    if let Some(old) = &mut old {
+        old.stand_by(ctx);
+    }
+    old
+}
+
+/// Read what the connections standing by sent: the frame rate, if any did.
+fn poll_standby(current: &mut Option<crate::ingame::Session>, standby: &mut Vec<crate::ingame::Session>) -> Option<u32> {
+    let mut fps = None;
+    standby.retain_mut(|s| {
+        let res = s.poll();
+        fps = res.fps.or(fps);
+        // Its key was pressed before it heard that it stands by.
+        s.set_open(false);
+        res.alive
+    });
+    if let (Some(_), Some(s)) = (fps, current) {
+        s.wake_now();
+    }
+    fps
+}
+
+/// Under Proton both our steamclient DLL and the Vulkan layer connect. The DLL
+/// draws: it also tells the game that the overlay is open (many pause then).
+/// The layer then only counts frames.
+fn prefer_dll(current: &mut Option<crate::ingame::Session>, standby: &mut Vec<crate::ingame::Session>, ctx: &egui::Context) {
+    if current.as_ref().is_some_and(|s| s.is_vulkan_layer())
+        && let Some(i) = standby.iter().position(|s| !s.is_vulkan_layer())
+    {
+        let dll = standby.remove(i);
+        standby.extend(make_current(current, dll, ctx));
+    }
+}
+
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Always drain completed background screenshot saves even if the game has
@@ -829,14 +872,22 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             let fonts = themes.manager.resolved.as_ref().and_then(|theme| theme.custom_fonts.as_ref());
             crate::ingame::Session::new(conn, ctx, &app._rt, &app.prefs.theme, fonts)
         };
-        // Shift+Tab to toggle overlay, F12 to take a screenshot.
-        session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
-        app.overlay.ingame = Some(session);
+        let app_id = session.conn.app_id;
+        app.overlay.standby.retain(|s| s.conn.app_id == app_id);
+        if let Some(old) = make_current(&mut app.overlay.ingame, session, ctx).filter(|s| s.conn.app_id == app_id) {
+            app.overlay.standby.push(old);
+        }
         // Let go of Shift+Tab now: the game handles it.
         app.overlay.checked = None;
         // A game can request a Steam page before its renderer connects.
         app.overlay.game_window = 0;
         app.overlay.suspended = false;
+    }
+    if let Some(fps) = poll_standby(&mut app.overlay.ingame, &mut app.overlay.standby) {
+        app.overlay.fps = Some(fps);
+    }
+    if !app.overlay.open {
+        prefer_dll(&mut app.overlay.ingame, &mut app.overlay.standby, ctx);
     }
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
     let Some(s) = app.overlay.ingame.as_mut() else { return };
@@ -844,6 +895,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
         app.overlay.ingame = None;
+        if let Some(next) = app.overlay.standby.pop() {
+            make_current(&mut app.overlay.ingame, next, ctx);
+        }
         app.overlay.open = false;
         app.overlay.fps = None;
         app.overlay.checked = None;
@@ -2300,6 +2354,73 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                     );
                 });
         });
+}
+
+#[cfg(all(test, not(windows)))]
+mod standby_tests {
+    use super::{make_current, poll_standby, prefer_dll};
+    use crate::ingame::Session;
+    use client::ingame::wire::{FromGame, ToGame, read_message, write_message};
+    use std::net::TcpStream;
+
+    fn next(game: &mut TcpStream) -> ToGame {
+        ToGame::decode(&read_message(game).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dll_draws_while_the_vulkan_layer_counts_frames() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(client::ingame::accept_tcp(listener, |_| Some(620)));
+        let main = egui::Context::default();
+        let connect = |pid| {
+            let mut game = TcpStream::connect(addr).unwrap();
+            game.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write_message(&mut game, &FromGame::Hello { token: "t".into(), pid, width: 640, height: 480 }.encode()).unwrap();
+            let conn = loop {
+                if let Some(c) = client::ingame::take_new().pop() {
+                    break c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            (game, Session::new(conn, &main, &rt, &ui::Theme::default(), None))
+        };
+        let (mut current, mut standby) = (None, Vec::new());
+        let (mut dll, session) = connect(1);
+        assert!(make_current(&mut current, session, &main).is_none());
+        let (mut layer, session) = connect(2);
+        standby.extend(make_current(&mut current, session, &main));
+
+        // The layer connected last and draws, until its frame rate tells what it is.
+        prefer_dll(&mut current, &mut standby, &main);
+        assert_eq!(current.as_ref().unwrap().conn.pid, 2);
+        write_message(&mut layer, &FromGame::Fps(60).encode()).unwrap();
+        while current.as_mut().unwrap().poll().fps.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        prefer_dll(&mut current, &mut standby, &main);
+        assert_eq!((current.as_ref().unwrap().conn.pid, standby.len()), (1, 1));
+
+        // Both stay connected, and the frame rate still arrives.
+        write_message(&mut layer, &FromGame::Fps(75).encode()).unwrap();
+        let fps = loop {
+            if let Some(n) = poll_standby(&mut current, &mut standby) {
+                break n;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!((fps, standby.len()), (75, 1));
+
+        // Hotkeys: on, off (standing by), on again for the DLL; on, off for the layer.
+        let keys = |game: &mut TcpStream| loop {
+            if let ToGame::Config { overlay_vk, .. } = next(game) {
+                break overlay_vk;
+            }
+        };
+        assert_eq!([keys(&mut dll), keys(&mut dll), keys(&mut dll)], [0x09, 0xFF, 0x09]);
+        assert_eq!([keys(&mut layer), keys(&mut layer)], [0x09, 0xFF]);
+    }
 }
 
 #[cfg(test)]

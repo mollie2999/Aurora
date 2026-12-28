@@ -1935,13 +1935,22 @@ pub fn currency_country(code: i32) -> Option<&'static str> {
     })
 }
 
+/// The countries where Steam's store prices are in euros, as the store itself
+/// answered for each country code in December 2026.
+const EURO_STORES: &str = "ad al at ax ba be bg cy cz de dk ee es fi fo fr gf gi gp gr hr hu ie it lt lu lv mc me mk mq mt nc nl pf pt re \
+    ro rs se si sj sk sm va";
+
 /// The `cc` to load the store with: your wallet's country, like Steam's own
-/// client, so a VPN doesn't change the currency. The IP country (from
-/// sign-in) is only a fallback for accounts without a wallet. `None` = not
-/// known yet.
+/// client, so a VPN doesn't change the currency. Many countries share the euro,
+/// and games and prices differ a little between them: there the IP country (from
+/// sign-in) counts when its store is in euros. The dollar is shared too, but a
+/// game can cost five times as much in one country as in another, so a dollar
+/// wallet gets the American store. Without a wallet the IP country is all there
+/// is. `None` = not known yet.
 pub fn store_country(wallet_currency: Option<i32>, ip_country: &str) -> Option<String> {
-    let wallet = wallet_currency.and_then(currency_country).map(str::to_string);
-    wallet.or_else(|| Some(ip_country.to_lowercase()).filter(|c| !c.is_empty()))
+    let ip = Some(ip_country.to_lowercase()).filter(|c| !c.is_empty());
+    let euro = ip.clone().filter(|ip| wallet_currency == Some(3) && EURO_STORES.split(' ').any(|c| c == ip));
+    euro.or_else(|| wallet_currency.and_then(currency_country).map(str::to_string)).or(ip)
 }
 
 #[cfg(test)]
@@ -1978,6 +1987,26 @@ mod store_country_tests {
         assert_eq!(store_country(Some(0), "DE").as_deref(), Some("de"));
         // Nothing yet: wait.
         assert_eq!(store_country(None, ""), None);
+    }
+
+    #[test]
+    fn a_euro_wallet_gets_the_store_of_its_own_country() {
+        // Dying Light (239140) is sold in France and missing in Germany.
+        assert_eq!(store_country(Some(3), "FR").as_deref(), Some("fr"));
+        assert_eq!(store_country(Some(3), "DE").as_deref(), Some("de"));
+        // In a country with other prices.
+        assert_eq!(store_country(Some(3), "CH").as_deref(), Some("de"));
+        // Dollar prices differ too much to guess from the connection.
+        for ip in ["AR", "TR", "FR", "US", ""] {
+            assert_eq!(store_country(Some(1), ip).as_deref(), Some("us"), "{ip}");
+        }
+        // The country isn't known yet, or isn't a code at all.
+        assert_eq!(store_country(Some(3), "").as_deref(), Some("de"));
+        assert_eq!(store_country(Some(3), "fr gf").as_deref(), Some("de"));
+        assert!(EURO_STORES.split(' ').all(|c| c.len() == 2));
+        for own in ["us", "gb", "ch", "pl", "no", "ua", "jp", "ca"] {
+            assert!(!EURO_STORES.contains(own), "{own}");
+        }
     }
 }
 

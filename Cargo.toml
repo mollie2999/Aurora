@@ -35,8 +35,8 @@ protox = "0.10"
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
-rsa = "0.9"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rand = "0.8"
 base64 = "0.22"
 directories = "6"

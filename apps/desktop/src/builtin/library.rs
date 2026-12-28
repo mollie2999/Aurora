@@ -4599,7 +4599,7 @@ impl ActivityGroup {
             Self::NoActivity => t!("No recorded activity").to_string(),
             Self::Year(std::cmp::Reverse(year)) => year.to_string(),
             Self::Month(std::cmp::Reverse((year, month))) => {
-                let months = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
+                let months = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May|month"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
                 let name = months[(month - 1) as usize];
                 if year == current_year {
                     name.to_string()

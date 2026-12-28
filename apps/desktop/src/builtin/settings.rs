@@ -403,11 +403,17 @@ fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_a
     }
 }
 
+/// Leaves room for a [`toggle`] at the right of a text that wraps.
+fn beside_switch(ui: &mut Ui) {
+    ui.set_max_width(ui.available_width() - 40.0 - 2.0 * ui.spacing().item_spacing.x);
+}
+
 pub(crate) fn switch(ui: &mut Ui, t: &Theme, title: &str, body: &str, value: &mut bool) {
     egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                beside_switch(ui);
                 ui.label(w::text_medium(title, 14.0, t.text));
                 if !body.is_empty() {
                     ui.add(egui::Label::new(w::text(body, 12.5, t.text_dim)).wrap());
@@ -585,13 +591,9 @@ fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
         ui.add(egui::Slider::new(&mut f.scroll_speed, 0.5..=5.0).step_by(0.25).custom_formatter(|v, _| format!("{v:.2}×")));
     });
     ui.add_space(8.0);
-    row(ui, t!("Smooth scrolling"), t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."), &mut |ui| {
-        ui.add(toggle(&mut f.smooth_scroll));
-    });
-    ui.add_space(8.0);
-    row(ui, t!("Limit to 60 fps"), t!("Draw the window at most 60 times a second, even on faster monitors. Uses less CPU and GPU while scrolling or animating."), &mut |ui| {
-        ui.add(toggle(&mut f.cap_fps));
-    });
+    switch(ui, t, t!("Smooth scrolling"), t!("Glide each mouse wheel step over a few frames. Off: the page jumps the whole step at once."), &mut f.smooth_scroll);
+    ui.add_space(2.0);
+    switch(ui, t, t!("Limit to 60 fps"), t!("Draw the window at most 60 times a second, even on faster monitors. Uses less CPU and GPU while scrolling or animating."), &mut f.cap_fps);
     let mut stored = flags.lock().unwrap();
     stored.scroll_speed = f.scroll_speed;
     stored.smooth_scroll = f.smooth_scroll;
@@ -1045,6 +1047,7 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         let row = |ui: &mut Ui, title: &str, body: &str, value: &mut bool| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    beside_switch(ui);
                     ui.label(w::text_semibold(title, 14.5, t.text));
                     ui.label(w::text(body, 12.5, t.text_dim));
                 });
@@ -1065,6 +1068,7 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                beside_switch(ui);
                 ui.label(w::text_semibold(t!("Open steam:// links with Aurora"), 14.5, t.text));
                 ui.add(egui::Label::new(w::text(t!("Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), 12.5, t.text_dim)).wrap());
             });

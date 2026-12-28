@@ -16,6 +16,7 @@
 pub mod hls;
 pub mod live;
 pub mod mp4;
+pub mod proxy;
 pub mod widget;
 mod yuv;
 
@@ -29,6 +30,7 @@ mod pulse;
 #[cfg(windows)]
 mod wasapi;
 
+use proxy::{PROXIES, Proxies};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -659,6 +661,17 @@ fn is_allowed_trusted_cdn_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether media that came from `peer` is dropped.
+fn refuses_peer(url: &reqwest::Url, peer: std::net::SocketAddr, proxies: &Proxies) -> bool {
+    if proxies.contains(peer) {
+        false
+    } else if is_trusted_https_steam_cdn_url(url) {
+        !is_allowed_trusted_cdn_ip(peer.ip())
+    } else {
+        !is_public_ip(peer.ip())
+    }
+}
+
 fn validate_media_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "https" | "http") {
         return Err("unsupported media scheme".into());
@@ -714,8 +727,12 @@ fn is_trusted_https_steam_cdn_url(url: &reqwest::Url) -> bool {
         && url.host_str().is_some_and(is_trusted_steam_cdn_host)
 }
 
-fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+/// The addresses of a media host, or of one of `proxies`, which may be private.
+fn resolve_public_addrs(host: &str, proxies: &Proxies) -> Result<Vec<std::net::SocketAddr>, String> {
     use std::net::ToSocketAddrs;
+    if let Some(found) = proxies.resolve(host) {
+        return found.map_err(|e| e.to_string());
+    }
     let mut out = Vec::new();
     for addr in (host, 0).to_socket_addrs().map_err(|e| e.to_string())? {
         if !is_public_ip(addr.ip()) {
@@ -736,7 +753,7 @@ fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String>
 /// hosts still go through `resolve_public_addrs` as defense in depth.
 fn resolve_trusted_cdn_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
     if !is_trusted_steam_cdn_host(host) {
-        return resolve_public_addrs(host);
+        return resolve_public_addrs(host, &PROXIES);
     }
     use std::net::ToSocketAddrs;
     let mut out = Vec::new();
@@ -759,7 +776,7 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host, &PROXIES))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -899,15 +916,7 @@ async fn fetch(
         }
         match req.send().await.and_then(|r| r.error_for_status()) {
             Ok(mut r) => {
-                if enforce_public_ip
-                    && r.remote_addr().is_some_and(|a| {
-                        if is_trusted_https_steam_cdn_url(r.url()) {
-                            !is_allowed_trusted_cdn_ip(a.ip())
-                        } else {
-                            !is_public_ip(a.ip())
-                        }
-                    })
-                {
+                if enforce_public_ip && r.remote_addr().is_some_and(|a| refuses_peer(r.url(), a, &PROXIES)) {
                     if let Some(addr) = r.remote_addr() {
                         tracing::warn!("video: blocked response from non-public IP {addr} for {url}");
                     }
@@ -1293,6 +1302,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_configured_proxy_may_be_private() {
+        let proxies = Proxies::new(["http://127.0.0.1:7890", "http://localhost:7891"].map(String::from).into_iter());
+        assert!(resolve_public_addrs("localhost", &proxies).is_ok());
+        assert!(resolve_public_addrs("localhost", &Proxies::default()).is_err());
+        for url in ["https://video.akamai.steamstatic.com/a.m3u8", "http://192.0.2.1/a.mp4"] {
+            let url = reqwest::Url::parse(url).unwrap();
+            let refused = |peer: &str| refuses_peer(&url, peer.parse().unwrap(), &proxies);
+            assert!(!refused("127.0.0.1:7890") && !refused("127.0.0.1:7891"), "{url}");
+            assert!(refused("127.0.0.1:443") && refused("[::1]:7890"), "{url}");
+        }
+    }
+
+    #[test]
     fn trusted_https_steam_cdn_media_policy() {
         for trusted in [
             "https://video.fastly.steamstatic.com/store_trailers/1/hls_master.m3u8",
@@ -1324,7 +1346,7 @@ mod tests {
             let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
         }
-        assert!(resolve_public_addrs("198.18.0.1").is_err());
+        assert!(resolve_public_addrs("198.18.0.1", &PROXIES).is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
     }

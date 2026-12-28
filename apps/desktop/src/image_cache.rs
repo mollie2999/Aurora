@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use video::proxy::{PROXIES, Proxies};
 
 /// Pictures older than this are checked again (in the background).
 const FRESH_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -304,13 +305,7 @@ impl BytesLoader for ImageCache {
                 }
             }
             match req.send().await {
-                Ok(resp) if resp.remote_addr().is_some_and(|a| {
-                    if is_trusted_https_steam_cdn_url(resp.url()) {
-                        !is_allowed_trusted_cdn_ip(a.ip())
-                    } else {
-                        !is_public_ip(a.ip())
-                    }
-                }) => {
+                Ok(resp) if resp.remote_addr().is_some_and(|a| refuses_peer(resp.url(), a, &PROXIES)) => {
                     if let Some(addr) = resp.remote_addr() {
                         tracing::warn!("image_cache: blocked response from non-public IP {addr} for {uri}");
                     }
@@ -580,6 +575,20 @@ fn is_allowed_trusted_cdn_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether a picture that came from `peer` is dropped. Through a proxy the
+/// peer is the proxy, often one on this computer. The picture's address and
+/// the redirects are checked before the request all the same, but the proxy
+/// looks the name up: we can't see where it leads.
+fn refuses_peer(url: &reqwest::Url, peer: std::net::SocketAddr, proxies: &Proxies) -> bool {
+    if proxies.contains(peer) {
+        false
+    } else if is_trusted_https_steam_cdn_url(url) {
+        !is_allowed_trusted_cdn_ip(peer.ip())
+    } else {
+        !is_public_ip(peer.ip())
+    }
+}
+
 fn validate_parsed_image_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("unsupported image scheme".into());
@@ -610,8 +619,12 @@ fn validate_parsed_image_url(url: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+/// The addresses of a picture's host, or of one of `proxies`, which may be private.
+fn resolve_public_addrs(host: &str, proxies: &Proxies) -> Result<Vec<std::net::SocketAddr>, String> {
     use std::net::ToSocketAddrs;
+    if let Some(found) = proxies.resolve(host) {
+        return found.map_err(|e| e.to_string());
+    }
     let mut out = Vec::new();
     for addr in (host, 0).to_socket_addrs().map_err(|e| e.to_string())? {
         if !is_public_ip(addr.ip()) {
@@ -632,7 +645,7 @@ fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String>
 /// hosts still go through `resolve_public_addrs` as defense in depth.
 fn resolve_trusted_cdn_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
     if !is_trusted_steam_cdn_host(host) {
-        return resolve_public_addrs(host);
+        return resolve_public_addrs(host, &PROXIES);
     }
     use std::net::ToSocketAddrs;
     let mut out = Vec::new();
@@ -655,7 +668,7 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host, &PROXIES))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -706,7 +719,7 @@ fn is_trusted_https_steam_cdn_url(url: &reqwest::Url) -> bool {
         && url.host_str().is_some_and(is_trusted_steam_cdn_host)
 }
 
-fn build_http_client() -> reqwest::Client {
+fn http_client_builder() -> reqwest::ClientBuilder {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             tracing::warn!("image_cache: blocked redirect (too many redirects) to {}", attempt.url());
@@ -735,8 +748,10 @@ fn build_http_client() -> reqwest::Client {
         .timeout(Duration::from_secs(30))
         .redirect(redirect)
         .dns_resolver(Arc::new(PublicDnsResolver))
-        .build()
-        .unwrap_or_default()
+}
+
+fn build_http_client() -> reqwest::Client {
+    http_client_builder().build().unwrap_or_default()
 }
 
 fn build_trusted_https_client() -> reqwest::Client {
@@ -882,11 +897,49 @@ mod tests {
 
         assert!(validate_image_url("http://2130706433/a.png").is_err());
         assert!(validate_image_url("http://0177.0.0.1/a.png").is_err());
-        assert!(resolve_public_addrs("127.0.0.1").is_err());
-        assert!(resolve_public_addrs("169.254.169.254").is_err());
-        assert!(resolve_public_addrs("198.18.0.1").is_err());
+        assert!(resolve_public_addrs("127.0.0.1", &PROXIES).is_err());
+        assert!(resolve_public_addrs("169.254.169.254", &PROXIES).is_err());
+        assert!(resolve_public_addrs("198.18.0.1", &PROXIES).is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
+    }
+
+    #[tokio::test]
+    async fn pictures_arrive_through_a_local_proxy() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = proxy.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = sock.read(&mut req).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npicture").unwrap();
+            String::from_utf8_lossy(&req[..n]).into_owned()
+        });
+        let http = http_client_builder().proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap()).build().unwrap();
+        // 192.0.2.1 is reserved for examples: nothing but the proxy answers for it.
+        let resp = http.get("http://192.0.2.1/a.jpg").send().await.unwrap();
+        let (url, peer) = (resp.url().clone(), resp.remote_addr().unwrap());
+        assert_eq!(peer, addr);
+        let proxies = |host: &str| Proxies::new([format!("http://{host}:{}", addr.port())].into_iter());
+        let (given, named) = (proxies("127.0.0.1"), proxies("localhost"));
+        assert!(!refuses_peer(&url, peer, &given));
+        // A proxy given by name is known by its address once it was looked up.
+        assert!(refuses_peer(&url, peer, &named));
+        assert!(resolve_public_addrs("localhost", &given).is_err());
+        assert!(resolve_public_addrs("localhost", &named).is_ok());
+        assert!(!refuses_peer(&url, peer, &named));
+        assert_eq!(read_image_bytes(resp).await.unwrap(), b"picture");
+        let request = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
+        assert!(request.starts_with("GET http://192.0.2.1/a.jpg"), "not asked as a proxy: {request}");
+
+        // Without a proxy, or from another address than the proxy's, the check stays.
+        let cdn = reqwest::Url::parse("https://shared.fastly.steamstatic.com/a.jpg").unwrap();
+        for url in [&url, &cdn] {
+            assert!(refuses_peer(url, peer, &Proxies::default()));
+            for proxies in [&given, &named] {
+                assert!(refuses_peer(url, "127.0.0.1:1".parse().unwrap(), proxies));
+            }
+        }
     }
 
     #[test]

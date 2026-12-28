@@ -6,7 +6,7 @@ use ui::widgets::EditMenu;
 use i18n::t;
 use crate::app::SteamApp;
 use client::{Command, Guard, state::Phase};
-use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +28,8 @@ pub struct LoginForm {
     /// The last failure came from a password attempt (show its error even after
     /// the background QR refresh clears `state.last_error`).
     pub(crate) password_error: Option<String>,
+    /// The password of the form was refused: its field gets the keyboard back.
+    pub(crate) refused: bool,
     pub(crate) qr_requested: bool,
     pub(crate) qr_failed: bool,
     pub(crate) qr_cache: Option<(String, Vec<bool>, usize)>,
@@ -41,6 +43,8 @@ pub struct LoginForm {
     pub(crate) osk_manual: Option<bool>,
     pub(crate) osk: crate::bigpicture::login::OskState,
     pub(crate) show_password: bool,
+    /// Not to be kept among the saved accounts once it is signed in.
+    pub(crate) forget: bool,
     pub(crate) bp_osk_open: bool,
     pub(crate) bp_forget_confirm: Option<(String, f64)>,
 }
@@ -49,6 +53,7 @@ impl LoginForm {
     pub fn on_failed(&mut self, msg: &str) {
         if self.submitted {
             self.password_error = Some(msg.to_string());
+            self.refused = self.signing_in.is_none();
         } else {
             self.qr_failed = true;
         }
@@ -56,6 +61,20 @@ impl LoginForm {
         self.qr_requested = false;
         self.signing_in = None;
         self.show_password = false;
+    }
+
+    /// Whether the account that signed in is not to be kept. "Remember me" is
+    /// about the account of the form: a saved one stays saved.
+    pub(crate) fn not_kept(&self) -> bool {
+        self.forget && self.signing_in.is_none()
+    }
+
+    /// Back from the form to the saved accounts: nothing in it holds for them.
+    fn leave(&mut self) {
+        self.adding = false;
+        self.password_error = None;
+        self.password.clear();
+        self.forget = false;
     }
 
     pub(crate) fn submit_password(&mut self) -> Command {
@@ -66,6 +85,16 @@ impl LoginForm {
             account: self.account.trim().to_string(),
             password: std::mem::take(&mut self.password),
         }
+    }
+}
+
+/// Keeps no history of a field for a password or a code. egui holds what was
+/// typed as long as the program runs, and Ctrl+Z would bring it back after it
+/// was sent, for whoever sits there next.
+pub(crate) fn no_undo(resp: &Response) {
+    if let Some(mut state) = egui::TextEdit::load_state(&resp.ctx, resp.id) {
+        state.clear_undoer();
+        state.store(&resp.ctx, resp.id);
     }
 }
 
@@ -105,17 +134,65 @@ pub fn wants_tall_window(app: &SteamApp) -> bool {
     )
 }
 
-const BAR: f32 = 34.0;
-
-pub fn show(app: &mut SteamApp, ui: &mut Ui) {
-    let t = app.prefs.theme.clone();
-    let show_form = shows_form(app);
-    let phase = app.state.phase.clone();
-    // Ask Steam for a QR code as soon as the form is visible.
-    if show_form && phase == Phase::LoggedOut && !app.login.qr_requested && !app.login.qr_failed {
+/// Ask Steam for a QR code as soon as the form is visible.
+pub(crate) fn ask_qr(app: &mut SteamApp) {
+    if shows_form(app) && app.state.phase == Phase::LoggedOut && !app.login.qr_requested && !app.login.qr_failed {
         app.login.qr_requested = true;
         app.client.send(Command::LoginQr);
     }
+}
+
+/// Sign in with a saved account.
+pub(crate) fn sign_in_saved(app: &mut SteamApp, account: String) {
+    app.login.submitted = true;
+    app.login.signing_in = Some(account.clone());
+    app.client.send(Command::LoginSaved { account });
+}
+
+/// Remove a saved account from this computer.
+pub(crate) fn forget(app: &mut SteamApp, account: &str) {
+    client::store::remove(account);
+    app.saved = client::store::load();
+}
+
+/// The form, for an account that is not saved.
+pub(crate) fn add_account(app: &mut SteamApp) {
+    app.login.adding = true;
+    app.login.password_error = None;
+    app.state.last_error = None;
+}
+
+/// Back from the form to the saved accounts.
+pub(crate) fn to_saved(app: &mut SteamApp) {
+    app.login.leave();
+}
+
+/// Give up the sign-in that is going on.
+pub(crate) fn cancel(app: &mut SteamApp) {
+    app.client.send(Command::CancelLogin);
+    app.login.submitted = false;
+    app.login.signing_in = None;
+    app.login.code.clear();
+}
+
+/// The language that the first start asked for.
+pub(crate) fn set_language(app: &mut SteamApp, lang: i18n::Lang) {
+    i18n::set_language(lang);
+    app.prefs.language = Some(lang.code().to_string());
+    app.prefs.language_asked = true;
+    app.ask_language = None;
+}
+
+const BAR: f32 = 34.0;
+
+pub fn show(app: &mut SteamApp, ui: &mut Ui) {
+    if ui::steam(&app.prefs.theme) && crate::steam::login::show(app, ui) {
+        return;
+    }
+    let t = app.prefs.theme.clone();
+    let show_form = shows_form(app);
+    let phase = app.state.phase.clone();
+    ask_qr(app);
     let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Center);
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| {
         let full = ui.max_rect();
@@ -178,10 +255,7 @@ fn language(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     ui.add_space(8.0);
     let go = w::button(ui, t, Some(icons::ARROW_RIGHT), t!("Continue"), w::Kind::Primary, w::Size::Md).clicked();
     if go || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        i18n::set_language(pick);
-        app.prefs.language = Some(pick.code().to_string());
-        app.prefs.language_asked = true;
-        app.ask_language = None;
+        set_language(app, pick);
     }
 }
 
@@ -221,9 +295,7 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.ctx().request_repaint();
         ui.add_space(14.0);
         if ui.link(w::text(t!("Cancel"), 12.5, t.text_dim)).clicked() {
-            app.client.send(Command::CancelLogin);
-            app.login.submitted = false;
-            app.login.signing_in = None;
+            cancel(app);
         }
     });
 }
@@ -246,7 +318,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let per_row = (((ui.available_width() + gap) / (tile.x + gap)).floor() as usize).max(1);
     let row_w = per_row.min(count) as f32 * (tile.x + gap) - gap;
     let mut login = None;
-    let mut forget = None;
+    let mut remove = None;
     let mut add = false;
     let accounts = app.saved.clone();
     egui::ScrollArea::vertical().max_height(ui.available_height() - 10.0).show(ui, |ui| {
@@ -276,7 +348,7 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                             ui.painter().text(x.center(), Align2::CENTER_CENTER, icons::X, w::font(11.0), t.text);
                         }
                         if xr.on_hover_text(t!("Remove from this PC")).clicked() {
-                            forget = Some(acc.account_name.clone());
+                            remove = Some(acc.account_name.clone());
                         } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             login = Some(acc.account_name.clone());
                         }
@@ -294,18 +366,13 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         }
     });
     if let Some(account) = login {
-        app.login.submitted = true;
-        app.login.signing_in = Some(account.clone());
-        app.client.send(Command::LoginSaved { account });
+        sign_in_saved(app, account);
     }
-    if let Some(account) = forget {
-        client::store::remove(&account);
-        app.saved = client::store::load();
+    if let Some(account) = remove {
+        forget(app, &account);
     }
     if add {
-        app.login.adding = true;
-        app.login.password_error = None;
-        app.state.last_error = None;
+        add_account(app);
     }
 }
 
@@ -366,6 +433,10 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                             .desired_width(pass_w)
                             .margin(vec2(12.0, 9.0)),
                     ).with_edit_menu();
+                    no_undo(&pass);
+                    if std::mem::take(&mut app.login.refused) && !osk_open {
+                        pass.request_focus();
+                    }
                     if pass.gained_focus() || pass.clicked() {
                         app.login.osk_field = Some(LoginField::Password);
                     }
@@ -410,8 +481,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                 if !app.saved.is_empty() {
                     ui.label(w::text("·", 12.5, t.text_faint));
                     if ui.link(w::text(t!("Saved accounts"), 12.5, t.text_dim)).clicked() {
-                        app.login.adding = false;
-                        app.login.password_error = None;
+                        to_saved(app);
                     }
                 }
             });
@@ -424,7 +494,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
             let qr_side = if osk_open { 164.0 } else { 190.0 };
             let (rect, _) = ui.allocate_exact_size(vec2(qr_side, qr_side), Sense::hover());
             match phase {
-                Phase::Qr(url) => draw_qr(ui, &mut app.login.qr_cache, url, rect),
+                Phase::Qr(url) => draw_qr(ui, &mut app.login.qr_cache, url, rect, 12.0),
                 _ if app.login.qr_failed => {
                     ui.painter().rect_filled(rect, t.corner(), t.raised);
                     ui.painter().text(rect.center() - vec2(0.0, 16.0), Align2::CENTER_CENTER, icons::QR, w::font(36.0), t.text_faint);
@@ -502,7 +572,8 @@ pub(crate) fn apply_guard_osk_key(
     }
 }
 
-pub(crate) fn draw_qr(ui: &Ui, cache: &mut Option<(String, Vec<bool>, usize)>, url: &str, rect: Rect) {
+/// `margin`: the white edge around the code.
+pub(crate) fn draw_qr(ui: &Ui, cache: &mut Option<(String, Vec<bool>, usize)>, url: &str, rect: Rect, margin: f32) {
     if cache.as_ref().is_none_or(|(u, _, _)| u != url) {
         *cache = qrcode::QrCode::new(url.as_bytes()).ok().map(|code| {
             let width = code.width();
@@ -513,7 +584,7 @@ pub(crate) fn draw_qr(ui: &Ui, cache: &mut Option<(String, Vec<bool>, usize)>, u
     let Some((_, dark, n)) = cache else { return };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
-    let inner = rect.shrink(12.0);
+    let inner = rect.shrink(margin);
     let cell = inner.width() / *n as f32;
     for y in 0..*n {
         for x in 0..*n {
@@ -572,6 +643,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
                 .desired_width(f32::INFINITY)
                 .margin(vec2(12.0, if osk_open { 8.0 } else { 12.0 })),
         ).with_edit_menu();
+        no_undo(&field);
         if field.gained_focus() || field.clicked() {
             app.login.osk_field = Some(LoginField::GuardCode);
         }
@@ -596,8 +668,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
 
     ui.add_space(8.0);
     if ui.link(w::text(t!("Cancel"), 13.0, t.text_dim)).clicked() {
-        app.client.send(Command::CancelLogin);
-        app.login.submitted = false;
+        cancel(app);
     }
 
     if code.is_some() && osk_open {
@@ -680,6 +751,49 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_z_does_not_bring_back_a_password_that_was_sent() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut form = LoginForm { account: "demo".into(), ..Default::default() };
+        let mut most = 0;
+        for i in 0..60 {
+            let events = match i {
+                2..=7 => vec![egui::Event::Text("secret"[i - 2..i - 1].into())],
+                40..=43 => vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }],
+                _ => vec![],
+            };
+            // Somebody was signed in for a while: the form was gone.
+            let shown = !(22..36).contains(&i);
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, time: Some(i as f64 * 0.25), events, ..Default::default() }, |ui| {
+                if shown {
+                    let field = ui.add(egui::TextEdit::singleline(&mut form.password).password(true));
+                    no_undo(&field);
+                    field.request_focus();
+                }
+            });
+            out.textures_delta.clear();
+            most = most.max(form.password.len());
+            if i == 20 {
+                assert!(matches!(form.submit_password(), Command::LoginPassword { password, .. } if password == "secret"));
+            } else if i > 20 {
+                assert_eq!(form.password, "", "frame {i}");
+            }
+        }
+        assert_eq!(most, 6, "it was typed");
+    }
+
+    #[test]
+    fn remember_me_is_not_about_a_saved_account() {
+        let mut form = LoginForm { adding: true, forget: true, password: "half".into(), ..Default::default() };
+        assert!(form.not_kept(), "the account of the form");
+        // A saved account that signs in while the box is still off, from any of the windows.
+        form.signing_in = Some("demo".into());
+        assert!(!form.not_kept());
+        form.leave();
+        assert!(!form.forget && !form.adding && form.password.is_empty());
+    }
+
+    #[test]
     fn password_error_survives_background_qr_refresh_and_clears_on_resubmit() {
         let mut form = LoginForm {
             account: "alice".into(),
@@ -693,6 +807,7 @@ mod tests {
 
         // Password login fails: error is kept on LoginForm even though QR resets.
         form.on_failed("Incorrect account name or password");
+        assert!(std::mem::take(&mut form.refused), "the field gets the keyboard back");
         assert_eq!(form.password_error.as_deref(), Some("Incorrect account name or password"));
         assert!(!form.submitted);
         assert!(!form.qr_requested);
@@ -700,6 +815,7 @@ mod tests {
 
         // A later QR expiry (submitted == false) must not wipe the password error.
         form.on_failed("The login session expired, try again");
+        assert!(!form.refused);
         assert!(form.qr_failed);
         assert_eq!(form.password_error.as_deref(), Some("Incorrect account name or password"));
 

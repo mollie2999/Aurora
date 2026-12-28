@@ -706,6 +706,13 @@ pub fn focus_game_keeping_overlay_top(
     res
 }
 
+/// Raise the window of the process `pid` with that title and give it the keyboard.
+pub fn bring_to_front(pid: u32, title: &str) -> Result<(), String> {
+    let window = find_overlay_window(pid, title)
+        .ok_or("hyprland does not know the window")?;
+    focus_game_keeping_overlay_top(&window.address, Some(&window.address))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

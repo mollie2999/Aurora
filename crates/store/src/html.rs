@@ -33,7 +33,7 @@ pub fn text(s: &str) -> String {
         .join(" ")
 }
 
-fn decode(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('&') {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -86,7 +86,7 @@ fn decode(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn attr(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn attr(tag: &str, name: &str) -> Option<String> {
     let i = tag.find(&format!("{name}=\""))? + name.len() + 2;
     let rest = &tag[i..];
     Some(rest[..rest.find('"')?].to_string())

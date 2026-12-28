@@ -1,7 +1,7 @@
 //! Reusable widgets. Everything takes the [`Theme`] explicitly so plugins,
 //! extensions and built-in pages all look the same.
 
-use crate::{Theme, WidgetStyle};
+use crate::{Theme, WidgetStyle, steam, steam_in, steam_style};
 use crate::theme::{bold, medium, semibold};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use egui::{
@@ -12,7 +12,7 @@ use egui::{
 // ---------- focus ----------
 
 /// Give a text field keyboard focus on the frame it appears (when `want`),
-/// and not again while it stays on screen.
+/// and not again while it stays on screen. True on that frame.
 ///
 /// Never call `request_focus` on every frame, or until the field reports
 /// focus: each call makes egui-winit recreate the X11 input context, winit
@@ -20,7 +20,7 @@ use egui::{
 /// that loop, and the field asks again. winit then never reads X events again,
 /// so on X11 the window ignores input and the window manager's ping ("not
 /// responding").
-pub fn autofocus(r: &Response, want: bool) {
+pub fn autofocus(r: &Response, want: bool) -> bool {
     let key = r.id.with("autofocus-seen");
     let pass = r.ctx.cumulative_pass_nr();
     let last = r.ctx.data_mut(|d| {
@@ -30,9 +30,11 @@ pub fn autofocus(r: &Response, want: bool) {
     });
     // Shown on the previous pass too: it has been on screen, leave focus alone.
     let shown_before = last.is_some_and(|l| l + 1 >= pass);
-    if want && !shown_before {
+    let ask = want && !shown_before;
+    if ask {
         r.request_focus();
     }
+    ask
 }
 
 // ---------- text ----------
@@ -168,6 +170,10 @@ const SIZED: &str = "#sir-fit=";
 pub const BLUR_BOTTOM_SUFFIX: &str = ",blur-bottom";
 /// A sized picture blurred all over (a "frosted glass" backdrop).
 pub const BLUR_SUFFIX: &str = ",blur";
+/// The same, but only a little and dull: what it shows can still be made out.
+pub const SOFT_SUFFIX: &str = ",soft";
+/// A sized picture with 40 % of its colour, CSS `saturate(0.4)`.
+pub const PALE_SUFFIX: &str = ",pale";
 
 fn step(px: f32) -> Option<u32> {
     STEPS.iter().copied().find(|s| *s as f32 >= px.ceil())
@@ -175,20 +181,24 @@ fn step(px: f32) -> Option<u32> {
 
 /// `url` with the size it's drawn at (`px`, in pixels), so the picture is
 /// decoded at that size instead of in full: `<url>#sir-fit=<cover|contain>,<w>x<h>`.
-/// Animations, unknown formats and very large draws keep the plain URL.
+/// Animations, unknown formats and very large draws keep the plain URL. A
+/// picture of this computer (`file://`) goes the same way: its loader only
+/// opens files that Aurora itself found.
 pub fn sized_url(url: &str, px: Vec2, cover: bool) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url).as_bytes();
     let still = [b".jpg".as_slice(), b".jpeg", b".png", b".webp"].iter().any(|extension| {
         path.len() >= extension.len() && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension)
     });
     match (still, step(px.x), step(px.y)) {
-        (true, Some(w), Some(h)) if url.starts_with("http") && !url.contains('#') => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
+        (true, Some(w), Some(h)) if ["http", "file://", crate::emoji::FROM_FONT].iter().any(|from| url.starts_with(from)) && !url.contains('#') => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
         _ => url.to_string(),
     }
 }
 
 /// The parts of a [`sized_url`]: (plain URL, cover, width, height).
 pub const USE_ORIGINAL_IMAGE: &str = "load the original image for animation";
+/// How the error of a picture begins that is there but can't be shown on this computer.
+pub const UNREADABLE_IMAGE: &str = "unreadable picture";
 
 pub fn parse_sized(uri: &str) -> Option<(&str, bool, u32, u32)> {
     let (url, spec) = uri.split_once(SIZED)?;
@@ -250,10 +260,13 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
     };
     match result {
         Ok(TexturePoll::Ready { texture }) => (ImageState::Ready, Some(texture)),
-        Ok(TexturePoll::Pending { .. }) => (ImageState::Loading, None),
-        // The picture doesn't exist (404 and friends): no point retrying,
-        // and a fallback image can load right away.
-        Err(egui::load::LoadError::Loading(e)) if e.starts_with("HTTP 4") => (ImageState::Missing, None),
+        Ok(TexturePoll::Pending { .. }) => {
+            note_pending(ui.ctx());
+            (ImageState::Loading, None)
+        }
+        // The picture doesn't exist (404 and friends) or can't be read: no
+        // point retrying, and a fallback image can load right away.
+        Err(egui::load::LoadError::Loading(e)) if e.starts_with("HTTP 4") || e.starts_with(UNREADABLE_IMAGE) => (ImageState::Missing, None),
         Err(_) => {
             let now = ui.input(|i| i.time);
             let mut guard = FAILED.lock().unwrap();
@@ -275,6 +288,7 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
                 }
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            note_pending(ui.ctx());
             (ImageState::Loading, None)
         }
     }
@@ -302,17 +316,43 @@ fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> Im
     state
 }
 
-fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
-    let tex = texture.size;
-    let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
-    let uv = if ta > ra {
+/// The part of a picture of size `tex` that covers `slot`, cut evenly on both sides.
+pub fn cover_uv(tex: Vec2, slot: Vec2) -> Rect {
+    let (ta, ra) = (tex.x / tex.y, slot.x / slot.y);
+    if ta > ra {
         let w = ra / ta;
         Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
     } else {
         let h = ta / ra;
         Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-    };
+    }
+}
+
+fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
+    let uv = cover_uv(texture.size, rect.size());
     egui::Image::from_texture(texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
+}
+
+/// The first of `urls` that exists as a texture, for a shape that is not a
+/// plain rectangle. Like [`paint_cover_first`], it does not go on to the next
+/// one while one still loads.
+pub fn first_texture(ui: &Ui, urls: &[&str], size: Vec2) -> (ImageState, Option<egui::load::SizedTexture>) {
+    urls.iter().map(|url| load(ui, url, size, true)).find(|(state, _)| *state != ImageState::Missing).unwrap_or((ImageState::Missing, None))
+}
+
+/// [`first_texture`] of one picture, blurred all over. `None` until it is made.
+pub fn blurred_texture(ui: &Ui, url: &str, size: Vec2) -> Option<egui::load::SizedTexture> {
+    changed_texture(ui, url, size, BLUR_SUFFIX)
+}
+
+/// The copy of one picture that `suffix` stands for. `None` until it is made.
+pub fn changed_texture(ui: &Ui, url: &str, size: Vec2, suffix: &str) -> Option<egui::load::SizedTexture> {
+    let mut uri = sized_url(url, (size * ui.ctx().pixels_per_point()).max(vec2(16.0, 16.0)), true);
+    if uri == url {
+        return None;
+    }
+    uri.push_str(suffix);
+    load_uri(ui, url, &uri, size).1
 }
 
 /// Whether a landscape image is being placed into a portrait slot (e.g. a
@@ -344,18 +384,7 @@ fn paint_capsule_texture(ui: &Ui, rect: Rect, url: &str, texture: egui::load::Si
     // Horizontal fallback (e.g. 460×215 header) inside a vertical capsule:
     // paint a blurred/darkened cropped backdrop filling the card, then center
     // the full aspect-preserved banner over it so artwork and title are never cropped.
-    let px = (rect.size() * ui.ctx().pixels_per_point() * 0.5).max(vec2(16.0, 16.0));
-    let mut blur_uri = sized_url(url, px, true);
-    let blurred = if blur_uri != url {
-        blur_uri.push_str(BLUR_SUFFIX);
-        match ui.ctx().try_load_texture(&blur_uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
-            Ok(TexturePoll::Ready { texture }) => Some(texture),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(bg) = blurred {
+    if let Some(bg) = blurred_texture(ui, url, rect.size() * 0.5) {
         paint_cover_texture(ui, rect, bg, radius);
         ui.painter().rect_filled(rect, radius, Color32::from_black_alpha(110));
     } else {
@@ -366,6 +395,44 @@ fn paint_capsule_texture(ui: &Ui, rect: Rect, url: &str, texture: egui::load::Si
     let band = banner.expand2(vec2(0.0, 3.0)).intersect(rect);
     ui.painter().rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(75));
     egui::Image::from_texture(texture).paint_at(ui, banner);
+}
+
+/// Paint `url` at its own size from the middle of the top edge of `rect`: over
+/// all of it (CSS `repeat center top`) or, without `repeat`, once.
+pub fn tiled(ui: &Ui, rect: Rect, url: &str, repeat: bool) {
+    let Some(texture) = own_size(ui, url) else { return };
+    for (part, uv) in tiles(texture.size, rect, ui.clip_rect(), repeat) {
+        ui.painter().add(egui::Shape::image(texture.id, part, uv, Color32::WHITE));
+    }
+}
+
+/// `url` as a texture of its own size, `None` while it loads.
+/// shortcut: a picture over 2048 both ways comes out smaller, decode it in
+/// full if Steam ever has one that large.
+pub fn own_size(ui: &Ui, url: &str) -> Option<egui::load::SizedTexture> {
+    load(ui, url, Vec2::splat(2048.0 / ui.ctx().pixels_per_point()), true).1
+}
+
+/// Where the copies of a picture of size `tile` stand in the visible part of `rect`, and which part of it each shows.
+fn tiles(tile: Vec2, rect: Rect, seen: Rect, repeat: bool) -> Vec<(Rect, Rect)> {
+    let seen = rect.intersect(seen);
+    if tile.min_elem() < 8.0 || !seen.is_positive() {
+        return Vec::new();
+    }
+    let origin = pos2((rect.center().x - tile.x / 2.0).round(), rect.top());
+    let steps = |start: f32, end: f32, origin: f32, size: f32| if repeat { ((start - origin) / size).floor() as i32..((end - origin) / size).ceil() as i32 } else { 0..1 };
+    let mut out = Vec::new();
+    for j in steps(seen.top(), seen.bottom(), origin.y, tile.y) {
+        for i in steps(seen.left(), seen.right(), origin.x, tile.x) {
+            let whole = Rect::from_min_size(origin + tile * vec2(i as f32, j as f32), tile);
+            // Cut at the edges, not squeezed.
+            let part = whole.intersect(rect);
+            if part.is_positive() {
+                out.push((part, Rect::from_min_max(((part.min - whole.min) / tile).to_pos2(), ((part.max - whole.min) / tile).to_pos2())));
+            }
+        }
+    }
+    out
 }
 
 /// Draw the first of `urls` that exists, covering `rect`. A later URL is only
@@ -465,6 +532,18 @@ pub fn blurred_background_shape(ui: &Ui, rect: Rect, area: Rect, url: &str) -> O
     Some(egui::Shape::image(texture.id, part, Rect::from_min_max(uv(part.min), uv(part.max)), Color32::WHITE))
 }
 
+/// The texture of the first of `urls` that exists, large enough to cover
+/// `size`: for a view that paints it by itself. `None` while it loads.
+pub fn cover_texture(ui: &Ui, urls: &[&str], size: Vec2) -> Option<egui::load::SizedTexture> {
+    for url in urls {
+        match load(ui, url, size, true) {
+            (ImageState::Missing, _) => continue,
+            (_, texture) => return texture,
+        }
+    }
+    None
+}
+
 /// Start loading the image [`paint_cover_first`] would show, without drawing.
 pub fn prefetch_first(ui: &Ui, urls: &[&str], size: Vec2) {
     for url in urls {
@@ -491,7 +570,7 @@ fn paint_contain_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture,
 
 #[cfg(test)]
 fn decode_test_gif(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
-    decode_animation(bytes, |_, _| {})
+    decode_animation(bytes, APNG_MAX_SIDE, |_, _| {})
 }
 
 // ---------- animated pictures (avatars, avatar frames) ----------
@@ -505,12 +584,22 @@ enum Apng {
     Ready(std::sync::Arc<Vec<egui::TextureHandle>>, std::sync::Arc<Vec<u32>>, bool),
 }
 
-static APNGS: std::sync::Mutex<Option<std::collections::HashMap<String, Apng>>> = std::sync::Mutex::new(None);
-/// Animations kept decoded at once.
+/// An animation and when it was last asked for, by the clock of its context.
+type Apngs = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Apng, f64)>>>;
+/// Animations kept decoded at once. When more than these are on screen, all of
+/// those stay.
 const APNG_CACHE: usize = 24;
+/// An animation that was not asked for in this many seconds is off screen.
+const APNG_UNUSED: f64 = 2.0;
 /// Frames kept per animation (longer ones skip frames) and their largest side.
 const APNG_MAX_FRAMES: usize = 300;
 const APNG_MAX_SIDE: u32 = 256;
+
+/// The animations of a context. The overlay in a game has a context of its own,
+/// which cannot draw the textures of the main one.
+fn apngs(ctx: &egui::Context) -> Apngs {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Apngs>(egui::Id::unique("decoded-animations")).clone())
+}
 
 const MAX_ANIMATION_DIMENSION: u32 = 4096;
 const MAX_ANIMATION_ALLOC: u64 = 64 << 20;
@@ -599,10 +688,11 @@ fn webp_frame_dimensions_match(bytes: &[u8]) -> Option<()> {
 
 #[cfg(test)]
 fn decode_apng(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
-    decode_animation(bytes, |_, _| {})
+    decode_animation(bytes, APNG_MAX_SIDE, |_, _| {})
 }
 
-fn decode_animation(bytes: &[u8], mut preview: impl FnMut(&[egui::ColorImage], &[u32])) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+/// The frames, at most `side` wide and high, and how long each one stays.
+fn decode_animation(bytes: &[u8], side: u32, mut preview: impl FnMut(&[egui::ColorImage], &[u32])) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
     use image::{AnimationDecoder, ImageDecoder};
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_ANIMATION_DIMENSION);
@@ -657,8 +747,8 @@ fn decode_animation(bytes: &[u8], mut preview: impl FnMut(&[egui::ColorImage], &
         }
         let mut buf = frame.into_buffer();
         let (w, h) = buf.dimensions();
-        if w.max(h) > APNG_MAX_SIDE {
-            let k = APNG_MAX_SIDE as f32 / w.max(h) as f32;
+        if w.max(h) > side {
+            let k = side as f32 / w.max(h) as f32;
             buf = image::imageops::resize(&buf, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle);
         }
         images.push(egui::ColorImage::from_rgba_unmultiplied([buf.width() as usize, buf.height() as usize], buf.as_raw()));
@@ -683,10 +773,11 @@ fn frame_at(delays: &[u32], time: f64) -> (usize, u64) {
     (0, delays.first().copied().unwrap_or(100) as u64)
 }
 
-/// The current frame of an animation, decoding it in the background.
-fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool, max_fps: f32) -> TextureLoadResult {
-    let mut guard = APNGS.lock().unwrap();
-    let map = guard.get_or_insert_with(Default::default);
+/// The current frame of an animation, decoding it in the background. `url` is
+/// its name among those of the context.
+fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, side: u32, animate: bool, max_fps: f32) -> TextureLoadResult {
+    let (apngs, now) = (apngs(ctx), ctx.input(|i| i.time));
+    let mut map = apngs.lock().unwrap();
     if !map.contains_key(url) {
         let Some(slot) = AnimationDecodeSlot::acquire() else {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -694,30 +785,28 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
         };
         if map.len() >= APNG_CACHE {
             // Active decoders also own their preview entries until they finish.
-            map.retain(|_, entry| matches!(entry, Apng::Decoding | Apng::Decoded(_, _, false) | Apng::Ready(_, _, false)));
+            map.retain(|_, (entry, used)| now - *used < APNG_UNUSED || matches!(entry, Apng::Decoding | Apng::Decoded(_, _, false) | Apng::Ready(_, _, false)));
         }
         let worker_ctx = ctx.clone();
-        let worker_url = url.to_string();
+        let (worker_url, worker_apngs) = (url.to_string(), apngs.clone());
         std::thread::Builder::new().spawn(move || {
-            let result = decode_animation(&bytes, |images, delays| {
-                if let Some(map) = APNGS.lock().unwrap().as_mut() {
-                    map.insert(worker_url.clone(), Apng::Decoded(images.to_vec(), delays.to_vec(), false));
-                }
+            let put = |found: Apng| if let Some(entry) = worker_apngs.lock().unwrap().get_mut(&worker_url) { entry.0 = found };
+            let result = decode_animation(&bytes, side, |images, delays| {
+                put(Apng::Decoded(images.to_vec(), delays.to_vec(), false));
                 worker_ctx.request_repaint();
             });
-            if let Some(map) = APNGS.lock().unwrap().as_mut() {
-                map.insert(worker_url, match result {
-                    Some((images, delays)) => Apng::Decoded(images, delays, true),
-                    None => Apng::Failed,
-                });
-            }
+            put(match result {
+                Some((images, delays)) => Apng::Decoded(images, delays, true),
+                None => Apng::Failed,
+            });
             drop(slot);
             worker_ctx.request_repaint();
         }).map_err(|err| LoadError::Loading(err.to_string()))?;
-        map.insert(url.to_string(), Apng::Decoding);
+        map.insert(url.to_string(), (Apng::Decoding, now));
         return Ok(TexturePoll::Pending { size: None });
     }
-    let entry = map.get_mut(url).unwrap();
+    let (entry, used) = map.get_mut(url).unwrap();
+    *used = now;
     if matches!(entry, Apng::Failed) {
         return Err(LoadError::Loading("Could not decode animation".into()));
     }
@@ -727,7 +816,6 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
     }
     let Apng::Ready(textures, delays, complete) = entry else { return Ok(TexturePoll::Pending { size: None }) };
     let index = if animate {
-        let now = ctx.input(|i| i.time);
         let clock_id = egui::Id::unique(("animation-clock", url));
         let total = delays.iter().map(|d| *d as f64).sum::<f64>() / 1000.0;
         let elapsed = ctx.data_mut(|data| {
@@ -747,19 +835,48 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
     Ok(TexturePoll::Ready { texture: egui::load::SizedTexture::from_handle(&textures[index]) })
 }
 
+/// The picture at `url` as it is now, for a place of `size`: the frame of an
+/// animation, which moves on if `animate`, or a still picture. The bytes are
+/// asked for until it is known which of the two it is, and not after that: the
+/// picture cache drops them once there is a texture, and would read the file again.
+pub fn moving_texture(ctx: &egui::Context, url: &str, size: Vec2, animate: bool, max_fps: f32) -> TextureLoadResult {
+    let still = egui::Id::unique(("still-picture", url));
+    if !ctx.data(|d| d.get_temp::<bool>(still)).unwrap_or_default() {
+        // Many small ones side by side are decoded small.
+        let side = ((size.max_elem() * ctx.pixels_per_point()).ceil().max(1.0) as u32).next_power_of_two().clamp(32, APNG_MAX_SIDE);
+        let name = format!("{url}#{side}");
+        if apngs(ctx).lock().unwrap().contains_key(&name) {
+            return animation_texture(ctx, &name, Bytes::Static(&[]), side, animate, max_fps);
+        }
+        match ctx.try_load_bytes(url)? {
+            BytesPoll::Pending { size } => return Ok(TexturePoll::Pending { size }),
+            BytesPoll::Ready { bytes, .. } if is_animation(&bytes) => return animation_texture(ctx, &name, bytes, side, animate, max_fps),
+            BytesPoll::Ready { .. } => _ = ctx.data_mut(|d| d.insert_temp(still, true)),
+        }
+    }
+    egui::Image::new(url).load_for_size(ctx, size)
+}
+
 /// Like [`paint_cover`], but animated GIFs, WebPs and APNGs play, at most
 /// `max_fps` frames a second and only while `rect` is on screen.
 pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, max_fps: f32) -> bool {
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
+            let state = animation_texture(ctx, url, bytes, APNG_MAX_SIDE, ui.is_rect_visible(rect), max_fps);
+            if let Ok(TexturePoll::Ready { texture }) = state {
                 paint_cover_texture(ui, rect, texture, radius);
                 return true;
             }
+            if state.is_ok() {
+                note_pending(ctx);
+            }
             false
         }
-        Ok(BytesPoll::Pending { .. }) => false,
+        Ok(BytesPoll::Pending { .. }) => {
+            note_pending(ctx);
+            false
+        }
         _ => paint_cover(ui, rect, url, radius),
     }
 }
@@ -769,13 +886,20 @@ pub fn paint_contain_animated(ui: &Ui, rect: Rect, url: &str, align: Align2, max
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
+            let state = animation_texture(ctx, url, bytes, APNG_MAX_SIDE, ui.is_rect_visible(rect), max_fps);
+            if let Ok(TexturePoll::Ready { texture }) = state {
                 paint_contain_texture(ui, rect, texture, align);
                 return true;
             }
+            if state.is_ok() {
+                note_pending(ctx);
+            }
             false
         }
-        Ok(BytesPoll::Pending { .. }) => false,
+        Ok(BytesPoll::Pending { .. }) => {
+            note_pending(ctx);
+            false
+        }
         _ => paint_contain(ui, rect, url, align),
     }
 }
@@ -789,7 +913,7 @@ pub fn picture_fit_width(ui: &mut Ui, t: &Theme, url: &str, width: f32, max_heig
     let ahead = Rect::from_min_size(ui.cursor().min, vec2(width, max_height));
     let texture = match ctx.try_load_bytes(original) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            animation_texture(ctx, original, bytes, ui.is_rect_visible(ahead), max_fps)
+            animation_texture(ctx, original, bytes, APNG_MAX_SIDE, ui.is_rect_visible(ahead), max_fps)
         }
         Ok(BytesPoll::Pending { size }) => Ok(TexturePoll::Pending { size }),
         // Recognized animations always stay on the bounded decoder path.
@@ -813,18 +937,43 @@ pub fn picture_fit_width(ui: &mut Ui, t: &Theme, url: &str, width: f32, max_heig
         }
         _ => {
             let (rect, resp) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::click());
+            note_pending(ui.ctx());
             skeleton(ui, t, rect, CornerRadius::ZERO);
             resp
         }
     }
 }
 
-/// Animated loading placeholder.
+/// Where the last pass of this window that waited for a picture is kept.
+/// Each window counts its own passes.
+fn pending_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("picture-pending", ctx.viewport_id()))
+}
+
+/// A picture of this window is still on its way: its placeholders pulse.
+fn note_pending(ctx: &egui::Context) {
+    let (id, pass) = (pending_id(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+}
+
+/// Loading placeholder. It pulses while pictures of the window are on their
+/// way. For a picture that never comes, or data that is late, it stands still,
+/// so an idle window hardly draws; what arrives wakes the window by itself.
 pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius) {
-    let time = ui.input(|i| i.time) as f32;
-    let k = (time * 2.2 + rect.left() * 0.004).sin() * 0.5 + 0.5;
+    let ctx = ui.ctx();
+    let (id, pass) = (pending_id(ctx), ctx.cumulative_pass_nr());
+    // A window that was closed and opened again starts at pass 0.
+    let since = ctx.data(|d| d.get_temp::<u64>(id)).and_then(|last| pass.checked_sub(last));
+    let (k, again) = if since.is_some_and(|passes| passes <= 2) {
+        let time = ui.input(|i| i.time) as f32;
+        // Ten frames a second are smooth enough for this pulse.
+        ((time * 2.2 + rect.left() * 0.004).sin() * 0.5 + 0.5, 100)
+    } else {
+        // Pages ask again when an answer never came, but only while they draw.
+        (0.5, 5000)
+    };
     ui.painter().rect_filled(rect, radius, mix(t.surface, t.surface_hover, k));
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    ctx.request_repaint_after(std::time::Duration::from_millis(again));
 }
 
 /// Placeholder with a title, for apps that have no art.
@@ -843,6 +992,19 @@ pub fn image_or_skeleton(ui: &Ui, t: &Theme, rect: Rect, url: &str, radius: Corn
     image_or_title(ui, t, rect, url, "", radius);
 }
 
+/// Image if loaded, shimmer while loading, or nothing (returning `false`) if
+/// the image is missing/failed so callers can collapse an empty image slot.
+pub fn paint_cover_or_skeleton(ui: &Ui, t: &Theme, rect: Rect, url: &str, radius: CornerRadius) -> bool {
+    match paint_cover_state(ui, rect, url, radius) {
+        ImageState::Ready => true,
+        ImageState::Loading => {
+            skeleton(ui, t, rect, radius);
+            true
+        }
+        ImageState::Missing => false,
+    }
+}
+
 /// Image if loaded; otherwise a titled placeholder once it's known missing.
 pub fn image_or_title(ui: &Ui, t: &Theme, rect: Rect, url: &str, title: &str, radius: CornerRadius) {
     match paint_cover_state(ui, rect, url, radius) {
@@ -858,6 +1020,9 @@ pub fn image_or_title(ui: &Ui, t: &Theme, rect: Rect, url: &str, title: &str, ra
 /// the large corner radius, instead of the tight popup-menu frame.
 pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
     let style = ctx.global_style();
+    if steam_in(ctx) {
+        return steam_style::dialog(id);
+    }
     let r = style.visuals.window_corner_radius.nw;
     // The page color, not the control color, so buttons inside stand out.
     let frame = Frame::popup(&style)
@@ -869,6 +1034,9 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 
 
 pub fn card(t: &Theme) -> Frame {
+    if steam(t) {
+        return panel(t);
+    }
     Frame::new()
         .fill(t.surface)
         .corner_radius(t.corner())
@@ -876,6 +1044,9 @@ pub fn card(t: &Theme) -> Frame {
 }
 
 pub fn panel(t: &Theme) -> Frame {
+    if steam(t) {
+        return Frame::new().fill(t.surface).corner_radius(CornerRadius::same(2)).inner_margin(12);
+    }
     Frame::new().fill(t.raised).corner_radius(t.corner_small()).inner_margin(Margin::same(12))
 }
 
@@ -902,8 +1073,20 @@ fn control_height(t: &Theme, height: f32) -> f32 {
     if t.widget_style == WidgetStyle::Adwaita { height.max(t.native_metrics.map(|m| m.min_height).unwrap_or(34.0)) } else { height }
 }
 
+fn shows_focus() -> egui::Id {
+    egui::Id::unique("w-shows-focus")
+}
+
+/// Mark the control that has the keyboard in every theme. For Big Picture: a
+/// controller moves between the buttons of a window, and nothing else says
+/// which one it is on.
+pub fn show_focus(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(shows_focus(), on));
+}
+
 fn focus_ring(ui: &Ui, t: &Theme, response: &Response, rect: Rect) {
-    if t.widget_style == WidgetStyle::Adwaita && response.has_focus() && ui.is_enabled() {
+    let marked = || t.widget_style == WidgetStyle::Adwaita || ui.data(|d| d.get_temp(shows_focus())).unwrap_or(false);
+    if response.has_focus() && ui.is_enabled() && marked() {
         ui.painter().rect_stroke(rect.expand(2.0), t.corner_small(), Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }
 }
@@ -915,6 +1098,26 @@ pub fn button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kin
         Size::Md => (34.0, 13.5, 16.0),
         Size::Lg => (44.0, 15.0, 22.0),
     };
+    if steam(t) {
+        let label = match icon {
+            Some(i) if label.is_empty() => i.to_string(),
+            // The words alone: Steam has no glyphs on its buttons.
+            _ => label.to_string(),
+        };
+        let look = match kind {
+            Kind::Primary => steam_style::Look::Blue,
+            Kind::Secondary => steam_style::Look::Grey,
+            Kind::Ghost => steam_style::Look::Bare,
+            Kind::Play => steam_style::Look::Green,
+            Kind::Danger => steam_style::Look::Red,
+        };
+        let (h, fs) = match size {
+            Size::Sm => (28.0, 13.0),
+            Size::Md => (32.0, 14.0),
+            Size::Lg => (44.0, 16.0),
+        };
+        return steam_style::button_sized(ui, &label, look, h, fs, h);
+    }
     let h = control_height(t, h);
     let pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(pad);
     let text = match icon {
@@ -972,6 +1175,9 @@ pub fn heart_button(ui: &mut Ui, t: &Theme, on: bool, tooltip: &str) -> Response
 
 /// [`icon_button`] at another size (the header uses larger controls).
 pub fn icon_button_sized(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bool, badge: usize, size: f32) -> Response {
+    if steam(t) {
+        return steam_style::icon_button(ui, icon, tooltip, active, badge, size);
+    }
     let size = control_height(t, size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let enabled = ui.is_enabled();
@@ -1023,6 +1229,9 @@ pub fn submenu_item(ui: &mut Ui, t: &Theme, icon: &str, label: &str) -> Response
 
 /// A thin line between groups of menu rows.
 pub fn menu_separator(ui: &mut Ui, t: &Theme) {
+    if steam(t) {
+        return steam_style::menu_line(ui);
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.min_rect().width().max(1.0), 9.0), Sense::hover());
     let x = ui.max_rect().x_range();
     ui.painter().hline(x, rect.center().y, Stroke::new(1.0, t.border));
@@ -1030,10 +1239,26 @@ pub fn menu_separator(ui: &mut Ui, t: &Theme) {
 
 /// The tight row spacing of a popup menu (call at the top of its contents).
 pub fn menu_spacing(ui: &mut Ui) {
-    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().item_spacing.y = if steam_in(ui.ctx()) { 0.0 } else { 2.0 };
+}
+
+/// [`egui::ScrollArea`] for a whole page of the window: in Steam the bar keeps
+/// 4 points from the upper and the lower end of the page.
+pub fn page_scroll(ui: &Ui, area: egui::ScrollArea) -> egui::ScrollArea {
+    if steam_in(ui.ctx()) { area.scroll_bar_rect(ui.available_rect_before_wrap().shrink2(vec2(0.0, 4.0))) } else { area }
 }
 
 fn menu_row_impl(ui: &mut Ui, t: &Theme, icon: &str, label: &str, tint: Option<Color32>, sub: bool, selected: bool) -> Response {
+    if steam(t) {
+        // No glyphs and no colors, but the tick of a chosen entry stays.
+        return match icon {
+            _ if sub => steam_style::submenu_item(ui, label),
+            crate::icons::CHECK => steam_style::menu_check(ui, label, true),
+            // A choice of the same list that is not the current one.
+            "" if !selected => steam_style::menu_check(ui, label, false),
+            _ => steam_style::menu_choice(ui, label, selected),
+        };
+    }
     // As wide as the label needs during egui's sizing pass so popup menus do
     // not stretch to the whole screen; outside sizing passes, clamp to
     // available width so bounded dropdowns truncate long labels instead of overflowing.
@@ -1137,6 +1362,9 @@ pub fn chip_width(ui: &Ui, label: &str) -> f32 {
 }
 
 fn chip_impl(ui: &mut Ui, t: &Theme, label: &str, tint: Option<Color32>, selected: bool, width: Option<f32>) -> Response {
+    if steam(t) {
+        return steam_style::chip(ui, label, tint, selected, width);
+    }
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(13.0), Color32::PLACEHOLDER);
     let dot = if tint.is_some() { 14.0 } else { 0.0 };
     let natural = galley.size().x + 24.0 + dot;
@@ -1187,6 +1415,9 @@ pub fn pill(ui: &mut Ui, text_: &str, fg: Color32, bg: Color32) {
 /// Segmented control: side-by-side buttons, the chosen one accent-tinted
 /// (like NEVKO's Friends / Chats switch). Returns true if the selection changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, value: &mut T, options: &[(T, &str)]) -> bool {
+    if steam(t) {
+        return steam_style::segments(ui, value, options);
+    }
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1219,6 +1450,9 @@ pub fn search(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32
 
 /// [`search`] at another height.
 pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width: f32, height: f32) -> Response {
+    if steam(t) {
+        return steam_style::search(ui, value, hint, width, height);
+    }
     let height = control_height(t, height);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let r = t.corner_small();
@@ -1258,12 +1492,15 @@ pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, widt
 }
 
 /// Labeled text input used on forms.
-pub fn field(ui: &mut Ui, t: &Theme, label: &str, value: &mut String, password: bool) -> Response {
+pub fn field(ui: &mut Ui, t: &Theme, label: &str, value: &mut String, masked: bool) -> Response {
+    if steam(t) {
+        return steam_style::field(ui, label, value, masked);
+    }
     ui.label(text_medium(label, 12.5, t.text_dim));
     ui.add_space(-2.0);
     let resp = ui.add(
         egui::TextEdit::singleline(value)
-            .password(password)
+            .password(masked)
             .font(font(15.0))
             .desired_width(f32::INFINITY)
             .margin(if t.widget_style == WidgetStyle::Adwaita { vec2(9.0, 7.0) } else { vec2(12.0, 10.0) }),
@@ -1276,6 +1513,9 @@ pub fn field(ui: &mut Ui, t: &Theme, label: &str, value: &mut String, password: 
 
 /// Round avatar with an optional presence dot.
 pub fn avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color32>) -> Response {
+    if steam(t) {
+        return steam_style::avatar(ui, url, size, status);
+    }
     avatar_rounded(ui, t, url, size, status, CornerRadius::same((size / 2.0) as u8))
 }
 
@@ -1398,7 +1638,11 @@ pub fn centered<R>(ui: &mut Ui, max: f32, pad: f32, add: impl FnOnce(&mut Ui) ->
 }
 
 pub fn page_title(ui: &mut Ui, t: &Theme, title: &str, subtitle: Option<&str>) {
-    ui.label(text_bold(title, 28.0, t.text));
+    if steam(t) {
+        steam_style::page_title(ui, title);
+    } else {
+        ui.label(text_bold(title, 28.0, t.text));
+    }
     if let Some(s) = subtitle {
         ui.label(text(s, 14.0, t.text_dim));
     }
@@ -1514,6 +1758,9 @@ fn choice_row(ui: &mut Ui, label: impl Into<egui::WidgetText>, paint: impl FnOnc
 
 /// A clearly visible radio button.
 pub fn radio(ui: &mut Ui, t: &Theme, selected: bool, label: impl Into<egui::WidgetText>) -> Response {
+    if steam(t) {
+        return steam_style::radio(ui, selected, label);
+    }
     choice_row(ui, label, |p, r, hover| {
         let ring = if selected { t.accent } else { mix(t.text_faint, t.text_dim, hover) };
         p.circle_filled(r.center(), 9.0, t.raised);
@@ -1536,6 +1783,9 @@ pub fn radio_value<V: PartialEq>(ui: &mut Ui, t: &Theme, current: &mut V, value:
 
 /// A clearly visible checkbox.
 pub fn check(ui: &mut Ui, t: &Theme, on: &mut bool, label: impl Into<egui::WidgetText>) -> Response {
+    if steam(t) {
+        return steam_style::check(ui, on, label);
+    }
     let state = *on;
     let mut r = choice_row(ui, label, |p, r, hover| {
         let rr = CornerRadius::same(4);
@@ -1694,7 +1944,99 @@ mod markup_tests {
     }
 
     #[test]
+    fn the_button_with_the_keyboard_is_marked_when_asked() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = crate::Theme::aurora();
+        let rings = |on: bool| {
+            super::show_focus(&ctx, on);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                for label in ["Turn Off System", "Cancel"] {
+                    let button = super::button(ui, &theme, None, label, super::Kind::Ghost, super::Size::Md);
+                    super::autofocus(&button, label == "Cancel");
+                }
+            });
+            output.textures_delta.clear();
+            let ring = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == theme.accent);
+            output.shapes.iter().filter(|s| ring(s)).count()
+        };
+        rings(false);
+        assert_eq!((rings(false), rings(true)), (0, 1));
+    }
+
+    #[test]
+    fn placeholders_pulse_only_while_a_picture_is_on_its_way() {
+        use egui::load::{ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A server that lets us wait, then has no such picture.
+        #[derive(Default)]
+        struct Server(AtomicBool);
+        impl ImageLoader for Server {
+            fn id(&self) -> &str {
+                egui::generate_loader_id!(Server)
+            }
+            fn load(&self, _: &egui::Context, _: &str, _: SizeHint) -> ImageLoadResult {
+                if self.0.load(Ordering::Relaxed) { Err(LoadError::Loading("HTTP 404".into())) } else { Ok(ImagePoll::Pending { size: None }) }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let server = std::sync::Arc::new(Server::default());
+        ctx.add_image_loader(server.clone());
+        let theme = crate::Theme::aurora();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        // How long the window sleeps after some passes.
+        let sleeps = |draw: &dyn Fn(&egui::Ui)| {
+            let mut delay = std::time::Duration::ZERO;
+            for _ in 0..6 {
+                let mut output = ctx.run_ui(Default::default(), |ui| draw(ui));
+                output.textures_delta.clear();
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay.as_millis()
+        };
+        let data = |ui: &egui::Ui| super::skeleton(ui, &theme, rect, egui::CornerRadius::ZERO);
+        let picture = |ui: &egui::Ui| super::image_or_skeleton(ui, &theme, rect, "https://example.com/a.gif", egui::CornerRadius::ZERO);
+        assert_eq!(sleeps(&data), 5000, "a placeholder for data stands still");
+        assert_eq!(sleeps(&picture), 100);
+        assert_eq!(sleeps(&|ui| { picture(ui); data(ui) }), 100);
+        assert_eq!(sleeps(&data), 5000, "nothing is on its way any more");
+        server.0.store(true, Ordering::Relaxed);
+        assert!(sleeps(&picture) > 5000, "a picture that doesn't exist asks for nothing");
+        // Left by a window that was closed and has opened again.
+        let id = super::pending_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, u64::MAX));
+        assert_eq!(sleeps(&data), 5000);
+    }
+
+    #[test]
+    fn a_pattern_repeats_from_the_middle_of_the_top_edge() {
+        use egui::{Rect, pos2, vec2};
+        let page = Rect::from_min_size(pos2(0.0, 100.0), vec2(1250.0, 4000.0));
+        // Scrolled by 700: the row that begins at 600 above the window is cut by it, not by the page.
+        let seen = Rect::from_min_size(pos2(0.0, 800.0), vec2(1250.0, 900.0));
+        let tiles = super::tiles(vec2(500.0, 500.0), page, seen, true);
+        assert_eq!(tiles.len(), 9);
+        assert_eq!(tiles[1].0, Rect::from_min_size(pos2(375.0, 600.0), vec2(500.0, 500.0)));
+        // The outer ones show three quarters of themselves.
+        assert_eq!(tiles[0], (Rect::from_min_max(pos2(0.0, 600.0), pos2(375.0, 1100.0)), Rect::from_min_max(pos2(0.25, 0.0), pos2(1.0, 1.0))));
+        // Once, cut at the sides and below.
+        let top = Rect::from_min_size(pos2(0.0, 100.0), vec2(1250.0, 600.0));
+        let once = super::tiles(vec2(2500.0, 800.0), top, top, false);
+        assert_eq!(once, [(top, Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 0.75)))]);
+        assert!(super::tiles(vec2(500.0, 500.0), page, Rect::from_min_size(pos2(0.0, 0.0), vec2(1250.0, 90.0)), true).is_empty());
+    }
+
+    #[test]
     fn animation_decoder_slots_are_bounded_and_reusable() {
+        let _turn = DECODERS.lock();
         let mut slots: Vec<_> = (0..4).map(|_| super::AnimationDecodeSlot::acquire().unwrap()).collect();
         assert!(super::AnimationDecodeSlot::acquire().is_none());
         drop(slots.pop());
@@ -1726,6 +2068,40 @@ mod markup_tests {
     }
 
     #[test]
+    fn animated_png_plays_its_frames() {
+        // Two pictures of one color put together to one that moves.
+        let png = |color| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(4, 4, image::Rgba(color)).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let chunk = |png: &[u8], tag: &[u8]| {
+            let at = png.windows(4).position(|w| w == tag).unwrap();
+            png[at + 4..][..u32::from_be_bytes(png[at - 4..at].try_into().unwrap()) as usize].to_vec()
+        };
+        let (red, blue) = (png([255, 0, 0, 255]), png([0, 0, 255, 255]));
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut put = |tag: &[u8], data: &[u8]| {
+            let whole = [tag, data].concat();
+            let crc = !whole.iter().fold(!0u32, |crc, byte| (0..8).fold(crc ^ u32::from(*byte), |crc, _| (crc >> 1) ^ (0xEDB8_8320 * (crc & 1))));
+            out.extend([&(data.len() as u32).to_be_bytes()[..], &whole, &crc.to_be_bytes()].concat());
+        };
+        // Number, size, place, a tenth of a second.
+        let control = |n: u32| [&[n, 4, 4, 0, 0].map(u32::to_be_bytes).concat()[..], &[0, 1, 0, 10, 0, 0]].concat();
+        put(b"IHDR", &chunk(&red, b"IHDR"));
+        put(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        put(b"fcTL", &control(0));
+        put(b"IDAT", &chunk(&red, b"IDAT"));
+        put(b"fcTL", &control(1));
+        put(b"fdAT", &[&2u32.to_be_bytes()[..], &chunk(&blue, b"IDAT")].concat());
+        put(b"IEND", &[]);
+        assert!(super::is_animation(&out) && !super::is_animation(&red));
+        let (frames, delays) = super::decode_apng(&out).unwrap();
+        assert_eq!(delays, [100, 100]);
+        assert_eq!([frames[0].pixels[0], frames[1].pixels[0]], [egui::Color32::RED, egui::Color32::BLUE]);
+    }
+
+    #[test]
     fn animation_rejects_oversized_canvas() {
         let mut bytes = Vec::new();
         {
@@ -1744,12 +2120,12 @@ mod markup_tests {
             ctx.load_texture("loop-frame", egui::ColorImage::filled([2, 2], color), egui::TextureOptions::LINEAR)
         }).collect();
         let ids: Vec<_> = textures.iter().map(|t| t.id()).collect();
-        super::APNGS.lock().unwrap().get_or_insert_with(Default::default).insert(url.into(), super::Apng::Ready(Arc::new(textures), Arc::new(vec![100, 100]), true));
+        super::apngs(&ctx).lock().unwrap().insert(url.into(), (super::Apng::Ready(Arc::new(textures), Arc::new(vec![100, 100]), true), 0.0));
         let mut seen = Vec::new();
         for time in [0.0, 0.1, 0.2, 0.3] {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let mut output = ctx.run_ui(input, |_ui| {
-                let Ok(egui::load::TexturePoll::Ready { texture }) = super::animation_texture(&ctx, url, egui::load::Bytes::Static(&[]), true, 240.0) else {
+                let Ok(egui::load::TexturePoll::Ready { texture }) = super::animation_texture(&ctx, url, egui::load::Bytes::Static(&[]), 256, true, 240.0) else {
                     panic!("expected a ready animation frame");
                 };
                 seen.push(texture.id);
@@ -1757,7 +2133,41 @@ mod markup_tests {
             output.textures_delta.clear();
         }
         assert_eq!(seen, [ids[0], ids[1], ids[0], ids[1]]);
-        super::APNGS.lock().unwrap().as_mut().unwrap().remove(url);
+        assert!(super::apngs(&egui::Context::default()).lock().unwrap().is_empty(), "another context cannot draw these textures");
+    }
+
+    /// The tests that decode in the background take turns: the places for it are few.
+    static DECODERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn all_the_animations_on_screen_stay_and_the_others_make_room() {
+        let _turn = DECODERS.lock();
+        let ctx = egui::Context::default();
+        for n in 0..32 {
+            let mut bytes = Vec::new();
+            let frames = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|c| image::Frame::from_parts(image::RgbaImage::from_pixel(150, 150, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(100, 1)));
+            image::codecs::gif::GifEncoder::new(&mut bytes).encode_frames(frames).unwrap();
+            ctx.include_bytes(format!("test://moving-{n}"), bytes);
+        }
+        // Asks for some of them at `time` until all are there.
+        let ask = |which: std::ops::Range<usize>, time: f64| {
+            let begin = std::time::Instant::now();
+            let mut there = 0;
+            while there < which.len() && begin.elapsed().as_secs() < 20 {
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let mut out = ctx.run_ui(input, |_| {
+                    there = which.clone().filter(|n| matches!(super::moving_texture(&ctx, &format!("test://moving-{n}"), egui::vec2(40.0, 40.0), true, 30.0), Ok(egui::load::TexturePoll::Ready { .. }))).count();
+                });
+                out.textures_delta.clear();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            (there, super::apngs(&ctx).lock().unwrap().len())
+        };
+        assert_eq!(ask(0..31, 1.0), (31, 31), "more than are kept otherwise");
+        // Drawn at 40 points, they need no frames of 150.
+        assert!(super::apngs(&ctx).lock().unwrap().values().all(|(a, _)| matches!(a, super::Apng::Ready(t, ..) if t[0].size() == [64, 64])));
+        ask(0..2, 10.0);
+        assert_eq!(ask(31..32, 10.5), (1, 3), "those that were not asked for lately are gone");
     }
 
     #[test]
@@ -1797,7 +2207,7 @@ mod markup_tests {
             }
         }
         let mut preview_frames = 0;
-        let (frames, delays) = super::decode_animation(&bytes, |frames, _| preview_frames = frames.len()).unwrap();
+        let (frames, delays) = super::decode_animation(&bytes, 256, |frames, _| preview_frames = frames.len()).unwrap();
         assert_eq!(preview_frames, 156);
         assert!(frames.len() <= super::APNG_MAX_FRAMES);
         assert_eq!(delays.iter().sum::<u32>(), 3200);
@@ -1954,13 +2364,14 @@ impl EditMenu for Response {
         self.context_menu(|ui| {
             ui.set_min_width(160.0);
             let mut cmd = None;
-            if ui.button(i18n::tr("Cut")).clicked() {
+            let item = |ui: &mut Ui, label| if steam_in(ui.ctx()) { steam_style::menu_item(ui, label) } else { ui.button(label) };
+            if item(ui, i18n::tr("Cut")).clicked() {
                 cmd = Some(egui::ViewportCommand::RequestCut);
             }
-            if ui.button(i18n::tr("Copy")).clicked() {
+            if item(ui, i18n::tr("Copy")).clicked() {
                 cmd = Some(egui::ViewportCommand::RequestCopy);
             }
-            if ui.button(i18n::tr("Paste")).clicked() {
+            if item(ui, i18n::tr("Paste")).clicked() {
                 cmd = Some(egui::ViewportCommand::RequestPaste);
             }
             if let Some(c) = cmd {

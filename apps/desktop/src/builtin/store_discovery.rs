@@ -62,7 +62,7 @@ impl Store {
         self.discovery.clone()
     }
 
-    fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
+    pub(super) fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {
         if ctx.state.account == "demo" {
             if let Some(&v) = self.demo_followed.get(&id) {
                 return v;
@@ -71,7 +71,7 @@ impl Store {
         ctx.state.followed_apps.contains(&id)
     }
 
-    fn is_ignored(&self, ctx: &Ctx, id: AppId) -> bool {
+    pub(super) fn is_ignored(&self, ctx: &Ctx, id: AppId) -> bool {
         if ctx.state.account == "demo" {
             if let Some(&v) = self.demo_ignored.get(&id) {
                 return v;
@@ -135,7 +135,8 @@ impl Store {
                             }
                             let wished = self.is_wishlisted(ctx, id);
                             let owned = self.owned.contains(&id);
-                            if !owned {
+                            // In the Steam interface the page below has both buttons.
+                            if !owned && !ui::steam(t) {
                                 let (icon, label) = if wished { (icons::CHECK, t!("On wishlist")) } else { (icons::HEART, t!("Add to wishlist")) };
                                 if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
                                     self.toggle_wishlist(ctx, id, wished);
@@ -143,7 +144,7 @@ impl Store {
                             }
                             let followed = self.is_followed(ctx, id);
                             let (icon, label) = if followed { (icons::CHECK, t!("Following")) } else { (icons::BELL, t!("Follow")) };
-                            if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
+                            if !ui::steam(t) && w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
                                 if demo {
                                     self.demo_followed.insert(id, !followed);
                                 } else {

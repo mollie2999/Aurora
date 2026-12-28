@@ -10,6 +10,9 @@ pub const USER_CLASS: &str = "14IClientUserMap";
 pub const FRIENDS_CLASS: &str = "17IClientFriendsMap";
 pub const UTILS_CLASS: &str = "15IClientUtilsMap";
 
+/// Valve's engine in the Steam folder.
+pub const ENGINE_FILE: &str = "linux64/steamclient.so";
+
 pub struct Lib(*mut c_void);
 
 impl Lib {
@@ -19,6 +22,7 @@ impl Lib {
         if let Some(pid) = steam_running() {
             return Err(format!("Steam is running (pid {pid}); only one global instance can exist"));
         }
+        super::check_build(&root.join(ENGINE_FILE))?;
         let root = steam_env(root)?;
         // steamclient writes some files to the working directory.
         std::env::set_current_dir(&root).map_err(|e| format!("chdir {}: {e}", root.display()))?;
@@ -26,7 +30,7 @@ impl Lib {
     }
 
     pub fn dlopen(root: &Path) -> Result<Lib, String> {
-        let so = root.join("linux64/steamclient.so");
+        let so = root.join(ENGINE_FILE);
         let c = CString::new(so.to_string_lossy().as_bytes()).unwrap();
         // SAFETY: plain dlopen of a path we built.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };

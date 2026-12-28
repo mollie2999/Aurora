@@ -15,6 +15,7 @@ Requires:       libglvnd-glx, libxkbcommon, libxkbcommon-x11
 Requires:       libX11, libXcursor, libXi, libXrandr, libwayland-client
 Recommends:     (ffmpeg-free or ffmpeg)
 Recommends:     pulseaudio-libs
+Recommends:     webkit2gtk4.1
 
 %description
 Aurora is a native Steam client with store, library, downloads, friends
@@ -47,6 +48,8 @@ Icon=aurora
 Terminal=false
 Categories=Game;
 StartupWMClass=SteamInRust
+StartupNotify=true
+SingleMainWindow=true
 DESKTOP
 
 %files

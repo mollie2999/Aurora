@@ -72,6 +72,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// accepted the session. Neither after this long: fail the session like
 /// Steam does, so the game shows its own "couldn't connect".
 const NO_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most signals kept for a game that hasn't used ISteamNetworking yet.
+const MAX_WAITING_SIGNALS: usize = 128;
+/// Such a game is told again about somebody who keeps trying.
+const REQUEST_AGAIN: Duration = Duration::from_secs(5);
 /// PINGs go every 2 s; this long without an answer means the link is gone.
 const LINK_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -148,6 +152,9 @@ pub struct Endpoint {
     jsock: Mutex<HashMap<u64, Arc<UdpSocket>>>,
     stun: bool,
     stun_server: Mutex<Option<SocketAddr>>,
+    /// Signals (when, from whom) that wait for the game's first use of
+    /// ISteamNetworking; `None` from then on.
+    early: Mutex<Option<VecDeque<(Instant, u64, Vec<u8>)>>>,
 }
 
 fn random_u64() -> u64 {
@@ -173,6 +180,7 @@ impl Endpoint {
             jsock: Mutex::new(HashMap::new()),
             stun,
             stun_server: Mutex::new(None),
+            early: Mutex::new(Some(VecDeque::new())),
         });
         let e = ep.clone();
         std::thread::spawn(move || e.run(stun));
@@ -216,17 +224,69 @@ impl Endpoint {
 
     /// A signalling message from `from` (through Steam): ours, or a
     /// libjingle candidate from an official client.
+    ///
+    /// Every process of a launch gets it. A launcher that answers takes the
+    /// friend away from the game, because each answer is a new session to them.
+    /// So only a process whose game uses ISteamNetworking answers. The game may
+    /// also wait for P2PSessionRequest_t before its first call.
     pub fn on_signal(self: &Arc<Self>, from: u64, payload: &[u8]) {
+        let mut early = self.early.lock().unwrap();
+        let Some(waiting) = early.as_mut() else {
+            drop(early);
+            return self.answer_signal(from, payload);
+        };
+        let request = match parse_signal(payload) {
+            Some((answer, ..)) => !answer,
+            None => crate::jingle::Candidate::decode(payload).is_some(),
+        };
+        if !request {
+            return;
+        }
+        let told = waiting.iter().any(|(at, id, _)| *id == from && at.elapsed() < REQUEST_AGAIN);
+        // The same signal comes through the lobby and through Steam.
+        waiting.retain(|(at, id, p)| at.elapsed() < CONNECT_TIMEOUT && (*id != from || p != payload));
+        if waiting.len() >= MAX_WAITING_SIGNALS {
+            waiting.pop_front();
+        }
+        waiting.push_back((Instant::now(), from, payload.to_vec()));
+        drop(early);
+        if !told {
+            self.outside.session_request(from);
+        }
+    }
+
+    /// The game called ISteamNetworking: answer the signals that waited for
+    /// that, and every one that comes from now on. After [`CONNECT_TIMEOUT`]
+    /// the other side has given up; it signals again when it sends again.
+    fn used(self: &Arc<Self>) {
+        let mut early = self.early.lock().unwrap();
+        for (at, from, payload) in early.take().into_iter().flatten() {
+            if at.elapsed() >= CONNECT_TIMEOUT {
+                continue;
+            }
+            self.answer_signal(from, &payload);
+            // The game has had its P2PSessionRequest_t.
+            if let Some(p) = self.peers.lock().unwrap().get_mut(&from) {
+                p.announced = true;
+            }
+            self.jingle.lock().unwrap().announced(from);
+        }
+    }
+
+    fn answer_signal(self: &Arc<Self>, from: u64, payload: &[u8]) {
         let Some((answer, token, candidates)) = parse_signal(payload) else {
             if let Some(c) = crate::jingle::Candidate::decode(payload) {
                 self.on_official_candidate(from, c);
             }
             return;
         };
+        if answer && !self.peers.lock().unwrap().contains_key(&from) {
+            return; // for another process of the game, or a session that is closed
+        }
         crate::log!("p2p: signal from {from}: {} address(es)", candidates.len());
         // They run Aurora: no libjingle session with them.
-        if self.jingle.lock().unwrap().knows(from) {
-            self.jingle.lock().unwrap().forget(from);
+        let announced = self.jingle.lock().unwrap().forget(from);
+        if announced.is_some() {
             self.jsock.lock().unwrap().remove(&from);
         }
         {
@@ -241,6 +301,7 @@ impl Endpoint {
             }
             p.token = token;
             p.answered = true;
+            p.announced |= announced.unwrap_or(false);
             p.candidates = candidates;
             p.last_ping = Instant::now() - Duration::from_secs(1);
         }
@@ -877,6 +938,13 @@ fn ep() -> Option<&'static Arc<Endpoint>> {
     EP.as_ref()
 }
 
+/// The endpoint, for a call of the game.
+fn game_ep() -> Option<&'static Arc<Endpoint>> {
+    let e = ep()?;
+    e.used();
+    Some(e)
+}
+
 /// A signalling message arrived from another player.
 pub fn signal(from: u64, payload: &[u8]) {
     if let Some(e) = ep() {
@@ -888,11 +956,11 @@ pub fn lobby_changed(_lobby: u64) {}
 pub fn left_lobby(_lobby: u64) {}
 
 extern "C" fn send_p2p(_t: This, to: u64, data: *const u8, len: u32, send_type: i32, channel: i32) -> bool {
-    ep().is_some_and(|e| e.send(to, slice(data, len as usize), send_type, channel))
+    game_ep().is_some_and(|e| e.send(to, slice(data, len as usize), send_type, channel))
 }
 
 extern "C" fn available(_t: This, size: *mut u32, channel: i32) -> bool {
-    match ep().and_then(|e| e.available(channel)) {
+    match game_ep().and_then(|e| e.available(channel)) {
         Some(n) => {
             put(size, n as u32);
             true
@@ -905,7 +973,7 @@ extern "C" fn available(_t: This, size: *mut u32, channel: i32) -> bool {
 }
 
 extern "C" fn read_p2p(_t: This, dest: *mut u8, cap: u32, size: *mut u32, remote: *mut u64, channel: i32) -> bool {
-    let Some((from, data)) = ep().and_then(|e| e.read(channel)) else { return false };
+    let Some((from, data)) = game_ep().and_then(|e| e.read(channel)) else { return false };
     let n = data.len().min(cap as usize);
     if !dest.is_null() {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dest, n) };
@@ -916,11 +984,11 @@ extern "C" fn read_p2p(_t: This, dest: *mut u8, cap: u32, size: *mut u32, remote
 }
 
 extern "C" fn accept(_t: This, _user: u64) -> bool {
-    ep().is_some()
+    game_ep().is_some()
 }
 
 extern "C" fn close(_t: This, user: u64) -> bool {
-    ep().is_some_and(|e| e.close(user))
+    game_ep().is_some_and(|e| e.close(user))
 }
 
 extern "C" fn close_channel(_t: This, _user: u64, _channel: i32) -> bool {
@@ -930,7 +998,7 @@ extern "C" fn close_channel(_t: This, _user: u64, _channel: i32) -> bool {
 /// P2PSessionState_t: active, connecting, error, relay, bytes and packets
 /// queued, remote IP and port.
 extern "C" fn session_state(_t: This, user: u64, out: *mut u8) -> bool {
-    let Some((active, connecting, failed, addr, queued)) = ep().and_then(|e| e.state(user)) else { return false };
+    let Some((active, connecting, failed, addr, queued)) = game_ep().and_then(|e| e.state(user)) else { return false };
     if !out.is_null() {
         let mut b = Bytes::new(20);
         b.u8(0, active as u8).u8(1, connecting as u8).u8(2, if failed { 4 } else { 0 }).i32(8, queued as i32);
@@ -943,6 +1011,7 @@ extern "C" fn session_state(_t: This, user: u64, out: *mut u8) -> bool {
 }
 
 extern "C" fn allow_relay(_t: This, _allow: bool) -> bool {
+    game_ep();
     true
 }
 
@@ -953,17 +1022,18 @@ mod tests {
 
     /// Signalling between two endpoints in one process (stands in for Steam).
     struct Wire {
-        other: Mutex<Weak<Endpoint>>,
+        /// The other player's processes: each gets every signal.
+        others: Mutex<Vec<Weak<Endpoint>>>,
         me: u64,
         requests: Mutex<Vec<u64>>,
     }
 
     impl Outside for Arc<Wire> {
         fn signal(&self, _to: u64, payload: Vec<u8>) {
-            let other = self.other.lock().unwrap().upgrade();
+            let others = self.others.lock().unwrap().clone();
             let me = self.me;
             std::thread::spawn(move || {
-                if let Some(o) = other {
+                for o in others.iter().filter_map(Weak::upgrade) {
                     o.on_signal(me, &payload);
                 }
             });
@@ -972,6 +1042,12 @@ mod tests {
             self.requests.lock().unwrap().push(from);
         }
         fn connect_failed(&self, _to: u64) {}
+    }
+
+    fn player(me: u64) -> (Arc<Wire>, Arc<Endpoint>) {
+        let wire = Arc::new(Wire { others: Mutex::default(), me, requests: Mutex::default() });
+        let ep = Endpoint::start(me, Box::new(wire.clone()), false).unwrap();
+        (wire, ep)
     }
 
     fn wait_for(ep: &Endpoint, ch: i32) -> Option<(u64, Vec<u8>)> {
@@ -988,12 +1064,11 @@ mod tests {
     #[test]
     fn two_players_exchange_packets() {
         let (a_id, b_id) = (76561198000000001u64, 76561198000000002u64);
-        let wa = Arc::new(Wire { other: Mutex::new(Weak::new()), me: a_id, requests: Mutex::default() });
-        let wb = Arc::new(Wire { other: Mutex::new(Weak::new()), me: b_id, requests: Mutex::default() });
-        let a = Endpoint::start(a_id, Box::new(wa.clone()), false).unwrap();
-        let b = Endpoint::start(b_id, Box::new(wb.clone()), false).unwrap();
-        *wa.other.lock().unwrap() = Arc::downgrade(&b);
-        *wb.other.lock().unwrap() = Arc::downgrade(&a);
+        let ((wa, a), (wb, b)) = (player(a_id), player(b_id));
+        *wa.others.lock().unwrap() = vec![Arc::downgrade(&b)];
+        *wb.others.lock().unwrap() = vec![Arc::downgrade(&a)];
+        a.used();
+        b.used();
 
         // Sent before any connection exists: waits, then arrives.
         assert!(a.send(b_id, b"hello", 2, 0));
@@ -1017,6 +1092,68 @@ mod tests {
         assert!(matches!(a.state(b_id), Some((true, false, false, Some(_), _))));
         // Unreliable packets over Steam's limit are refused, like Steam does.
         assert!(!a.send(b_id, &[0u8; 1300], 0, 0));
+    }
+
+    /// A launcher that stays open beside its game gets the same signals.
+    #[test]
+    fn a_launcher_does_not_answer_for_the_game() {
+        let (friend_id, me) = (76561198000000001u64, 76561198000000002u64);
+        let ((wf, friend), (wg, game), (wl, launcher)) = (player(friend_id), player(me), player(me));
+        *wf.others.lock().unwrap() = vec![Arc::downgrade(&launcher), Arc::downgrade(&game)];
+        for w in [&wg, &wl] {
+            *w.others.lock().unwrap() = vec![Arc::downgrade(&friend)];
+        }
+        friend.used();
+        for i in 0..40u8 {
+            assert!(friend.send(me, &[i], 2, 0));
+        }
+        // The game does nothing before it is told, then calls AcceptP2PSessionWithUser.
+        let start = Instant::now();
+        while wg.requests.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(game.peers.lock().unwrap().is_empty(), "no answer before the game uses it");
+        game.used();
+        for i in 0..40u8 {
+            assert_eq!(wait_for(&game, 0), Some((friend_id, vec![i])));
+        }
+        assert_eq!(wg.requests.lock().unwrap().as_slice(), &[friend_id], "P2PSessionRequest once");
+        // A process that starts later gets the friend's signal of the last
+        // minute. One that uses the API too may get an answer meant for the game.
+        let token = friend.peers.lock().unwrap()[&me].receive_token;
+        let signal = |answer: u8| [&SIGNAL_MAGIC[..], &[answer], &token.to_le_bytes(), &[0]].concat();
+        let ((wn, new), (wo, other)) = (player(me), player(me));
+        for w in [wn, wo] {
+            *w.others.lock().unwrap() = vec![Arc::downgrade(&friend)];
+        }
+        new.on_signal(friend_id, &signal(0));
+        other.used();
+        other.on_signal(friend_id, &signal(1));
+        for process in [&launcher, &new, &other] {
+            assert!(process.peers.lock().unwrap().is_empty());
+        }
+        assert!(friend.send(me, b"still here", 2, 0));
+        assert_eq!(wait_for(&game, 0).map(|m| m.1), Some(b"still here".to_vec()));
+    }
+
+    #[test]
+    fn signals_that_wait_for_the_game_are_few() {
+        let (wire, ep) = player(76561198000000002);
+        let signal = |token: u64| [&SIGNAL_MAGIC[..], &[0], &token.to_le_bytes(), &[0]].concat();
+        let kept = || ep.early.lock().unwrap().as_ref().unwrap().len();
+        ep.on_signal(7, &signal(1));
+        ep.on_signal(7, &signal(1));
+        assert_eq!(kept(), 1, "once through the lobby, once through Steam");
+        ep.on_signal(7, b"not a signal");
+        for token in 2..500 {
+            ep.on_signal(7, &signal(token));
+        }
+        assert_eq!((kept(), wire.requests.lock().unwrap().len()), (MAX_WAITING_SIGNALS, 1));
+        for (at, ..) in ep.early.lock().unwrap().as_mut().unwrap() {
+            *at -= CONNECT_TIMEOUT;
+        }
+        ep.used();
+        assert!(ep.peers.lock().unwrap().is_empty(), "the other side has given up by now");
     }
 
     #[test]
@@ -1110,6 +1247,7 @@ mod tests {
     #[test]
     fn joins_an_official_host() {
         let (us, them, ep, _w, rx, mut off) = official_pair();
+        ep.used();
         // The game sends before anything is connected: it waits, then goes.
         assert!(ep.send(them, b"join please", 2, 0));
         assert!(ep.send(them, b"hello on 7", 0, 7));
@@ -1141,6 +1279,10 @@ mod tests {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) && !off.j.is_open(us) {
             off.step(us, &ep, &rx);
+            // The game accepts them when it is told.
+            if !w.requests.lock().unwrap().is_empty() {
+                ep.used();
+            }
         }
         assert!(off.j.is_open(us), "session opened from their side");
         assert!(off.j.send(us, 0, false, b"state"));

@@ -8,8 +8,9 @@ use client::Command;
 use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
-use model::{AppId, SteamId};
+use model::{AppId, Article, SteamId};
 use store::query::{Filters, QueryItem, Sort};
+use store::search::{Order, Search};
 use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
@@ -28,7 +29,7 @@ pub enum WishSort {
 }
 
 impl WishSort {
-    const ALL: [WishSort; 7] = [
+    pub(super) const ALL: [WishSort; 7] = [
         WishSort::Rank,
         WishSort::Discount,
         WishSort::PriceLow,
@@ -38,7 +39,7 @@ impl WishSort {
         WishSort::Reviews,
     ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             WishSort::Rank => "Your rank",
             WishSort::Discount => "Discount",
@@ -53,6 +54,8 @@ impl WishSort {
 
 #[derive(Default)]
 pub struct WishView {
+    /// Whose list the filters are for, unless it is the account's own.
+    of: Option<SteamId>,
     pub sort: WishSort,
     pub grid: bool,
     pub query: String,
@@ -73,9 +76,51 @@ pub struct WishView {
     pub pending: Option<Vec<AppId>>,
 }
 
+impl WishView {
+    fn clear_filters(&mut self) {
+        self.query.clear();
+        self.platform = 0;
+        self.max_price = None;
+        self.on_sale = false;
+    }
+
+    /// Whether the filters let `item` through.
+    pub(super) fn keeps(&self, item: &QueryItem) -> bool {
+        let (windows, mac, linux) = item.platforms;
+        model::contains_ignore_case(&item.name, &self.query.trim().to_lowercase())
+            && match self.platform {
+                1 => windows,
+                2 => mac,
+                3 => linux,
+                _ => true,
+            }
+            && !(self.on_sale && item.price.discount == 0)
+            && self.max_price.is_none_or(|max| item.is_free || item.price.final_.is_some_and(|p| p <= max))
+    }
+
+    /// Forget last frame's rows. `movable`: they can be dragged to another place.
+    pub(super) fn start_rows(&mut self, movable: bool) {
+        self.rows.clear();
+        self.reorderable = movable;
+    }
+
+    /// A row of this frame that can be dragged, with its place from 0.
+    pub(super) fn track(&mut self, id: AppId, place: usize, rect: Rect, picked_up: bool) {
+        self.rows.push((id, place, rect));
+        if picked_up {
+            self.drag = Some(id);
+            self.rank_edit = None;
+        }
+    }
+}
+
+/// Steam's own page of the cart, where the payment begins.
+pub(super) const CART: &str = "https://store.steampowered.com/cart";
+
 pub struct Gift {
+    /// See [`one_app`].
     pub app: AppId,
-    pub package: u32,
+    pub article: Article,
     pub name: String,
     pub to: Option<SteamId>,
     /// The cart line this picks a friend for (None: add a new gift copy).
@@ -154,19 +199,35 @@ impl Store {
             };
             let Some(s) = personal.iter().find(|s| s.id == id) else { return };
             let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
+            if ui::steam(t) {
+                return self.steam_list(ui, id, &s.title, &items.into_iter().cloned().collect::<Vec<_>>(), None);
+            }
             w::page_title(ui, t, &s.title, Some(&t!("{n} games", n = items.len())));
             self.grid(ui, t, &items);
             return;
         };
         f.hidden_descriptors = self.hidden.iter().copied().collect();
+        // Steam's button under the tab goes to a search. No order of `Filters` gives its games.
+        let new = ui::steam(t) && id == "new_releases";
         let page = self.section_page.get(id).copied().unwrap_or(0);
         if self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
             let (api, ff) = (self.api.clone(), f.clone());
-            let slot = self.fetch(async move { api.query(&ff, page * 48, 48).await.map(|(items, total)| std::sync::Arc::new((items, Rest::Total(total)))) });
+            let new = new.then(|| Search { list: "popularnew", order: Order::Released, adult: self.adult(), ..Default::default() });
+            let slot = self.fetch(async move {
+                let (items, total) = match new {
+                    Some(search) => {
+                        let (mut items, total, _) = api.results(&search, page * 48).await?;
+                        items.truncate(48);
+                        (items, total)
+                    }
+                    None => api.query(&ff, page * 48, 48).await?,
+                };
+                Ok(std::sync::Arc::new((items, Rest::Total(total))))
+            });
             self.query = Some((f, page, slot));
         }
         let Some((_, _, slot)) = &self.query else { return };
-        let title = i18n::tr_dyn(title);
+        let title = if new { t!("Popular New Releases").to_owned() } else { i18n::tr_dyn(title) };
         match snapshot(slot) {
             None => {
                 w::page_title(ui, t, &title, None);
@@ -178,6 +239,10 @@ impl Store {
             }
             Some(Ok(result)) => {
                 let (items, rest) = result.as_ref();
+                if ui::steam(t) {
+                    let cards: Vec<_> = items.iter().filter(|i| self.safe(i.app_id) != Some(false)).cloned().map(super::query_card).collect();
+                    return self.steam_list(ui, id, &title, &cards, Some(*rest));
+                }
                 let count = if let Rest::Total(n) = rest { Some(t!("{n} games", n = super::thousands(*n))) } else { None };
                 w::page_title(ui, t, &title, count.as_deref());
                 // Steam already left out the hidden kinds of content.
@@ -281,7 +346,7 @@ impl Store {
             w::check(ui, t, &mut f.only_discounted, t!("Special offers only"));
             ui.add_space(10.0);
             ui.label(w::caption_text(t, t!("REVIEWS")));
-            for (min, label) in [(None, "Any reviews"), (Some(7), "Mostly positive and up"), (Some(8), "Very positive and up")] {
+            for (min, label) in [(None, "Any reviews"), (Some(6), "Mostly positive and up"), (Some(8), "Very positive and up")] {
                 if w::radio(ui, t, f.min_review_score == min, i18n::tr_dyn(label)).clicked() {
                     f.min_review_score = min;
                 }
@@ -411,6 +476,8 @@ impl Store {
         let img = Rect::from_min_size(pos2(x_left, rect.top() + 8.0), vec2((116.0_f32 * 460.0 / 215.0).round(), 116.0));
         w::image_or_skeleton(ui, t, img, &it.header, t.corner_small());
         let owned = self.owned.contains(&it.app_id);
+        // What stands on the list of somebody else is bought for them.
+        let gift = matches!(self.view, View::WishlistOf(_));
         let wished = self.is_wishlisted(ctx, it.app_id);
         let right_w = (rect.width() * 0.28).clamp(170.0, 290.0);
         let mid = Rect::from_min_max(pos2(img.right() + 14.0, rect.top() + 8.0), pos2((rect.right() - right_w - 8.0).max(img.right() + 120.0), rect.bottom() - 4.0));
@@ -482,16 +549,18 @@ impl Store {
         }
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(Layout::right_to_left(Align::Max)));
         b.set_clip_rect(side.intersect(ui.clip_rect()));
-        if !owned && !it.coming_soon {
+        if (if gift { it.giftable } else { !owned }) && !it.coming_soon {
             if let Some(pkg) = it.package_id {
-                let clicked = if side.width() < 215.0 {
+                // The words for a gift would not fit beside a price with a discount.
+                let clicked = if gift {
+                    w::icon_button(&mut b, t, icons::GIFT, t!("Purchase as a gift|store"), false, 0).clicked()
+                } else if side.width() < 215.0 {
                     w::icon_button(&mut b, t, icons::CART, t!("Add to cart"), false, 0).clicked()
                 } else {
                     w::button(&mut b, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Sm).clicked()
                 };
                 if clicked {
-                    let price = it.formatted_price.clone().map(|p| (p, it.formatted_original.clone(), it.price.discount));
-                    self.add_to_cart(ctx, it.app_id, pkg, &it.name, price, owned);
+                    self.add_to_cart(ctx, CartPopup::of(it, pkg, gift || owned));
                 }
             }
         }
@@ -514,7 +583,7 @@ impl Store {
 
     /// Drag handle + editable place number for reordering a wishlist row.
     #[allow(clippy::too_many_arguments)]
-    fn rank_column(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, pos: usize, total: usize, col: Rect) {
+    pub(super) fn rank_column(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, pos: usize, total: usize, col: Rect) {
         let grip = Rect::from_min_size(pos2(col.left(), col.center().y - 26.0), vec2(col.width(), 24.0));
         let g = ui.interact(grip, ui.scope_id().with(("wish-grip", id)), Sense::drag());
         let drag_color = if g.hovered() || self.wish.drag == Some(id) { t.text } else { t.text_faint };
@@ -534,7 +603,7 @@ impl Store {
                 let te = child.add(
                     egui::TextEdit::singleline(text)
                         .font(w::font_semibold(12.5))
-                        .horizontal_align(Align::Center)
+                        .align(Align2::CENTER_CENTER)
                         .desired_width(num.width()),
                 );
                 w::autofocus(&te, *fresh);
@@ -571,12 +640,48 @@ impl Store {
 
     // ---------- wishlist ----------
 
+    /// The name of an order. The rank is somebody else's on their list.
+    pub(super) fn wish_order(&self, order: WishSort) -> String {
+        if order == WishSort::Rank && self.view != View::Wishlist { t!("Ranked Order|store").to_owned() } else { i18n::tr_dyn(order.label()).to_string() }
+    }
+
     pub(super) fn wishlist_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        w::page_title(ui, t, t!("Your wishlist"), None);
-        let Some(list) = self.wishlist_entries(ctx) else {
+        let of = if let View::WishlistOf(id) = self.view { Some(id) } else { None };
+        if std::mem::replace(&mut self.wish.of, of) != of {
+            self.wish.clear_filters();
+        }
+        if !ui::steam(t) {
+            let title = of.map_or_else(|| t!("Your wishlist").to_owned(), |id| t!("{name}'s wishlist", name = ctx.state.persona(id).name));
+            w::page_title(ui, t, &title, None);
+        }
+        let list = match of {
+            None => self.wishlist_entries(ctx),
+            Some(id) => {
+                if !ctx.state.user_wishlists.contains_key(&id) && self.wishes_asked.insert(id) {
+                    ctx.send(Command::LoadUserWishlist { steam_id: id });
+                }
+                match ctx.state.user_wishlists.get(&id) {
+                    Some(Err(e)) => {
+                        w::empty(ui, t, icons::WARNING, t!("Couldn't load this wishlist"), &i18n::tr_dyn(e));
+                        ui.vertical_centered(|ui| {
+                            if w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() && self.wishes_asked.insert(id) {
+                                ctx.send(Command::LoadUserWishlist { steam_id: id });
+                            }
+                        });
+                        return;
+                    }
+                    found => found.and_then(|l| l.as_ref().ok()).cloned(),
+                }
+            }
+        };
+        let Some(list) = list else {
             w::loading(ui, t, t!("Loading…"));
             return;
         };
+        if list.is_empty() && of.is_some() {
+            w::empty(ui, t, icons::HEART, t!("This wishlist is empty or not public"), "");
+            return;
+        }
         if list.is_empty() {
             w::empty(ui, t, icons::HEART, t!("Your wishlist is empty"), t!("Add games from their store pages and you'll be told when they go on sale."));
             return;
@@ -594,7 +699,7 @@ impl Store {
         };
 
         // Order by pending drag result, else Steam's wishlist rank order.
-        let mut order: Vec<AppId> = if let Some(pending) = &self.wish.pending {
+        let mut order: Vec<AppId> = if let Some(pending) = self.wish.pending.as_ref().filter(|_| of.is_none()) {
             let mut v = pending.clone();
             for &(id, _) in &list {
                 if !v.contains(&id) {
@@ -609,6 +714,9 @@ impl Store {
         if order.is_empty() {
             order = list.iter().map(|(id, _)| *id).collect();
         }
+        if ui::steam(t) {
+            return self.steam_wishes(ui, t, ctx, &items, &order);
+        }
         let rank_of: std::collections::HashMap<AppId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let total_ranked = order.len();
         let on_sale = items.iter().filter(|i| i.price.discount > 0).count();
@@ -620,10 +728,11 @@ impl Store {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 egui::ComboBox::from_id_salt("wish-sort")
-                    .selected_text(i18n::tr_dyn(self.wish.sort.label()))
+                    .selected_text(self.wish_order(self.wish.sort))
                     .show_ui(ui, |ui| {
                         for s in WishSort::ALL {
-                            ui.selectable_value(&mut self.wish.sort, s, i18n::tr_dyn(s.label()));
+                            let label = self.wish_order(s);
+                            ui.selectable_value(&mut self.wish.sort, s, label);
                         }
                     });
                 ui.label(w::text(t!("Sort by"), 12.5, t.text_dim));
@@ -641,23 +750,7 @@ impl Store {
         });
         ui.add_space(10.0);
 
-        let q = self.wish.query.trim().to_lowercase();
-        let mut shown: Vec<_> = items
-            .iter()
-            .filter(|i| model::contains_ignore_case(&i.name, &q))
-            .filter(|i| match self.wish.platform {
-                1 => i.platforms.0,
-                2 => i.platforms.1,
-                3 => i.platforms.2,
-                _ => true,
-            })
-            .filter(|i| !self.wish.on_sale || i.price.discount > 0)
-            .filter(|i| match self.wish.max_price {
-                Some(0) => i.is_free || i.price.final_ == Some(0),
-                Some(max) => i.is_free || i.price.final_.is_some_and(|p| p <= max),
-                None => true,
-            })
-            .collect();
+        let mut shown: Vec<_> = items.iter().filter(|i| self.wish.keeps(i)).collect();
         match self.wish.sort {
             WishSort::Rank => shown.sort_by_key(|i| rank_of.get(&i.app_id).copied().unwrap_or(usize::MAX)),
             WishSort::Discount => shown.sort_by(|a, b| (std::cmp::Reverse(a.price.discount)).cmp(&(std::cmp::Reverse(b.price.discount))).then_with(|| model::cmp_ignore_case(&a.name, &b.name))),
@@ -695,10 +788,7 @@ impl Store {
                     }
                 });
                 if reset {
-                    v.query.clear();
-                    v.platform = 0;
-                    v.max_price = None;
-                    v.on_sale = false;
+                    v.clear_filters();
                 }
             });
             ui.vertical(|ui| {
@@ -707,7 +797,7 @@ impl Store {
                     return;
                 }
                 self.wish.rows.clear();
-                self.wish.reorderable = self.wish.sort == WishSort::Rank && !self.wish.grid;
+                self.wish.reorderable = self.wish.sort == WishSort::Rank && !self.wish.grid && of.is_none();
                 if self.wish.grid {
                     let gap = 16.0;
                     let per = (((ui.available_width() + gap) / (250.0 + gap)).floor() as usize).max(1);
@@ -743,7 +833,7 @@ impl Store {
         });
     }
 
-    fn wish_drag(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, order: &[AppId], shown: &[&QueryItem]) {
+    pub(super) fn wish_drag(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, order: &[AppId], shown: &[&QueryItem]) {
         let Some(dragged) = self.wish.drag else { return };
         let Some(pos) = ui.ctx().pointer_latest_pos() else {
             if !ui.input(|i| i.pointer.primary_down()) {
@@ -771,7 +861,7 @@ impl Store {
         let final_to = if target > from_rank { target.saturating_sub(1) } else { target };
 
         // Draw accent drop line across the row column.
-        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wish-drop-line")));
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("wish-drop-line")));
         let x0 = first_rect.left();
         let x1 = first_rect.right();
         p.line_segment([pos2(x0, line_y), pos2(x1, line_y)], Stroke::new(2.0, t.accent));
@@ -826,7 +916,9 @@ impl Store {
     // ---------- cart ----------
 
     pub(super) fn cart_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        w::page_title(ui, t, t!("Your cart"), None);
+        if !ui::steam(t) {
+            w::page_title(ui, t, t!("Your cart"), None);
+        }
         let Some(lines) = ctx.state.cart.clone() else {
             w::loading(ui, t, t!("Loading…"));
             return;
@@ -835,32 +927,37 @@ impl Store {
             w::empty(ui, t, icons::CART, t!("Your cart is empty"), t!("Add games from the store; it's the same cart as on Steam's website."));
             return;
         }
-        let pkgs: Vec<u32> = lines.iter().map(|l| l.package_id).collect();
-        if self.cart_names.as_ref().is_none_or(|(k, _)| *k != pkgs) {
-            let (api, p2) = (self.api.clone(), pkgs.clone());
-            let slot = self.fetch(async move { api.packages(&p2).await });
-            self.cart_names = Some((pkgs.clone(), slot));
+        let articles: Vec<Article> = lines.iter().map(|l| l.article()).collect();
+        if self.cart_names.as_ref().is_none_or(|(k, _)| *k != articles) {
+            let (api, asked) = (self.api.clone(), articles.clone());
+            let slot = self.fetch(async move { api.articles(&asked).await });
+            self.cart_names = Some((articles, slot));
         }
         let names = self.cart_names.as_ref().and_then(|(_, s)| snapshot(s)).and_then(|r| r.ok()).unwrap_or_default();
+        if ui::steam(t) {
+            return self.steam_cart_lines(ui, ctx, &lines, &names);
+        }
         let mut acts = Vec::new();
         for l in &lines {
-            let (name, art, app) = names.iter().find(|n| n.0 == l.package_id).map(|n| (n.1.clone(), n.2.clone(), n.3)).unwrap_or_else(|| (String::new(), String::new(), 0));
-            let owned = app != 0 && self.owned.contains(&app);
-            let same: Vec<model::CartLine> = lines.iter().filter(|x| x.package_id == l.package_id).cloned().collect();
-            if let Some(a) = cart_row(ui, t, ctx, l, &same, &name, &art, None, owned) {
-                acts.push((a, app, l.package_id, name.clone()));
+            let (name, art, apps) = names.iter().find(|n| n.0 == l.article()).map(|n| (n.1.as_str(), n.2.as_str(), &n.3[..])).unwrap_or_default();
+            let owned = self.owns(ctx.state, l.article(), apps);
+            let same: Vec<model::CartLine> = lines.iter().filter(|x| x.article() == l.article()).cloned().collect();
+            if let Some(a) = cart_row(ui, t, ctx, l, &same, name, art, None, owned) {
+                acts.push((a, one_app(l.article(), apps), l.article(), name));
             }
             ui.add_space(6.0);
         }
-        for (a, app, pkg, name) in acts {
-            self.cart_act(ctx, a, app, pkg, &name);
+        for (a, app, article, name) in acts {
+            self.cart_act(ctx, a, app, article, name);
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let r = w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg)
-                .on_hover_text(t!("Steam only takes payment on its website, so checkout opens in your browser."));
+        ui.horizontal_wrapped(|ui| {
+            let r = w::button(ui, t, Some(icons::CART), t!("Continue to checkout"), w::Kind::Primary, w::Size::Lg).on_hover_text(crate::links::where_it_opens());
             if r.clicked() {
-                crate::links::open_http("https://store.steampowered.com/cart");
+                crate::links::open_http(CART);
+            }
+            if crate::links::in_window() && ui.link(w::text(t!("Pay in the browser instead"), 12.5, t.accent)).clicked() {
+                crate::links::open_in_browser(CART);
             }
             ui.label(w::text(t!("Payment happens on Steam's checkout page. Your cart is already there."), 12.5, t.text_faint));
         });
@@ -876,25 +973,42 @@ impl Store {
         if !owned && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
             self.toggle_wishlist(ctx, id, wished);
         }
-        let Some(pkg) = package else { return };
-        let copies = ctx.state.cart.as_ref().map(|c| c.iter().filter(|l| l.package_id == pkg).count()).unwrap_or(0);
+        let Some(article) = package.map(Article::Package) else { return };
+        let copies = ctx.state.cart.as_ref().map(|c| c.iter().filter(|l| l.article() == article).count()).unwrap_or(0);
+        let popup = |waiting| CartPopup { app: id, article, name: name.to_string(), art: model::art::header(id), price: price.clone(), owned, waiting };
         ui.add_space(6.0);
         if copies > 0 {
             let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
             if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { app: id, package: pkg, name: name.to_string(), price, owned, waiting: false });
+                self.cart_popup = Some(popup(false));
             }
         } else if w::button(ui, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Lg).clicked() {
-            self.add_to_cart(ctx, id, pkg, name, price, owned);
+            self.add_to_cart(ctx, popup(true));
+        }
+    }
+
+    /// Whether every one of these games is in the library.
+    pub(super) fn owns_all(&self, apps: &[AppId]) -> bool {
+        !apps.is_empty() && apps.iter().all(|app| self.owned.contains(app))
+    }
+
+    /// Whether the account has this already, so that it can only give it away.
+    /// A package names its games, but not what else it brings: the games of
+    /// Red Dead Redemption 2 and of its Ultimate Edition are the same. Only a
+    /// license of the package itself counts.
+    pub(super) fn owns(&self, state: &client::State, article: Article, apps: &[AppId]) -> bool {
+        match article {
+            Article::Package(id) => state.packages.contains(&id),
+            Article::Bundle(_) => self.owns_all(apps),
         }
     }
 
     /// Add a copy like Steam does: for this account when it can be, else as
     /// a gift (already owned, or a copy for the account is in the cart).
-    pub(super) fn add_to_cart(&mut self, ctx: &mut Ctx, app: AppId, package: u32, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
-        let mine_in_cart = ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == package && !l.is_gift));
-        ctx.send(Command::CartAdd { package_id: package, gift: owned || mine_in_cart, gift_to: None });
-        self.cart_popup = Some(CartPopup { app, package, name: name.to_string(), price, owned, waiting: true });
+    pub(super) fn add_to_cart(&mut self, ctx: &mut Ctx, popup: CartPopup) {
+        let mine_in_cart = ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.article() == popup.article && !l.is_gift));
+        ctx.send(Command::CartAdd { article: popup.article, gift: popup.owned || mine_in_cart, gift_to: None });
+        self.cart_popup = Some(popup);
     }
 
     /// Steam's "Added to your cart!" window: every copy of this game in the
@@ -902,7 +1016,7 @@ impl Store {
     pub(super) fn cart_popup_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(pop) = self.cart_popup.clone() else { return };
         let all = ctx.state.cart.clone().unwrap_or_default();
-        let lines: Vec<model::CartLine> = all.iter().filter(|l| l.package_id == pop.package).cloned().collect();
+        let lines: Vec<model::CartLine> = all.iter().filter(|l| l.article() == pop.article).cloned().collect();
         // Every copy removed: nothing left to show.
         if lines.is_empty() && !pop.waiting {
             self.cart_popup = None;
@@ -913,6 +1027,10 @@ impl Store {
                 p.waiting = false;
             }
         }
+        let owned = match pop.article {
+            Article::Package(_) => self.owns(ctx.state, pop.article, &[]),
+            Article::Bundle(_) => pop.owned,
+        };
         let mut close = false;
         let mut acts = Vec::new();
         ui::widgets::modal(ui.ctx(), egui::Id::unique("cart-popup")).show(ui.ctx(), |ui| {
@@ -931,8 +1049,7 @@ impl Store {
             }
             egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
                 for l in &lines {
-                    let art = model::art::header(pop.app);
-                    if let Some(a) = cart_row(ui, t, ctx, l, &lines, &pop.name, &art, pop.price.as_ref(), pop.owned) {
+                    if let Some(a) = cart_row(ui, t, ctx, l, &lines, &pop.name, &pop.art, pop.price.as_ref(), owned) {
                         acts.push(a);
                     }
                     ui.add_space(6.0);
@@ -952,7 +1069,7 @@ impl Store {
             });
         });
         for a in acts {
-            self.cart_act(ctx, a, pop.app, pop.package, &pop.name);
+            self.cart_act(ctx, a, pop.app, pop.article, &pop.name);
         }
         if close {
             self.cart_popup = None;
@@ -960,21 +1077,21 @@ impl Store {
     }
 
     /// Carry out what a cart row asked for.
-    pub(super) fn cart_act(&mut self, ctx: &mut Ctx, act: CartAct, app: AppId, package: u32, name: &str) {
+    pub(super) fn cart_act(&mut self, ctx: &mut Ctx, act: CartAct, app: AppId, article: Article, name: &str) {
         match act {
             CartAct::SetGift(line, gift) => ctx.send(Command::CartModify { line_item_id: line, gift, gift_to: None }),
             // Another copy: always a gift (one copy per account).
-            CartAct::AddCopy => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: None }),
+            CartAct::AddCopy => ctx.send(Command::CartAdd { article, gift: true, gift_to: None }),
             CartAct::Remove(line) => ctx.send(Command::CartRemove { line_item_id: line }),
             CartAct::ChooseFriend(line, to) => {
-                self.gift = Some(Gift { app, package, name: name.to_string(), to, line: Some(line), search: String::new(), checks: Default::default() });
+                self.gift = Some(Gift { app, article, name: name.to_string(), to, line: Some(line), search: String::new(), checks: Default::default() });
             }
         }
     }
 
     pub(super) fn gift_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         // Start the region check for the picked friend (once per friend).
-        let pending = self.gift.as_ref().and_then(|g| g.to.filter(|to| !g.checks.contains_key(to)).map(|to| (g.app, to)));
+        let pending = self.gift.as_ref().filter(|g| g.app != 0).and_then(|g| g.to.filter(|to| !g.checks.contains_key(to)).map(|to| (g.app, to)));
         if let Some((app, to)) = pending {
             let (api, cc) = (self.api.clone(), self.locale.0.clone());
             let slot = self.fetch(async move { api.gift_check(app, &cc, to).await });
@@ -985,7 +1102,7 @@ impl Store {
         let Some(g) = &mut self.gift else { return };
         let mut close = false;
         let mut send = None;
-        ui::widgets::modal(ui.ctx(), egui::Id::unique(("gift", g.package))).show(ui.ctx(), |ui| {
+        ui::widgets::modal(ui.ctx(), egui::Id::unique(("gift", g.article))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(w::text_bold(t!("Buy {name} as a gift", name = g.name), 19.0, t.text));
             ui.label(w::text(t!("Pick a friend. The gift goes into your cart and is delivered after checkout."), 13.0, t.text_dim));
@@ -1030,6 +1147,7 @@ impl Store {
             if let Some(to) = g.to {
                 let name = ctx.state.persona(to).name;
                 let line = match g.checks.get(&to).and_then(snapshot) {
+                    None if g.app == 0 => (icons::INFO, t!("Can't compare prices for {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
                     None => (icons::CLOCK, t!("Checking whether Steam allows this gift in {name}'s region…", name = name), t.text_dim),
                     Some(Err(_)) => (icons::INFO, t!("Couldn't check {name}'s region. Steam decides at checkout.", name = name), t.text_dim),
                     Some(Ok(c)) => gift_line(t, &c, &name),
@@ -1044,17 +1162,17 @@ impl Store {
             ui.horizontal(|ui| {
                 let ok = if g.line.is_some() { t!("Give it to them") } else { t!("Add gift to cart") };
                 if ui.add_enabled_ui(g.to.is_some(), |ui| w::button(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() {
-                    send = g.to.map(|to| (g.package, to));
+                    send = g.to.map(|to| (g.article, to));
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                     close = true;
                 }
             });
         });
-        if let Some((package, to)) = send {
+        if let Some((article, to)) = send {
             match self.gift.as_ref().and_then(|g| g.line) {
                 Some(line) => ctx.send(Command::CartModify { line_item_id: line, gift: true, gift_to: Some(to) }),
-                None => ctx.send(Command::CartAdd { package_id: package, gift: true, gift_to: Some(to) }),
+                None => ctx.send(Command::CartAdd { article, gift: true, gift_to: Some(to) }),
             }
             close = true;
         }
@@ -1076,7 +1194,11 @@ impl Store {
     }
 
     pub(super) fn price_history(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
-        w::section(ui, t, t!("Price history"), None);
+        if ui::steam(t) {
+            crate::steam::web_style::section(ui, t!("Price history"), None);
+        } else {
+            w::section(ui, t, t!("Price history"), None);
+        }
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.itad_key.trim().is_empty() {
@@ -1174,17 +1296,38 @@ fn gift_line(t: &Theme, c: &store::gift::GiftCheck, name: &str) -> (&'static str
     }
 }
 
+/// The game that stands for an article when prices of two countries are
+/// compared: 0 for a bundle, whose games have a price each.
+pub(super) fn one_app(article: Article, apps: &[AppId]) -> AppId {
+    match article {
+        Article::Package(_) => apps.first().copied().unwrap_or(0),
+        Article::Bundle(_) => 0,
+    }
+}
+
 /// The "Added to your cart!" popup for one game.
 #[derive(Clone)]
 pub struct CartPopup {
+    /// See [`one_app`].
     pub app: AppId,
-    pub package: u32,
+    pub article: Article,
     pub name: String,
+    pub art: String,
     /// (price, original price, discount %) as shown on the game page.
+    /// `None`: the one that Steam's cart has.
     pub price: Option<(String, Option<String>, u8)>,
+    /// The account has it already: the copy is a gift.
     pub owned: bool,
     /// Just added: Steam hasn't sent the cart back yet.
     pub waiting: bool,
+}
+
+impl CartPopup {
+    /// For a game of a list that is about to be added.
+    pub fn of(it: &QueryItem, package: u32, owned: bool) -> Self {
+        let price = it.formatted_price.clone().map(|p| (p, it.formatted_original.clone(), it.price.discount));
+        Self { app: it.app_id, article: Article::Package(package), name: it.name.clone(), art: it.header.clone(), price, owned, waiting: true }
+    }
 }
 
 /// What a cart row's controls asked for.
@@ -1199,7 +1342,7 @@ pub enum CartAct {
 }
 
 /// One cart line like Steam's: art, name, "For my account" / "This is a
-/// gift", price, and Add | Remove. `same` = every line of this package.
+/// gift", price, and Add | Remove. `same` = every line of this article.
 #[allow(clippy::too_many_arguments)]
 fn cart_row(ui: &mut Ui, t: &Theme, ctx: &Ctx, l: &model::CartLine, same: &[model::CartLine], name: &str, art: &str, price: Option<&(String, Option<String>, u8)>, owned: bool) -> Option<CartAct> {
     let mut act = None;
@@ -1313,7 +1456,7 @@ fn browse_filter_count(f: &store::query::Filters, hide_owned: bool) -> usize {
         + usize::from(hide_owned)
 }
 
-fn wishlist_filter_count(v: &WishView) -> usize {
+pub(super) fn wishlist_filter_count(v: &WishView) -> usize {
     usize::from(v.platform != 0) + usize::from(v.max_price.is_some()) + usize::from(v.on_sale) + usize::from(!v.query.trim().is_empty())
 }
 

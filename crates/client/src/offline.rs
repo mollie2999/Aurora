@@ -5,6 +5,9 @@
 //!   owned apps from PICS with launch options and cloud settings, friends).
 //! - `playtime.json`: play sessions while not connected to Steam.
 //! - `cloud-pending.json`: games whose saves still need uploading.
+//! - `cloud-open.json`: games that were started and that Steam Cloud still
+//!   waits for. What is in it when Aurora starts, an earlier run left behind.
+//! - `private-apps.json`: the games marked as private, as Steam last told.
 //! - `stats/<app>.json`: a game's stats and achievements, with changes made
 //!   offline that still need sending.
 //!
@@ -57,6 +60,9 @@ pub struct AccountCache {
     pub personas: Vec<Persona>,
     /// Unix seconds of the snapshot.
     pub saved: u64,
+    /// The account had limits (see [`crate::parental`]).
+    #[serde(default)]
+    pub limited: bool,
 }
 
 pub fn load_account(steam_id: SteamId) -> Option<AccountCache> {
@@ -68,6 +74,20 @@ pub fn save_account(cache: &AccountCache) {
         return; // Never replace a good snapshot with an empty one.
     }
     write(&dir(cache.steam_id).join("account.json"), cache);
+}
+
+/// The games that Steam last called private, for as long as it doesn't tell.
+/// `None`: it never did on this computer.
+pub fn private_apps(steam_id: SteamId) -> Option<Vec<AppId>> {
+    read(&private_path(steam_id))
+}
+
+pub(crate) fn save_private_apps(steam_id: SteamId, apps: &[AppId]) {
+    write(&private_path(steam_id), &apps);
+}
+
+fn private_path(steam_id: SteamId) -> PathBuf {
+    dir(steam_id).join("private-apps.json")
 }
 
 /// One stretch of play while not connected to Steam.
@@ -147,19 +167,81 @@ pub fn cloud_pending(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
 }
 
 pub fn add_cloud_pending(steam_id: SteamId, app_id: AppId, install_dir: &Path) {
-    let mut list = cloud_pending(steam_id);
-    list.retain(|(a, _)| *a != app_id);
-    list.push((app_id, install_dir.to_path_buf()));
-    write(&cloud_path(steam_id), &list);
+    note_game(&cloud_path(steam_id), app_id, Some(install_dir));
 }
 
 pub fn remove_cloud_pending(steam_id: SteamId, app_id: AppId) {
-    let mut list = cloud_pending(steam_id);
+    note_game(&cloud_path(steam_id), app_id, None);
+}
+
+/// Games that Steam Cloud expects the saves of: (app, install folder).
+fn cloud_open_path(steam_id: SteamId) -> PathBuf {
+    dir(steam_id).join("cloud-open.json")
+}
+
+pub fn cloud_open(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
+    read(&cloud_open_path(steam_id)).unwrap_or_default()
+}
+
+/// The games of that list, each with whether it still runs, also when an earlier
+/// Aurora has started it. This reads `/proc` for about a tenth of a second for each.
+pub fn which_run(steam_id: SteamId) -> Vec<(AppId, bool)> {
+    cloud_open(steam_id).into_iter().map(|(app, dir)| (app, crate::launch::in_use(&dir))).collect()
+}
+
+pub fn add_cloud_open(steam_id: SteamId, app_id: AppId, install_dir: &Path) {
+    note_game(&cloud_open_path(steam_id), app_id, Some(install_dir));
+}
+
+/// Returns whether the game was in the list.
+pub fn remove_cloud_open(steam_id: SteamId, app_id: AppId) -> bool {
+    note_game(&cloud_open_path(steam_id), app_id, None)
+}
+
+/// Games that were started under limits and have not ended: (app, install folder).
+fn limited_open_path(steam_id: SteamId) -> PathBuf {
+    dir(steam_id).join("parental-open.json")
+}
+
+pub(crate) fn limited_open(steam_id: SteamId) -> Vec<(AppId, PathBuf)> {
+    read(&limited_open_path(steam_id)).unwrap_or_default()
+}
+
+/// The game has started in this folder, or it has ended.
+pub(crate) fn note_limited_open(steam_id: SteamId, app_id: AppId, install_dir: Option<&Path>) {
+    note_game(&limited_open_path(steam_id), app_id, install_dir);
+}
+
+/// The game was moved: its waiting saves are in this folder now. A sign-in of
+/// another account may have left them, so this looks at every one.
+pub fn game_moved(app_id: AppId, install_dir: &Path) {
+    for account in std::fs::read_dir(crate::store::config_dir().join("offline")).into_iter().flatten().flatten() {
+        for list in ["cloud-pending.json", "cloud-open.json"] {
+            let path = account.path().join(list);
+            if read::<Vec<(AppId, PathBuf)>>(&path).is_some_and(|games| games.iter().any(|(app, _)| *app == app_id)) {
+                note_game(&path, app_id, Some(install_dir));
+            }
+        }
+    }
+}
+
+/// Put a game into one of these lists, or take it out with `None`. Returns
+/// whether it was there.
+fn note_game(path: &Path, app_id: AppId, install_dir: Option<&Path>) -> bool {
+    // Several games can end at the same time.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<(AppId, PathBuf)> = read(path).unwrap_or_default();
     let before = list.len();
     list.retain(|(a, _)| *a != app_id);
-    if list.len() != before {
-        write(&cloud_path(steam_id), &list);
+    let known = list.len() != before;
+    if let Some(dir) = install_dir {
+        list.push((app_id, dir.to_path_buf()));
     }
+    if known || install_dir.is_some() {
+        write(path, &list);
+    }
+    known
 }
 
 /// A game's stats as last loaded from Steam, plus changes made offline.
@@ -292,6 +374,29 @@ mod tests {
         assert_eq!(playtime_totals(&after), vec![(440, 180, 0), (730, 90, 90)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn every_game_that_runs_is_known_before_an_exit() {
+        const ME: SteamId = 76561197960265728 + 4_100_000_077;
+        let root = tempfile::tempdir().unwrap();
+        let dirs = [1, 2, 3].map(|app| root.path().join(app.to_string()));
+        let mut runs = Vec::new();
+        for (app, dir) in (1..).zip(&dirs) {
+            std::fs::create_dir(dir).unwrap();
+            add_cloud_open(ME, app, dir);
+            if app != 2 {
+                runs.push(std::process::Command::new("sleep").arg("60").current_dir(dir).spawn().unwrap());
+            }
+        }
+        assert_eq!(which_run(ME), [(1, true), (2, false), (3, true)], "two at a time, and not the one that has closed");
+        for mut run in runs {
+            let _ = run.kill();
+            let _ = run.wait();
+        }
+        assert!(which_run(ME).iter().all(|g| !g.1));
+        (1..=3).for_each(|app| _ = remove_cloud_open(ME, app));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Family management actions run through `FamilyGroups`.
 
 use crate::market::Web;
-use model::{AccountSecurity, Family, FamilyInvite, FamilyMember, FamilyRole, FamilyStatus, GuardDevice, License, Purchase, PurchasePage, SharedApp, SharedDlc, SteamId};
+use model::{AccountSecurity, Family, FamilyInvite, FamilyMember, FamilyOutcome, FamilyRole, FamilyStatus, GuardDevice, License, Purchase, PurchasePage, SharedApp, SharedDlc, SteamId};
 use net::Connection;
 use proto::webui::*;
 use proto::*;
@@ -43,6 +43,32 @@ pub async fn security(conn: &Connection) -> Result<AccountSecurity, String> {
     })
 }
 
+/// The country Steam has for your wallet, in capitals. Its store has your
+/// prices, wherever you connect from. Not tried with a real account yet.
+pub async fn wallet_country(conn: &Connection) -> Result<Option<String>, String> {
+    conn.call("UserAccount.GetClientWalletDetails#1", &CUserAccountGetClientWalletDetailsRequest {}).await.map(country_of).map_err(|e| e.to_string())
+}
+
+/// Steam gives two countries. `user_country_code` isn't used: nothing in its
+/// interface files says whether that one follows the connection.
+fn country_of(r: CUserAccountGetWalletDetailsResponse) -> Option<String> {
+    let c = r.wallet_country_code();
+    (r.has_wallet() && c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())).then(|| c.to_uppercase())
+}
+
+/// The wallet as (balance, currency, pending), or none for an account without
+/// one. Steam sends it by itself when it changes; this asks for it. Not tried
+/// with a real account yet.
+pub async fn wallet(conn: &Connection) -> Result<Option<(i64, i32, i64)>, String> {
+    let r = conn.call("UserAccount.GetClientWalletDetails#1", &CUserAccountGetClientWalletDetailsRequest {}).await.map_err(|e| e.to_string())?;
+    Ok(wallet_of(&r))
+}
+
+fn wallet_of(r: &CUserAccountGetWalletDetailsResponse) -> Option<(i64, i32, i64)> {
+    // Without a balance the answer says nothing: that is not an empty wallet.
+    Some((r.balance?, r.currency_code.filter(|_| r.has_wallet())?, r.delayed_balance()))
+}
+
 /// Your Steam Family, its members and the games shared in it.
 pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<FamilyStatus, String> {
     let r: CFamilyGroupsGetFamilyGroupForUserResponse = conn
@@ -61,6 +87,7 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
                 inviter: i.inviter_steamid(),
                 role: FamilyRole::from_steam(i.role()),
                 awaiting_2fa: i.awaiting_2fa(),
+                invite_id: i.invite_id(),
             })
             .collect(),
     };
@@ -68,12 +95,13 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
         return Ok(status);
     }
     let id = r.family_groupid();
+    // Steam sends the running games on their own (NotifyRunningApps), and only
+    // this request can ask for that. No answer has a field for them.
+    let asked: Result<CFamilyGroupsGetFamilyGroupResponse, _> =
+        conn.call("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(true) }).await;
     let g = match r.family_group {
         Some(g) => g,
-        None => conn
-            .call::<_, CFamilyGroupsGetFamilyGroupResponse>("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(false) })
-            .await
-            .map_err(|e| e.to_string())?,
+        None => asked.map_err(|e| e.to_string())?,
     };
     let shared = conn
         .call::<_, CFamilyGroupsGetSharedLibraryAppsResponse>(
@@ -283,9 +311,9 @@ pub async fn resend_family_invite(conn: &Connection, family_id: u64, steam_id: S
     Ok(())
 }
 
-/// Accept a pending invitation and join the Steam Family.
-/// Returns `Ok(true)` if Steam requires 2FA / mobile confirmation.
-pub async fn join_family(conn: &Connection, family_id: u64) -> Result<bool, String> {
+/// Accept a pending invitation and join the Steam Family. Steam may want a
+/// confirmation before you are in it.
+pub async fn join_family(conn: &Connection, family_id: u64) -> Result<FamilyOutcome, String> {
     let r: CFamilyGroupsJoinFamilyGroupResponse = conn
         .call(
             "FamilyGroups.JoinFamilyGroup#1",
@@ -293,7 +321,31 @@ pub async fn join_family(conn: &Connection, family_id: u64) -> Result<bool, Stri
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(r.two_factor_method() != 0)
+    Ok(family_outcome(r.two_factor_method(), r.invite_already_accepted()))
+}
+
+/// Steam's `two_factor_method`: 1 Steam Mobile app, 2 email. It counts more
+/// than an earlier acceptance, because the code has to be typed in then too.
+fn family_outcome(two_factor: i32, already_accepted: bool) -> FamilyOutcome {
+    match two_factor {
+        0 if already_accepted => FamilyOutcome::AlreadyAccepted,
+        0 => FamilyOutcome::Done,
+        1 => FamilyOutcome::ConfirmOnPhone,
+        2 => FamilyOutcome::ConfirmByEmail,
+        _ => FamilyOutcome::ConfirmOther,
+    }
+}
+
+/// Finish joining a Steam Family with the code from Steam's email.
+pub async fn confirm_join_family(conn: &Connection, family_id: u64, invite_id: u64, code: u64) -> Result<(), String> {
+    let _: CFamilyGroupsConfirmJoinFamilyGroupResponse = conn
+        .call(
+            "FamilyGroups.ConfirmJoinFamilyGroup#1",
+            &CFamilyGroupsConfirmJoinFamilyGroupRequest { family_groupid: Some(family_id), invite_id: Some(invite_id), nonce: Some(code) },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Remove a member from the family (or leave the family when `steam_id == me`).
@@ -540,6 +592,19 @@ mod tests {
         assert_eq!(market[0].items, vec!["Steam Community Market"]);
         assert_eq!(text("NieR&trade; &#8212; &#x41;"), "NieR™ — A");
         assert_eq!(history_cursor(html).as_deref(), Some(r#"{"wallet_txnid":"764","timestamp_newest":1718964004,"balance":"29178","currency":37}"#));
+    }
+
+    #[test]
+    fn steam_says_how_to_confirm_that_you_join_a_family() {
+        // The answer as it comes over the connection.
+        let of = |two_factor_method, invite_already_accepted| {
+            let sent = CFamilyGroupsJoinFamilyGroupResponse { two_factor_method, invite_already_accepted, cooldown_seconds_remaining: Some(86_400), ..Default::default() }.encode_to_vec();
+            let r = CFamilyGroupsJoinFamilyGroupResponse::decode(sent.as_slice()).unwrap();
+            family_outcome(r.two_factor_method(), r.invite_already_accepted())
+        };
+        assert_eq!([of(None, None), of(Some(0), Some(true))], [FamilyOutcome::Done, FamilyOutcome::AlreadyAccepted]);
+        assert_eq!([of(Some(1), None), of(Some(2), None), of(Some(9), None)], [FamilyOutcome::ConfirmOnPhone, FamilyOutcome::ConfirmByEmail, FamilyOutcome::ConfirmOther]);
+        assert_eq!(of(Some(2), Some(true)), FamilyOutcome::ConfirmByEmail, "the code is still wanted");
     }
 
     #[test]

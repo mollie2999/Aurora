@@ -13,6 +13,9 @@ use proto::CMsgProtoBufHeader;
 use std::io::Read;
 
 const PROTO_MASK: u32 = 0x8000_0000;
+/// The header before a struct: message, size and version of the header, two
+/// jobs, a fixed byte, SteamID and session.
+const STRUCT_HEADER: usize = 36;
 /// Upper bound for a single decompressed `CMsgMulti` payload (64 MiB).
 pub(crate) const MAX_MULTI_UNZIPPED: usize = 64 * 1024 * 1024;
 /// Upper bound for eager `Vec::with_capacity` preallocation from untrusted headers.
@@ -26,13 +29,17 @@ pub struct Packet {
 }
 
 impl Packet {
-    /// Decode one message. Returns `Ok(None)` for legacy non-protobuf
-    /// messages, which the WebSocket transport doesn't use for anything we need.
+    /// Decode one message. Returns `Ok(None)` for messages that never became
+    /// protobuf, except for the answer with a product key: the body is a struct there.
     pub fn decode(data: &[u8]) -> Result<Option<Packet>> {
         if data.len() < 8 {
             return Err(Error::Truncated);
         }
         let raw = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if raw == emsg::CLIENT_GET_LEGACY_GAME_KEY_RESPONSE {
+            let body = data.get(STRUCT_HEADER..).ok_or(Error::Truncated)?.to_vec();
+            return Ok(Some(Packet { emsg: raw, header: CMsgProtoBufHeader::default(), body }));
+        }
         if raw & PROTO_MASK == 0 {
             tracing::trace!("skipping non-protobuf message {}", emsg::name(raw));
             return Ok(None);
@@ -56,6 +63,20 @@ impl Packet {
         out.extend_from_slice(&(header_len as u32).to_le_bytes());
         header.encode(&mut out).expect("vec grows");
         body.encode(&mut out).expect("vec grows");
+        out
+    }
+
+    /// A message whose body is a struct. It names no job, as Steam's client does it.
+    pub fn encode_struct(emsg: u32, steam_id: u64, session_id: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(STRUCT_HEADER + body.len());
+        out.extend_from_slice(&emsg.to_le_bytes());
+        out.push(STRUCT_HEADER as u8);
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&[0xff; 16]);
+        out.push(0xef);
+        out.extend_from_slice(&steam_id.to_le_bytes());
+        out.extend_from_slice(&session_id.to_le_bytes());
+        out.extend_from_slice(body);
         out
     }
 
@@ -128,6 +149,19 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_struct_stands_behind_the_old_header() {
+        let bytes = Packet::encode_struct(emsg::CLIENT_GET_LEGACY_GAME_KEY, 42, 7, &[1, 2, 3]);
+        assert_eq!(bytes.len(), STRUCT_HEADER + 3);
+        assert_eq!(bytes[..8], [0xda, 2, 0, 0, 36, 2, 0, 0xff]);
+        assert_eq!((bytes[22], bytes[23], bytes[24], bytes[32]), (0xff, 0xef, 42, 7));
+        // Others are still skipped, and a short one is no answer.
+        assert!(Packet::decode(&bytes).unwrap().is_none());
+        let answer = Packet::encode_struct(emsg::CLIENT_GET_LEGACY_GAME_KEY_RESPONSE, 42, 7, &[1, 2, 3]);
+        assert_eq!(Packet::decode(&answer).unwrap().unwrap().body, [1, 2, 3]);
+        assert!(Packet::decode(&answer[..20]).is_err());
+    }
 
     #[test]
     fn roundtrip() {

@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::ifaces::{This, copy_out, put, slice, text};
-use crate::protocol::{Reply, Request, UgcItem, UgcQuery, UgcUpdate};
+use crate::protocol::{Reply, Request, UgcItem, UgcQuery, UgcSubscription, UgcUpdate};
 use crate::state::{Bytes, lock};
 use crate::vt::Fp;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,7 @@ const GET_VOTE_RESULT: i32 = 3409;
 const START_PLAYTIME_RESULT: i32 = 3410;
 const STOP_PLAYTIME_RESULT: i32 = 3411;
 const DELETE_ITEM_RESULT: i32 = 3417;
+const SUBSCRIPTIONS_CHANGED: i32 = 3418;
 const SUBSCRIBE_RESULT: i32 = 1313;
 const UNSUBSCRIBE_RESULT: i32 = 1315;
 const FILE_SUBSCRIBED: i32 = 1321;
@@ -114,6 +115,10 @@ pub fn imp(name: &str) -> Option<Fp> {
         "UnsubscribeItem" => f!(unsubscribe),
         "GetNumSubscribedItems" => f!(count),
         "GetSubscribedItems" => f!(items),
+        "GetNumSubscribedItems021" => f!(count_all),
+        "GetSubscribedItems021" => f!(items_all),
+        "SetItemsDisabledLocally" => f!(set_disabled),
+        "SetSubscriptionsLoadOrder" => f!(set_load_order),
         "GetItemState" => f!(state),
         "GetItemInstallInfo" => f!(install_info),
         "GetItemDownloadInfo" => f!(download_info),
@@ -140,7 +145,7 @@ struct Ugc {
     next: u64,
     queries: HashMap<u64, (UgcQuery, Vec<UgcItem>)>,
     updates: HashMap<u64, UpdateState>,
-    subscribed: Option<Vec<u64>>,
+    subscribed: Option<Vec<UgcSubscription>>,
     /// Downloading now: item -> expected bytes.
     downloading: HashMap<u64, u64>,
     queued: HashSet<u64>,
@@ -708,14 +713,12 @@ fn subscription(id: u64, on: bool) -> u64 {
         let result = eresult(&r);
         if result == OK {
             if let Some(list) = u().subscribed.as_mut() {
-                list.retain(|x| *x != id);
+                list.retain(|x| x.id != id);
                 if on {
-                    list.push(id);
+                    list.push(UgcSubscription { id, ..Default::default() });
                 }
             }
-            let mut b = Bytes::new(16);
-            b.u64(0, id).u32(8, app_id());
-            lock().post(if on { FILE_SUBSCRIBED } else { FILE_UNSUBSCRIBED }, b.0);
+            post_subscription(id, on);
             // Steam downloads what you subscribe to.
             if on && !installed(id) {
                 start_download(id);
@@ -735,30 +738,85 @@ extern "C" fn unsubscribe(_t: This, id: u64) -> u64 {
     subscription(id, false)
 }
 
+/// RemoteStoragePublishedFile(Un)Subscribed_t: item, app.
+fn post_subscription(id: u64, on: bool) {
+    let mut b = Bytes::new(16);
+    b.u64(0, id).u32(8, app_id());
+    lock().post(if on { FILE_SUBSCRIBED } else { FILE_UNSUBSCRIBED }, b.0);
+}
+
 /// The subscriptions (loaded once; offline: what's installed).
-fn subscribed() -> Vec<u64> {
+fn subscribed() -> Vec<UgcSubscription> {
     if let Some(list) = u().subscribed.clone() {
         return list;
     }
-    let list = match crate::ipc::request(Request::UgcSubscribed) {
-        Some(Reply::UgcIds { ids }) => ids,
-        _ => installed_items(),
-    };
-    crate::log!("ugc: {} subscribed item(s)", list.len());
-    u().subscribed = Some(list.clone());
-    // Like Steam: subscribed items the game can't find yet get downloaded.
-    for id in list.iter().filter(|id| !installed(**id)) {
-        start_download(*id);
-    }
+    let list = load().unwrap_or_else(|| installed_items().into_iter().map(|id| UgcSubscription { id, ..Default::default() }).collect());
+    keep(list.clone());
     list
 }
 
-extern "C" fn count(_t: This) -> u32 {
-    subscribed().len() as u32
+/// A question about the subscriptions, to Aurora.
+fn ask(req: Request) -> Option<Reply> {
+    #[cfg(test)]
+    if let Some(aurora) = tests::AURORA.with_borrow(|a| a.clone()) {
+        return aurora(req);
+    }
+    crate::ipc::request(req)
 }
 
-extern "C" fn items(_t: This, out: *mut u64, max: u32) -> u32 {
-    let list = subscribed();
+fn load() -> Option<Vec<UgcSubscription>> {
+    match ask(Request::UgcSubscribed) {
+        Some(Reply::UgcSubscriptions { items }) => Some(items),
+        _ => None,
+    }
+}
+
+fn keep(list: Vec<UgcSubscription>) {
+    crate::log!("ugc: {} subscribed item(s), {} turned off", list.len(), list.iter().filter(|s| s.disabled).count());
+    u().subscribed = Some(list.clone());
+    // Like Steam: subscribed items the game can't find yet get downloaded.
+    for s in list.iter().filter(|s| !installed(s.id)) {
+        start_download(s.id);
+    }
+}
+
+/// The player changed the subscriptions, their order, or turned some off or on
+/// while the game runs. UserSubscribedItemsListChanged_t: app.
+pub fn subscriptions_changed() {
+    let before = u().subscribed.clone();
+    if let Some(before) = before
+        && let Some(now) = load()
+    {
+        keep(now.clone());
+        let missing = |from: &[UgcSubscription], to: &[UgcSubscription]| from.iter().map(|s| s.id).filter(|id| !to.iter().any(|s| s.id == *id)).collect::<Vec<_>>();
+        missing(&now, &before).into_iter().for_each(|id| post_subscription(id, true));
+        missing(&before, &now).into_iter().for_each(|id| post_subscription(id, false));
+    }
+    let mut b = Bytes::new(4);
+    b.u32(0, app_id());
+    lock().post(SUBSCRIPTIONS_CHANGED, b.0);
+}
+
+/// What a game gets: an item that is turned off counts as not subscribed,
+/// unless the game asks for `all` of them.
+fn listed(list: &[UgcSubscription], all: bool) -> Vec<u64> {
+    list.iter().filter(|s| all || !s.disabled).map(|s| s.id).collect()
+}
+
+extern "C" fn count(t: This) -> u32 {
+    count_all(t, false)
+}
+
+extern "C" fn count_all(_t: This, all: bool) -> u32 {
+    listed(&subscribed(), all).len() as u32
+}
+
+extern "C" fn items(t: This, out: *mut u64, max: u32) -> u32 {
+    items_all(t, out, max, false)
+}
+
+extern "C" fn items_all(_t: This, out: *mut u64, max: u32, all: bool) -> u32 {
+    let list = listed(&subscribed(), all);
     let n = list.len().min(max as usize);
     for (i, id) in list.iter().take(n).enumerate() {
         if !out.is_null() {
@@ -768,14 +826,69 @@ extern "C" fn items(_t: This, out: *mut u64, max: u32) -> u32 {
     n as u32
 }
 
-/// EItemState: 1 subscribed, 4 installed, 16 downloading, 32 download pending.
+/// Items that the game names, as `ids` and `n` of a call.
+fn named(ids: *const u64, n: u32) -> Vec<u64> {
+    if ids.is_null() {
+        return Vec::new();
+    }
+    (0..n as usize).map(|i| unsafe { ids.add(i).read_unaligned() }).collect()
+}
+
+/// The game changes the list for the player. False when Aurora can't keep it.
+fn save(list: Vec<UgcSubscription>) -> bool {
+    let kept = matches!(ask(Request::UgcSaveSubscriptions { items: list.clone() }), Some(Reply::Ok));
+    crate::log!("ugc: subscriptions changed by the game: {}", if kept { "kept" } else { "refused" });
+    if kept {
+        u().subscribed = Some(list);
+    }
+    kept
+}
+
+extern "C" fn set_disabled(_t: This, ids: *const u64, n: u32, disabled: bool) -> bool {
+    let mut list = subscribed();
+    turn(&mut list, &named(ids, n), disabled);
+    save(list)
+}
+
+fn turn(list: &mut [UgcSubscription], ids: &[u64], disabled: bool) {
+    let ids: HashSet<u64> = ids.iter().copied().collect();
+    list.iter_mut().filter(|s| ids.contains(&s.id)).for_each(|s| s.disabled = disabled);
+}
+
+extern "C" fn set_load_order(_t: This, ids: *const u64, n: u32) -> bool {
+    let mut list = subscribed();
+    put_in_order(&mut list, &named(ids, n));
+    save(list)
+}
+
+/// Items that are not in `ids` come after them, the oldest subscription first.
+fn put_in_order(list: &mut [UgcSubscription], ids: &[u64]) {
+    let mut place = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        place.entry(*id).or_insert(i);
+    }
+    list.sort_by_key(|s| (place.get(&s.id).copied().unwrap_or(usize::MAX), s.since));
+    // The order is a choice from now on, also for items without a time.
+    list.iter_mut().for_each(|s| s.since = s.since.max(1));
+}
+
+/// EItemState: 1 subscribed, 2 legacy, 4 installed, 16 downloading, 32
+/// download pending, 64 turned off here. The SDK's header says that such an item
+/// "shouldn't be considered subscribed", so it doesn't have the 1: a game that
+/// doesn't know the 64 leaves it out as well.
 extern "C" fn state(_t: This, id: u64) -> u32 {
-    let sub = subscribed().contains(&id);
+    let sub = match subscribed().iter().find(|s| s.id == id) {
+        Some(s) if s.disabled => 64,
+        Some(_) => 1,
+        None => 0,
+    };
     let (downloading, pending) = {
         let u = u();
         (u.downloading.contains_key(&id), u.queued.contains(&id))
     };
-    (sub as u32) | if installed(id) { 4 } else { 0 } | if downloading { 16 } else { 0 } | if pending && !downloading { 32 } else { 0 }
+    let installed = installed(id);
+    let legacy = installed && legacy_file(id).is_some();
+    sub | if legacy { 2 } else { 0 } | if installed { 4 } else { 0 } | if downloading { 16 } else { 0 } | if pending && !downloading { 32 } else { 0 }
 }
 
 // ---------------------------------------------------------------- content
@@ -801,16 +914,48 @@ fn item_dir(id: u64) -> Option<PathBuf> {
     workshop_dir().map(|d| d.join(id.to_string()))
 }
 
-/// Installed: the folder exists and has something in it (and isn't downloading).
+/// Installed: the folder exists and has something in it, more than the start of
+/// a download (and isn't downloading).
 fn installed(id: u64) -> bool {
     if u().downloading.contains_key(&id) {
         return false;
     }
-    item_dir(id).and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut rd| rd.next().is_some())
+    item_dir(id).and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|rd| rd.flatten().any(|e| !e.file_name().to_string_lossy().ends_with(".sirpart")))
 }
 
 fn dir_size(p: &std::path::Path) -> u64 {
     std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { dir_size(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)
+}
+
+/// A legacy item's one file. The record of the installed items
+/// (`appworkshop_<app>.acf`) has its handle, whether Steam or Aurora wrote it.
+fn legacy_file(id: u64) -> Option<PathBuf> {
+    legacy_file_of(&workshop_dir()?, id)
+}
+
+fn legacy_file_of(content: &std::path::Path, id: u64) -> Option<PathBuf> {
+    let app = content.file_name()?.to_str()?;
+    let handle = legacy_handle(content.parent()?.parent()?.join(format!("appworkshop_{app}.acf")), id)?;
+    let file = content.join(id.to_string()).join(format!("{handle}_legacy.bin"));
+    file.is_file().then_some(file)
+}
+
+/// The `ugchandle` of an item in this record. Games ask for the state of all
+/// their items again and again, so the file is only read when it has changed.
+fn legacy_handle(record: PathBuf, id: u64) -> Option<u64> {
+    /// The path, time and size of the record, and its handles.
+    type Known = ((PathBuf, std::time::SystemTime, u64), HashMap<u64, u64>);
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let meta = std::fs::metadata(&record).ok()?;
+    let stamp = (record, meta.modified().ok()?, meta.len());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if known.as_ref().is_none_or(|k| k.0 != stamp) {
+        let doc = vdf::parse(&std::fs::read_to_string(&stamp.0).ok()?).ok()?;
+        let items = doc.path(&["AppWorkshop", "WorkshopItemDetails"]);
+        let handles = items.into_iter().flat_map(|o| o.iter()).filter_map(|(id, item)| Some((id.parse().ok()?, item.as_obj()?.u64("ugchandle")?))).collect();
+        *known = Some((stamp, handles));
+    }
+    known.as_ref()?.1.get(&id).copied()
 }
 
 extern "C" fn install_info(_t: This, id: u64, size: *mut u64, folder: *mut c_char, folder_size: u32, stamp: *mut u32) -> bool {
@@ -818,8 +963,10 @@ extern "C" fn install_info(_t: This, id: u64, size: *mut u64, folder: *mut c_cha
         return false;
     }
     let Some(dir) = item_dir(id) else { return false };
+    // Like Steam: a legacy item's "folder" is the path of its one file.
+    let content = legacy_file(id).unwrap_or_else(|| dir.clone());
     put(size, dir_size(&dir));
-    copy_out(&dir.to_string_lossy(), folder, folder_size as usize);
+    copy_out(&content.to_string_lossy(), folder, folder_size as usize);
     let t = std::fs::metadata(&dir).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as u32).unwrap_or(0);
     put(stamp, t);
     true
@@ -925,6 +1072,115 @@ mod tests {
         let c = query_completed(5, 1, 2, 10, "next");
         assert_eq!(c.len(), 280);
         assert_eq!(&c[21..25], b"next");
+    }
+
+    #[test]
+    fn legacy_item_is_its_one_file() {
+        let ws = std::env::temp_dir().join(format!("sir-ugc-legacy-{}", std::process::id()));
+        let content = ws.join("content/457140");
+        for id in ["42", "7"] {
+            std::fs::create_dir_all(content.join(id)).unwrap();
+            std::fs::write(content.join(id).join("11_legacy.bin"), b"zip").unwrap();
+        }
+        let acf = ws.join("appworkshop_457140.acf");
+        let write = |handle: u32, seconds: u64| {
+            let record = format!(r#""AppWorkshop" {{ "WorkshopItemDetails" {{ "42" {{ "manifest" "-1" "ugchandle" "{handle}" }} "7" {{ "manifest" "2" }} }} }}"#);
+            std::fs::write(&acf, record).unwrap();
+            std::fs::File::options().write(true).open(&acf).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        };
+        write(11, 1000);
+        assert_eq!(legacy_file_of(&content, 42), Some(content.join("42/11_legacy.bin")));
+        assert_eq!(legacy_file_of(&content, 7), None, "no handle in the record");
+        assert_eq!(legacy_file_of(&content, 8), None);
+        // Not read again while its time and size are the same.
+        write(22, 1000);
+        assert_eq!(legacy_file_of(&content, 42), Some(content.join("42/11_legacy.bin")));
+        write(22, 1001);
+        assert_eq!(legacy_file_of(&content, 42), None, "the file of that handle isn't there");
+        std::fs::write(content.join("42/22_legacy.bin"), b"zip").unwrap();
+        assert_eq!(legacy_file_of(&content, 42), Some(content.join("42/22_legacy.bin")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_game_gets_the_items_that_are_on_in_their_order() {
+        let sub = |id, since, disabled| UgcSubscription { id, since, disabled };
+        let mut list = vec![sub(1, 40, false), sub(2, 30, true), sub(3, 20, false), sub(4, 10, false)];
+        assert_eq!((listed(&list, false), listed(&list, true)), (vec![1, 3, 4], vec![1, 2, 3, 4]));
+        turn(&mut list, &[2, 3, 99], true);
+        assert_eq!(listed(&list, false), [1, 4]);
+        turn(&mut list, &[3], false);
+        // A part of them, one twice and one that the player doesn't have.
+        put_in_order(&mut list, &[3, 77, 1, 3]);
+        assert_eq!(listed(&list, true), [3, 1, 4, 2]);
+        assert_eq!(listed(&list, false), [3, 1, 4]);
+        put_in_order(&mut list, &[]);
+        assert_eq!(listed(&list, true), [4, 3, 2, 1]);
+        let mut found = vec![sub(1, 0, false), sub(2, 0, true)];
+        put_in_order(&mut found, &[2, 1]);
+        assert_eq!(found, [sub(2, 1, true), sub(1, 1, false)], "a time of 0 would say that nobody chose the place");
+    }
+
+    type Aurora = std::rc::Rc<dyn Fn(Request) -> Option<Reply>>;
+    thread_local! {
+        /// What answers in the place of Aurora, for the test of this thread.
+        pub(super) static AURORA: std::cell::RefCell<Option<Aurora>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn the_calls_of_a_game_reach_aurora_and_back() {
+        use std::rc::Rc;
+        let sub = |id, since, disabled| UgcSubscription { id, since, disabled };
+        // The list as Aurora has it, and whether it can be written.
+        let kept = Rc::new(std::cell::RefCell::new((vec![sub(1, 40, false), sub(2, 30, true), sub(3, 20, false)], true)));
+        let aurora = kept.clone();
+        AURORA.set(Some(Rc::new(move |req| match req {
+            Request::UgcSubscribed => Some(Reply::UgcSubscriptions { items: aurora.borrow().0.clone() }),
+            Request::UgcSaveSubscriptions { .. } if !aurora.borrow().1 => Some(Reply::Err { message: "Steam runs".into() }),
+            Request::UgcSaveSubscriptions { items } => {
+                aurora.borrow_mut().0 = items;
+                Some(Reply::Ok)
+            }
+            _ => None,
+        })));
+        u().subscribed = None;
+        let this = std::ptr::null_mut();
+        let get = |all: bool| {
+            let mut out = [0u64; 9];
+            let n = if all { items_all(this, out.as_mut_ptr(), 9, true) } else { items(this, out.as_mut_ptr(), 9) };
+            assert_eq!(n, if all { count_all(this, true) } else { count(this) });
+            out[..n as usize].to_vec()
+        };
+        assert_eq!((get(false), get(true)), (vec![1, 3], vec![1, 2, 3]));
+        assert_eq!((state(this, 1) & 65, state(this, 2) & 65, state(this, 9) & 65), (1, 64, 0));
+        // Fewer places than items, and none.
+        let mut two = [0u64; 2];
+        assert_eq!((items_all(this, two.as_mut_ptr(), 2, true), two), (2, [1, 2]));
+        assert_eq!(items_all(this, std::ptr::null_mut(), 9, true), 3);
+
+        assert!(set_disabled(this, [1u64, 9].as_ptr(), 2, true) && set_disabled(this, [2u64].as_ptr(), 1, false));
+        assert!(set_load_order(this, [3u64, 1].as_ptr(), 2));
+        assert_eq!(kept.borrow().0, [sub(3, 20, false), sub(1, 40, true), sub(2, 30, false)]);
+        assert_eq!(get(true), [3, 1, 2]);
+        // A list that Aurora can't write now: the call says so, and nothing changes.
+        kept.borrow_mut().1 = false;
+        assert!(!set_disabled(this, [3u64].as_ptr(), 1, true) && !set_load_order(this, [2u64].as_ptr(), 1));
+        assert_eq!(get(true), [3, 1, 2]);
+        assert!(!set_disabled(this, std::ptr::null(), 5, true));
+
+        // The player changes the list beside the game: one item came, one went, one is off.
+        kept.borrow_mut().0 = vec![sub(4, 50, false), sub(2, 30, true), sub(3, 20, false)];
+        subscriptions_changed();
+        assert_eq!((get(false), get(true)), (vec![4, 3], vec![4, 2, 3]));
+        let posted = |kind: i32| lock().queue.iter().filter(|c| c.0 == kind).map(|c| c.1.clone()).collect::<Vec<_>>();
+        let items = |kind| posted(kind).iter().map(|d| u64::from_le_bytes(d[..8].try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!((items(FILE_SUBSCRIBED), items(FILE_UNSUBSCRIBED), posted(SUBSCRIPTIONS_CHANGED)), (vec![4], vec![1], vec![vec![0; 4]]));
+        // Aurora has gone: the list stays as it was.
+        AURORA.set(Some(Rc::new(|_| None)));
+        subscriptions_changed();
+        assert_eq!(get(true), [4, 2, 3]);
+        AURORA.set(None);
+        u().subscribed = None;
     }
 
     #[test]

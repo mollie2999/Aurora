@@ -9,8 +9,8 @@
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{Receiver, TryRecvError, channel, sync_channel};
 use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -22,7 +22,7 @@ pub fn init_thread() -> Result<()> {
 
 /// The `ffmpeg` to run, and whether it knows `-fps_mode` (5.1+; `-vsync`
 /// before, gone in 9). `None` when it isn't installed.
-fn ffmpeg() -> Option<&'static (String, bool)> {
+pub fn ffmpeg() -> Option<&'static (String, bool)> {
     static FOUND: OnceLock<Option<(String, bool)>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
@@ -53,14 +53,15 @@ pub fn available() -> bool {
 
 /// One running ffmpeg: we write to its stdin, a thread reads its stdout in
 /// fixed-size chunks (one picture, or a block of samples).
-struct Proc {
+pub(crate) struct Proc {
     child: Child,
     stdin: Option<ChildStdin>,
     out: Receiver<Vec<u8>>,
 }
 
 impl Proc {
-    fn spawn(args: &[String], chunk: usize) -> Result<Proc> {
+    /// `ahead`: how many chunks may wait to be read before ffmpeg has to. `None`: any number.
+    pub(crate) fn spawn(args: &[String], chunk: usize, ahead: Option<usize>) -> Result<Proc> {
         let (bin, _) = ffmpeg().ok_or("FFmpeg isn't installed")?;
         let mut child = Command::new(bin)
             .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
@@ -75,7 +76,17 @@ impl Proc {
         // Unbounded so the reader thread always drains ffmpeg's stdout pipe and
         // never deadlocks with synchronous stdin writes on the decoder thread.
         // Memory is bounded by caller-side pacing (IN_FLIGHT / audio batching).
-        let (tx, rx) = channel();
+        // Whoever gives a bound writes from another thread.
+        let (send, rx): (Box<dyn Fn(Vec<u8>) -> bool + Send>, _) = match ahead {
+            None => {
+                let (tx, rx) = channel();
+                (Box::new(move |b| tx.send(b).is_ok()), rx)
+            }
+            Some(ahead) => {
+                let (tx, rx) = sync_channel(ahead);
+                (Box::new(move |b| tx.send(b).is_ok()), rx)
+            }
+        };
         std::thread::Builder::new()
             .name("video-ffmpeg-out".into())
             .spawn(move || {
@@ -94,7 +105,7 @@ impl Proc {
                     }
                     buf.truncate(got);
                     let last = got < chunk;
-                    if tx.send(buf).is_err() || last {
+                    if !send(buf) || last {
                         return;
                     }
                 }
@@ -103,7 +114,7 @@ impl Proc {
         Ok(Proc { child, stdin, out: rx })
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<()> {
+    pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
         let stdin = self.stdin.as_mut().ok_or("decoder input closed")?;
         stdin.write_all(data).map_err(|e| format!("ffmpeg: {e}"))
     }
@@ -118,10 +129,10 @@ impl Proc {
         }
     }
 
-    /// End of input: everything still inside comes out.
-    fn finish(&mut self, mut f: impl FnMut(Vec<u8>)) {
+    /// End of input: everything still inside comes out, each chunk within `patience`.
+    pub(crate) fn finish(&mut self, patience: Duration, mut f: impl FnMut(Vec<u8>)) {
         drop(self.stdin.take());
-        while let Ok(b) = self.out.recv_timeout(Duration::from_secs(2)) {
+        while let Ok(b) = self.out.recv_timeout(patience) {
             f(b);
         }
     }
@@ -164,6 +175,8 @@ impl PartialOrd for Pts {
 /// (`-threads`) plus up to 16 reordered frames, with some room.
 const IN_FLIGHT: usize = 24;
 const THREADS: &str = "4";
+/// How long the last pictures or samples of a stream may take.
+const DRAIN: Duration = Duration::from_secs(2);
 
 pub struct H264 {
     width: usize,
@@ -172,6 +185,8 @@ pub struct H264 {
     /// Times of the access units sent and not yet seen come out. The decoder
     /// returns pictures in presentation order, so each one has the smallest.
     pending: BinaryHeap<Pts>,
+    /// Times that no picture came although it was waited for.
+    missed: u32,
 }
 
 impl H264 {
@@ -181,7 +196,7 @@ impl H264 {
         }
         ffmpeg().ok_or("FFmpeg isn't installed")?;
         // NV12 needs even sizes; ffmpeg scales to exactly this.
-        Ok(Self { width: (width as usize + 1) & !1, height: (height as usize + 1) & !1, proc: None, pending: BinaryHeap::new() })
+        Ok(Self { width: (width as usize + 1) & !1, height: (height as usize + 1) & !1, proc: None, pending: BinaryHeap::new(), missed: 0 })
     }
 
     fn start(&mut self) -> Result<&mut Proc> {
@@ -197,7 +212,7 @@ impl H264 {
             .chain([format!("{}x{}", self.width, self.height)])
             .chain(["-pix_fmt", "nv12", "-f", "rawvideo", "-flush_packets", "1", "pipe:1"].iter().map(|s| s.to_string()))
             .collect();
-            self.proc = Some(Proc::spawn(&args, self.width * self.height * 3 / 2)?);
+            self.proc = Some(Proc::spawn(&args, self.width * self.height * 3 / 2, None)?);
         }
         Ok(self.proc.as_mut().unwrap())
     }
@@ -223,24 +238,35 @@ impl H264 {
         // while a segment decodes, not all at its end. Never forever: a
         // stream that holds more frames just runs a bit later.
         let mut in_flight = self.pending.len().saturating_sub(got.len());
+        let patience = std::time::Duration::from_millis(if self.lost() { 5 } else { 250 });
         while in_flight > IN_FLIGHT {
-            match p.out.recv_timeout(std::time::Duration::from_millis(250)) {
+            match p.out.recv_timeout(patience) {
                 Ok(b) => {
                     got.push(b);
                     in_flight -= 1;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    self.missed += 1;
+                    break;
+                }
             }
         }
         out.extend(got.into_iter().filter_map(|b| self.picture(b)));
         Ok(())
     }
 
+    /// Whether access units went in that no picture comes of, because they are
+    /// damaged. The times of the next pictures are wrong then, until a new start.
+    pub fn lost(&self) -> bool {
+        self.missed >= 4
+    }
+
     /// End of stream: the last pictures.
     pub fn drain(&mut self, out: &mut Vec<Picture>) -> Result<()> {
+        self.missed = 0;
         let Some(mut p) = self.proc.take() else { return Ok(()) };
         let mut got = Vec::new();
-        p.finish(|b| got.push(b));
+        p.finish(DRAIN, |b| got.push(b));
         out.extend(got.into_iter().filter_map(|b| self.picture(b)));
         self.pending.clear();
         Ok(())
@@ -250,6 +276,47 @@ impl H264 {
     pub fn flush(&mut self) {
         self.proc = None;
         self.pending.clear();
+        self.missed = 0;
+    }
+}
+
+/// A whole WebM file, silent: ffmpeg takes it apart itself. Its pictures come
+/// at a steady pace, a few ahead of the one that is shown. It can begin again
+/// without end, in the same ffmpeg.
+pub struct Film {
+    proc: Proc,
+    width: usize,
+    height: usize,
+    /// How many came out.
+    count: u32,
+}
+
+/// Pictures a second that a [`Film`] gives, whatever the file has.
+const FILM_RATE: u32 = 30;
+
+impl Film {
+    /// `size`: of the pictures that come out.
+    pub fn new(data: Arc<Vec<u8>>, (width, height): (u32, u32), again: bool) -> Result<Self> {
+        if width < 2 || height < 2 || width > crate::mp4::MAX_DIM || height > crate::mp4::MAX_DIM {
+            return Err("invalid picture size".into());
+        }
+        let (width, height) = (width as usize & !1, height as usize & !1);
+        let shape = format!("fps={FILM_RATE},scale={width}:{height}");
+        let times = if again { "-1" } else { "0" };
+        let args = ["-protocol_whitelist", "cache,pipe", "-threads", "2", "-stream_loop", times, "-f", "matroska", "-i", "cache:pipe:0", "-an", "-vf", shape.as_str(), "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"];
+        let mut proc = Proc::spawn(&args.map(String::from), width * height * 3 / 2, Some(3))?;
+        let mut stdin = proc.stdin.take().ok_or("decoder input closed")?;
+        // It ends with the file, or when ffmpeg goes.
+        std::thread::Builder::new().name("video-ffmpeg-in".into()).spawn(move || _ = stdin.write_all(&data)).map_err(|e| e.to_string())?;
+        Ok(Self { proc, width, height, count: 0 })
+    }
+
+    /// The next picture. `None`: this was the last, or ffmpeg gave up.
+    pub fn next(&mut self) -> Option<Picture> {
+        let data = self.proc.out.recv_timeout(Duration::from_secs(5)).ok().filter(|d| d.len() == self.width * self.height * 3 / 2)?;
+        let pts = f64::from(self.count) / f64::from(FILM_RATE);
+        self.count += 1;
+        Some(Picture { pts, data, stride: self.width, rows: self.height })
     }
 }
 
@@ -313,7 +380,7 @@ impl Aac {
                 .chain(["-f", "f32le", "-flush_packets", "1", "pipe:1"].iter().map(|s| s.to_string()))
                 .collect();
             // About one AAC frame per chunk.
-            self.proc = Some(Proc::spawn(&args, 1024 * self.channels as usize * 4)?);
+            self.proc = Some(Proc::spawn(&args, 1024 * self.channels as usize * 4, None)?);
         }
         Ok(self.proc.as_mut().unwrap())
     }
@@ -368,7 +435,7 @@ impl Aac {
     pub fn drain(&mut self, out: &mut Vec<(f64, Vec<f32>)>) -> Result<()> {
         let Some(mut p) = self.proc.take() else { return Ok(()) };
         let mut got = Vec::new();
-        p.finish(|b| got.push(b));
+        p.finish(DRAIN, |b| got.push(b));
         for b in got {
             self.samples(b, out);
         }
@@ -394,6 +461,39 @@ mod tests {
     fn rejects_oversized_dimensions() {
         assert!(H264::new(8192, 4096).is_err());
         assert!(H264::new(4096, 4097).is_err());
+    }
+
+    #[test]
+    fn a_webm_file_comes_out_at_a_steady_pace() {
+        if !available() {
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("ffdec-film-{}.webm", std::process::id()));
+        let made = Command::new(&ffmpeg().unwrap().0)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=2", "-c:v", "libvpx-vp9", "-cpu-used", "8"])
+            .arg(&file)
+            .status()
+            .is_ok_and(|s| s.success());
+        let data = std::fs::read(&file);
+        let _ = std::fs::remove_file(&file);
+        let Some(data) = data.ok().filter(|_| made) else { return };
+        let data = Arc::new(data);
+        let mut film = Film::new(data.clone(), (161, 91), false).unwrap();
+        // Nobody reads: ffmpeg waits, and nothing piles up.
+        std::thread::sleep(Duration::from_millis(300));
+        let times: Vec<f64> = std::iter::from_fn(|| film.next()).inspect(|p| assert_eq!((p.stride, p.rows, p.data.len()), (160, 90, 160 * 90 * 3 / 2))).map(|p| p.pts).collect();
+        assert!((58..=62).contains(&times.len()), "{} pictures of 2 s", times.len());
+        assert!(times.windows(2).all(|t| (t[1] - t[0] - 1.0 / 30.0).abs() < 1e-6));
+        // One that is dropped in the middle leaves no process, and other files give nothing.
+        let mut film = Film::new(data.clone(), (160, 90), false).unwrap();
+        film.next().unwrap();
+        drop(film);
+        assert!(Film::new(Arc::new(b"text".to_vec()), (160, 90), true).unwrap().next().is_none());
+        assert!(Film::new(Arc::default(), (0, 90), false).is_err());
+        // One that begins again shows the same pictures, and its time goes on.
+        let mut film = Film::new(data, (160, 90), true).unwrap();
+        let twice: Vec<Picture> = (0..130).map(|_| film.next().unwrap()).collect();
+        assert!((58..=62).any(|n| (0..60).all(|i| twice[i].data == twice[i + n].data)) && twice[129].pts > 4.2);
     }
 
     /// A real clip (High profile with B-frames, AAC-LC), demuxed by our own

@@ -381,12 +381,13 @@ fn reserve_screenshot_file(dir: &std::path::Path) -> Result<(std::path::PathBuf,
 
 /// Encode an RGB frame as JPEG + 200px wide thumbnail into Steam's screenshot library.
 pub fn save_screenshot_rgb(steam_root: &std::path::Path, account_id: u32, app_id: AppId, width: u32, height: u32, rgb: Vec<u8>) -> Result<std::path::PathBuf, String> {
-    save_screenshot_rgb_in(&screenshots_dir(steam_root, account_id, app_id), width, height, rgb)
+    let path = save_screenshot_rgb_in(&screenshots_dir(steam_root, account_id, app_id), width, height, rgb)?;
+    crate::screenshots::added(steam_root, account_id, &path, (width, height));
+    Ok(path)
 }
 
 fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: Vec<u8>) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
-    const THUMB_WIDTH: u32 = 200;
     if width == 0 || height == 0 {
         return Err("empty screenshot dimensions".into());
     }
@@ -406,10 +407,26 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
-    let th = THUMB_WIDTH.min(width).max(1);
-    let thumb = image::imageops::thumbnail(&img, th, (height as u64 * th as u64 / width.max(1) as u64).max(1) as u32);
-    let _ = thumb.save_with_format(dir.join("thumbnails").join(path.file_name().unwrap_or_default()), image::ImageFormat::Jpeg);
+    let _ = write_thumbnail(&img, &path);
     Ok(path)
+}
+
+/// The small copy of a picture that Steam keeps beside it, 200 pixels wide.
+fn write_thumbnail(img: &image::RgbImage, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    const WIDTH: u32 = 200;
+    let (width, height) = img.dimensions();
+    let small = WIDTH.min(width).max(1);
+    let thumb = image::imageops::thumbnail(img, small, (height as u64 * small as u64 / width.max(1) as u64).max(1) as u32);
+    let to = path.parent().unwrap_or(path).join("thumbnails").join(path.file_name().unwrap_or_default());
+    thumb.save_with_format(&to, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+/// Make the small copy of a screenshot that has none.
+pub(crate) fn save_thumbnail(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let img = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?.decode().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(path.parent().unwrap_or(path).join("thumbnails")).map_err(|e| e.to_string())?;
+    write_thumbnail(&img.to_rgb8(), path)
 }
 
 /// List local screenshots for `app_id` (newest first).
@@ -446,7 +463,7 @@ fn collect_screenshots_in(dir: &std::path::Path, seen: &mut std::collections::BT
 }
 
 /// List all local screenshots recorded across every game on this machine (newest first).
-pub fn list_all_screenshots() -> Vec<(AppId, LocalScreenshot)> {
+fn list_all_screenshots() -> Vec<(AppId, LocalScreenshot)> {
     let mut out = Vec::new();
     collect_screenshot_library(&crate::store::config_dir().join("screenshots"), false, &mut out);
     out.sort_by(|a, b| b.1.modified.cmp(&a.1.modified).then_with(|| b.1.name.cmp(&a.1.name)));
@@ -484,8 +501,9 @@ fn collect_screenshot_library(base: &std::path::Path, steam_layout: bool, out: &
     }
 }
 
-/// Delete a screenshot and its thumbnail from disk.
-pub fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
+/// Delete a screenshot and its thumbnail from disk. For one that Steam's list
+/// may know take [`crate::screenshots::delete_picture`].
+pub(crate) fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         let thumb = parent.join("thumbnails").join(name);
         if thumb.is_file() {

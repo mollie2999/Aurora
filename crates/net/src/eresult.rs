@@ -5,6 +5,8 @@ pub const FAIL: i32 = 2;
 pub const INVALID_PASSWORD: i32 = 5;
 pub const LOGGED_IN_ELSEWHERE: i32 = 6;
 pub const SERVICE_UNAVAILABLE: i32 = 20;
+/// Steam Cloud: the game has no room for another file.
+pub const LIMIT_EXCEEDED: i32 = 25;
 pub const EXPIRED: i32 = 27;
 pub const TRY_ANOTHER_CM: i32 = 48;
 pub const ACCOUNT_LOGON_DENIED: i32 = 63;
@@ -15,6 +17,8 @@ pub const LOGIN_THROTTLED: i32 = 87;
 pub const TWO_FACTOR_MISMATCH: i32 = 88;
 pub const ACCESS_DENIED: i32 = 15;
 pub const LOGON_SESSION_REPLACED: i32 = 34;
+/// Steam Cloud, before a game starts: another computer isn't done with its saves.
+pub const TOO_MANY_PENDING: i32 = 108;
 
 pub fn describe(code: i32, detail: &str) -> String {
     let text = match code {
@@ -23,6 +27,7 @@ pub fn describe(code: i32, detail: &str) -> String {
         INVALID_PASSWORD => "Incorrect account name or password",
         LOGGED_IN_ELSEWHERE => "Logged in from another location",
         SERVICE_UNAVAILABLE => "Steam is temporarily unavailable",
+        LIMIT_EXCEEDED => "Steam doesn't take more of these",
         EXPIRED => "The login session expired, try again",
         TRY_ANOTHER_CM => "Server busy, try again",
         ACCOUNT_LOGON_DENIED => "Steam Guard code required",

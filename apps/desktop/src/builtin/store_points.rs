@@ -2,7 +2,7 @@
 //!
 //! Browses Steam's catalog of profile items, avatars, frames, backgrounds,
 //! stickers, chat effects, keyboards, and startup movies via `ILoyaltyRewardsService`.
-//! Clicking an item opens Steam's Points Shop page in the browser for redeeming.
+//! Clicking an item opens Steam's Points Shop page on the web for redeeming.
 
 use super::{Load, Shared, Store, View};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
@@ -11,6 +11,9 @@ use i18n::t;
 use model::AppId;
 use store::points::{RewardItem, RewardPage, class};
 use ui::{Theme, icons, widgets as w};
+
+#[path = "../steam/store_points.rs"]
+mod steam;
 
 const PAGE: u32 = 24;
 
@@ -85,13 +88,33 @@ pub(super) struct Points {
     pages: Vec<Shared<std::sync::Arc<RewardPage>>>,
     key: Option<(Shelf, Vec<AppId>)>,
     balance_asked: bool,
+    front: steam::Front,
+}
+
+impl Points {
+    pub(super) fn forget_answers(&mut self) {
+        *self = Self { shelf: self.shelf, ..Self::default() };
+    }
 }
 
 impl Store {
+    /// The page was opened: what the account has can be something else by now.
+    pub(super) fn points_opened(&mut self) {
+        self.points.balance_asked = false;
+        self.points.front.opened();
+        // The items of a game have a place of their own.
+        if let Shelf::Game(_) = self.points.shelf {
+            self.points.shelf = Shelf::default();
+        }
+    }
+
     pub(super) fn open_points_game(&mut self, id: AppId) {
-        self.points.shelf = Shelf::Game(id);
-        self.points.key = None;
         self.open(View::Points);
+        self.points.shelf = Shelf::Game(id);
+        if !self.in_nav {
+            self.points.key = None;
+            self.nav_out = Some(Some(format!("points:{id}")));
+        }
     }
 
     fn points_more(&mut self, cursor: Option<String>) {
@@ -105,7 +128,9 @@ impl Store {
         self.points.pages.push(slot);
     }
 
-    pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    /// Ask for the first page of the shelf, unless it is there. True: it is
+    /// for the account's games, and there are none.
+    fn points_load(&mut self, ctx: &Ctx) -> bool {
         let mut apps: Vec<AppId> = match self.points.shelf {
             Shelf::Game(id) => vec![id],
             Shelf::YourGames => {
@@ -128,6 +153,11 @@ impl Store {
             }
         }
 
+        self.points.shelf == Shelf::YourGames && self.points.key.as_ref().is_some_and(|(_, a)| a.is_empty())
+    }
+
+    pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let nothing = self.points_load(ctx);
         if !self.points.balance_asked && ctx.state.steam_id != 0 {
             self.points.balance_asked = true;
             ctx.send(client::Command::LoadPointsBalance);
@@ -140,7 +170,7 @@ impl Store {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm)
-                    .on_hover_text(t!("Your points balance is on Steam's Points Shop page (opens in your browser)."))
+                    .on_hover_text(format!("{}\n{}", t!("Your points balance is on Steam's Points Shop page."), crate::links::where_it_opens()))
                     .clicked()
                 {
                     let url = match self.points.shelf {
@@ -183,7 +213,7 @@ impl Store {
 
             // Main grid
             ui.vertical(|ui| {
-                if self.points.shelf == Shelf::YourGames && self.points.key.as_ref().is_some_and(|(_, a)| a.is_empty()) {
+                if nothing {
                     w::empty(ui, t, icons::GIFT, t!("No games found"), t!("Sign in to browse Points Shop items from games you own."));
                     return;
                 }

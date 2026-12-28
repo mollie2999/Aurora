@@ -40,7 +40,7 @@ pub mod overlay;
 mod p2p;
 mod recv_queue;
 mod pads;
-mod legacy;
+mod layout;
 #[cfg(windows)]
 mod synthetic_input;
 #[allow(dead_code)]
@@ -246,11 +246,11 @@ exports! {
     Steam_FreeLastCallback => |a, _, _, _, _, _| free_last_callback(a);
     Steam_IsKnownInterface => |a, _, _, _, _, _| known_interface(a);
     Steam_NotifyMissingInterface => |_, b, _, _, _, _| { known_interface(b); 0 };
-    Steam_CreateSteamPipe => |_, _, _, _, _, _| 1;
-    Steam_BReleaseSteamPipe => |_, _, _, _, _, _| 1;
-    Steam_ConnectToGlobalUser => |_, _, _, _, _, _| connected();
-    Steam_CreateGlobalUser => |a, _, _, _, _, _| { if a != 0 { unsafe { (a as *mut i32).write_unaligned(1) } } connected() };
-    Steam_CreateLocalUser => |a, _, _, _, _, _| { if a != 0 { unsafe { (a as *mut i32).write_unaligned(1) } } 1 };
+    Steam_CreateSteamPipe => |_, _, _, _, _, _| ifaces::new_pipe() as usize;
+    Steam_BReleaseSteamPipe => |a, _, _, _, _, _| { ifaces::release_pipe(a as i32); 1 };
+    Steam_ConnectToGlobalUser => |a, _, _, _, _, _| { ifaces::connect_player(a as i32); connected() };
+    Steam_CreateGlobalUser => |a, _, _, _, _, _| { let pipe = ifaces::new_pipe(); ifaces::put(a as *mut i32, pipe); ifaces::connect_player(pipe); connected() };
+    Steam_CreateLocalUser => |a, _, _, _, _, _| { ifaces::put(a as *mut i32, ifaces::new_pipe()); 1 };
     Steam_ReleaseUser => |_, _, _, _, _, _| 0;
     Steam_BConnected => |_, _, _, _, _, _| connected();
     Steam_BLoggedOn => |_, _, _, _, _, _| (connected() != 0 && state::lock().session.as_ref().is_some_and(|s| !s.offline)) as usize;

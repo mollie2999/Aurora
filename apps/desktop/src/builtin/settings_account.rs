@@ -8,8 +8,12 @@ use client::Command;
 use egui::{Color32, Margin, Rect, Sense, Ui, vec2};
 use extensions::Ctx;
 use i18n::t;
-use model::{FamilyActionDone, FamilyRole, Relationship, SteamId, art};
-use ui::{Theme, icons, widgets as w};
+use model::{FamilyActionDone, FamilyInvite, FamilyOutcome, FamilyRole, Relationship, SteamId, art};
+use ui::{Theme, icons, steam_style as s, widgets as w};
+
+#[path = "../steam/settings_family.rs"]
+mod steam;
+pub(crate) use steam::doing;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccountView {
@@ -29,13 +33,31 @@ enum FamilyConfirm {
     DeleteFamily { family_id: u64, family_name: String },
 }
 
+/// The way into a family that has invited you.
+enum JoinStep {
+    /// It locks you out of every other family for a year, so there is a question first.
+    Ask { inviter_name: String, understood: bool },
+    /// Steam has not answered yet.
+    Sent,
+    /// Steam has sent a code by email.
+    Code(String),
+}
+
 pub struct AccountPages {
     pub view: AccountView,
+    /// Whose pages these are.
+    account: SteamId,
     license_filter: String,
+    /// The heights of the lines of the licenses, for that filter and width.
+    license_heights: ((String, f32), Vec<f32>),
     shared_filter: String,
     /// Loads already asked for this visit: security, purchases, licenses, family.
     asked: [bool; 4],
     loading_more: bool,
+    /// The family whose requests and playtime were asked for on this visit.
+    activity_of: Option<u64>,
+    /// The names of games that nobody here has were asked for.
+    activity_named: bool,
     family_create_name: String,
     family_renaming: bool,
     family_rename_text: String,
@@ -43,6 +65,7 @@ pub struct AccountPages {
     family_invite_query: String,
     family_invite_role: FamilyRole,
     family_confirm: Option<FamilyConfirm>,
+    family_join: Option<(FamilyInvite, JoinStep)>,
     family_busy: bool,
     family_seen_seq: u64,
     family_notice: Option<(bool, String)>,
@@ -52,10 +75,14 @@ impl Default for AccountPages {
     fn default() -> Self {
         Self {
             view: AccountView::Home,
+            account: 0,
             license_filter: String::new(),
+            license_heights: Default::default(),
             shared_filter: String::new(),
             asked: [false; 4],
             loading_more: false,
+            activity_of: None,
+            activity_named: false,
             family_create_name: String::new(),
             family_renaming: false,
             family_rename_text: String::new(),
@@ -63,6 +90,7 @@ impl Default for AccountPages {
             family_invite_query: String::new(),
             family_invite_role: FamilyRole::Adult,
             family_confirm: None,
+            family_join: None,
             family_busy: false,
             family_seen_seq: 0,
             family_notice: None,
@@ -98,6 +126,9 @@ fn not_ready<T>(ui: &mut Ui, t: &Theme, r: Option<&Result<T, String>>) -> bool {
 }
 
 fn section(ui: &mut Ui, t: &Theme, title: &str) {
+    if ui::steam(t) {
+        return ui::steam_style::group_title(ui, title);
+    }
     ui.add_space(14.0);
     ui.label(w::caption_text(t, title));
     ui.add_space(6.0);
@@ -112,8 +143,11 @@ fn row(ui: &mut Ui, t: &Theme, widths: &[f32], striped: bool, mut cell: impl FnM
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                for (i, wdt) in widths.iter().enumerate() {
-                    let width = if i + 1 == widths.len() { ui.available_width().max(*wdt) } else { *wdt };
+                // The settings window of the Steam interface is narrower than a table.
+                let room = ui.available_width() - 12.0 * (widths.len() - 1) as f32;
+                let scale = (room / widths.iter().sum::<f32>()).min(1.0);
+                for (i, wdt) in widths.iter().map(|w| w * scale).enumerate() {
+                    let width = if i + 1 == widths.len() { ui.available_width().max(wdt) } else { wdt };
                     ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(width);
                         cell(i, ui);
@@ -129,9 +163,19 @@ fn wrapped(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.add(egui::Label::new(text).wrap());
 }
 
+/// The code of Steam's email is a number.
+fn parse_code(code: &str) -> Option<u64> {
+    let code = code.trim();
+    code.bytes().all(|b| b.is_ascii_digit()).then(|| code.parse().ok()).flatten()
+}
+
 impl AccountPages {
     /// Back to the account overview, above each page.
     fn header(&mut self, ui: &mut Ui, t: &Theme, title: &str, subtitle: Option<&str>) {
+        if ui::steam(t) {
+            // The window has the title and the way back.
+            return ui::steam_style::note(ui, subtitle.unwrap_or_default());
+        }
         if w::button(ui, t, Some(icons::CARET_LEFT), t!("Account"), w::Kind::Ghost, w::Size::Sm).clicked() {
             self.view = AccountView::Home;
         }
@@ -143,6 +187,23 @@ impl AccountPages {
     pub fn open(&mut self, view: AccountView) {
         self.view = view;
         self.asked = [false; 4];
+        // A question that was left open doesn't come back with its tick set.
+        self.family_join.take_if(|(_, step)| matches!(step, JoinStep::Ask { .. }));
+        self.family_confirm = None;
+        self.activity_of = None;
+    }
+
+    /// What was asked, typed or answered belongs to one account. A new
+    /// connection signs the same one in again, and everything stays.
+    pub fn on_event(&mut self, event: &client::Event) {
+        let account = match event {
+            client::Event::LoggedOut { .. } => 0,
+            client::Event::LoggedIn { steam_id, .. } => *steam_id,
+            _ => return,
+        };
+        if account != self.account {
+            *self = Self { view: self.view, account, ..Default::default() };
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -179,8 +240,8 @@ impl AccountPages {
         if info_row(ui, t, t!("Phone number"), &phone, Some(t!("Manage phone number"))) {
             web("https://store.steampowered.com/phone/manage");
         }
-        // The store country follows the wallet's currency, like Steam's page.
-        let country = model::store_country(ctx.state.wallet.map(|(_, c)| c), &ctx.state.country).map(|c| c.to_uppercase()).unwrap_or_else(|| "—".into());
+        // The store country follows the wallet, like Steam's page.
+        let country = ctx.state.store_country().map(|c| c.to_uppercase()).unwrap_or_else(|| "—".into());
         info_row(ui, t, t!("Store country"), &country, None);
 
         section(ui, t, t!("Security"));
@@ -334,12 +395,29 @@ impl AccountPages {
         row(ui, t, &WIDTHS, false, |i, ui| {
             ui.label(w::text_bold([t!("DATE"), t!("ITEM"), t!("ACQUISITION METHOD")][i], 10.5, t.text_faint));
         });
+        // An old account has thousands of them: a line out of sight only takes the height it had.
+        let size = (needle.clone(), ui.available_width());
+        if self.license_heights.0 != size {
+            self.license_heights = (size, Vec::new());
+        }
         for (n, l) in list.iter().filter(|l| needle.is_empty() || l.name.to_lowercase().contains(&needle)).enumerate() {
-            row(ui, t, &WIDTHS, n % 2 == 0, |i, ui| match i {
+            let known = self.license_heights.1.get(n).copied();
+            if let Some(height) = known {
+                let size = vec2(ui.available_width(), height);
+                if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+                    ui.allocate_space(size);
+                    continue;
+                }
+            }
+            let height = row(ui, t, &WIDTHS, n % 2 == 0, |i, ui| match i {
                 0 => wrapped(ui, w::text(&l.date, 12.5, t.text_dim)),
                 1 => wrapped(ui, w::text(&l.name, 13.0, t.text)),
                 _ => wrapped(ui, w::text(&l.method, 12.5, t.text_dim)),
-            });
+            }).height();
+            match known {
+                Some(_) => self.license_heights.1[n] = height,
+                None => self.license_heights.1.push(height),
+            }
         }
     }
 
@@ -363,12 +441,28 @@ impl AccountPages {
             Ok(FamilyActionDone::Invited { needs_2fa: false }) => (false, t!("Invitation sent.").to_string()),
             Ok(FamilyActionDone::InviteCancelled) => (false, t!("Invitation cancelled.").to_string()),
             Ok(FamilyActionDone::InviteResent) => (false, t!("Invitation resent.").to_string()),
-            Ok(FamilyActionDone::Joined { needs_2fa: true }) => (false, t!("Join request sent. Confirm it in your Steam Mobile App if prompted.").to_string()),
-            Ok(FamilyActionDone::Joined { needs_2fa: false }) => (false, t!("You joined the Steam Family.").to_string()),
+            Ok(FamilyActionDone::Joined(outcome)) => {
+                let joining = self.family_join.take();
+                let text = match outcome {
+                    FamilyOutcome::Done => t!("You joined the Steam Family."),
+                    FamilyOutcome::ConfirmOnPhone => t!("Steam sent a request to your Steam Mobile app. Approve it there to join this family."),
+                    FamilyOutcome::ConfirmByEmail => {
+                        self.family_join = joining.map(|(invite, _)| (invite, JoinStep::Code(String::new())));
+                        t!("Steam emailed you a confirmation code. Enter it to join this family.")
+                    }
+                    FamilyOutcome::AlreadyAccepted => t!("A confirmation request has already been sent. Approve it to join this family."),
+                    FamilyOutcome::ConfirmOther => t!("Steam wants another confirmation that this app can't show. Finish it on Steam's site."),
+                };
+                (false, text.to_string())
+            }
             Ok(FamilyActionDone::Removed) => (false, t!("Member removed from the family.").to_string()),
             Ok(FamilyActionDone::Left) => (false, t!("You left the Steam Family.").to_string()),
             Ok(FamilyActionDone::Deleted) => (false, t!("Steam Family deleted.").to_string()),
-            Err(e) => (true, t!("Steam didn't accept that: {error}", error = e).to_string()),
+            Err(e) => {
+                // A wrong code can be typed again.
+                self.family_join.take_if(|(_, step)| matches!(step, JoinStep::Sent));
+                (true, t!("Steam didn't accept that: {error}", error = e).to_string())
+            }
         });
     }
 
@@ -394,7 +488,139 @@ impl AccountPages {
         ui.add_space(10.0);
     }
 
+    /// The question before you join a family, or the field for the code.
+    fn family_join_modal(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let Some((invite, step)) = &mut self.family_join else { return };
+        // What the dialog says, with the warnings marked.
+        let mut lines: Vec<(bool, String)> = Vec::new();
+        let (title, accept) = match step {
+            JoinStep::Sent => return,
+            JoinStep::Ask { inviter_name, .. } => {
+                lines.push((false, t!("You'd join as: {role}", role = steam::role_name(invite.role))));
+                lines.push((true, t!("Once you accept, you can't join a different Steam Family for one year, even if you leave.").into()));
+                let wait = ctx.state.family.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |s| s.cooldown);
+                if wait > 0 {
+                    lines.push((true, t!("You can join a family again in {days} days.", days = wait.div_ceil(86_400))));
+                }
+                (t!("Join {name}'s family?", name = inviter_name), t!("Accept and join"))
+            }
+            JoinStep::Code(_) => (t!("Confirm joining the family").to_string(), t!("Confirm")),
+        };
+        if invite.role == FamilyRole::Child {
+            lines.push((true, t!("Any adult in the family gets full control over a child's account: playtime, games, store and community.").into()));
+            lines.push((true, t!("A child can't leave a family; only an adult in it or Steam Support can remove them.").into()));
+            lines.push((true, t!("Only join as a child if a parent or guardian you trust invited you. Steam Support will never ask you to.").into()));
+        }
+        if let JoinStep::Ask { .. } = step {
+            lines.push((false, t!("Only join people you know and trust, in your household.").into()));
+            lines.push((false, t!("Steam may ask you to confirm in the Steam Mobile app or by email.").into()));
+        } else {
+            lines.push((false, t!("Steam emailed you a confirmation code. Enter it to join this family.").into()));
+        }
+        let (steam, free) = (ui::steam(t), !self.family_busy);
+        let refused = self.family_notice.as_ref().filter(|(is_err, _)| *is_err && matches!(step, JoinStep::Code(_))).map(|(_, text)| text);
+        let mut answer = ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(false);
+        w::modal(ui.ctx(), egui::Id::unique("family-join")).show(ui.ctx(), |ui| {
+            ui.set_width(s::dialog_width(ui.ctx(), if steam { 600.0 } else { 460.0 }));
+            if steam {
+                s::dialog_title(ui, &title, false);
+            } else {
+                wrapped(ui, w::text_bold(&title, 18.0, t.text));
+            }
+            ui.add_space(8.0);
+            // In a low window the text scrolls, and the tick and the buttons stay.
+            let room = (ui.ctx().content_rect().height() - 280.0).max(60.0);
+            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                for (warning, text) in &lines {
+                    match (steam, warning) {
+                        (true, true) => s::dialog_warning(ui, text),
+                        (true, false) => s::dialog_text(ui, text),
+                        (false, _) => wrapped(ui, w::text(text, 13.5, if *warning { t.away } else { t.text_dim })),
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+            let ready = match step {
+                JoinStep::Ask { understood, .. } => {
+                    // The label of a tick doesn't break its lines by itself.
+                    let label = ui.painter().layout(t!("I understand I can't join another family for a year").into(), w::font(14.0), Color32::PLACEHOLDER, ui.available_width() - 30.0);
+                    w::check(ui, t, understood, label);
+                    *understood
+                }
+                JoinStep::Code(code) => {
+                    let field = if steam {
+                        s::input(ui, code, t!("Confirmation code"), ui.available_width(), false)
+                    } else {
+                        w::field(ui, t, t!("Confirmation code"), code, false)
+                    };
+                    w::autofocus(&field, true);
+                    let right = parse_code(code).is_some();
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        // The keyboard stays: Steam may refuse the code.
+                        field.request_focus();
+                        if right && free {
+                            answer = Some(true);
+                        }
+                    }
+                    right
+                }
+                JoinStep::Sent => false,
+            };
+            if let Some(why) = refused {
+                ui.add_space(6.0);
+                wrapped(ui, w::text(why, 13.5, t.danger));
+            }
+            let (ready, cancel) = (ready && free, t!("Cancel"));
+            if steam {
+                // The keyboard is on "Cancel" or in the field, never on the answer that can't be taken back.
+                let focus = matches!(step, JoinStep::Ask { .. }).then_some(1);
+                if let Some(i) = s::dialog_choice(ui, &[(accept, s::Look::Blue, ready), (cancel, s::Look::Grey, true)], focus) {
+                    answer = Some(i == 0);
+                }
+                return;
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add_enabled_ui(ready, |ui| w::button(ui, t, None, accept, w::Kind::Primary, w::Size::Md).clicked()).inner {
+                    answer = Some(true);
+                }
+                if w::button(ui, t, None, cancel, w::Kind::Ghost, w::Size::Md).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let family_id = invite.family_id;
+        match (answer, step) {
+            (None, _) => return,
+            (Some(true), JoinStep::Code(code)) => {
+                let Some(code) = parse_code(code) else { return };
+                ctx.send(Command::ConfirmJoinFamily { family_id, invite_id: invite.invite_id, code, language: language() });
+            }
+            (Some(true), step) => {
+                *step = JoinStep::Sent;
+                ctx.send(Command::JoinFamily { family_id, language: language() });
+            }
+            (Some(false), _) => {
+                self.family_join = None;
+                return;
+            }
+        }
+        self.family_busy = true;
+        self.family_notice = None;
+    }
+
+    /// Send a change of the family. In Family View the question for the PIN comes instead,
+    /// and nothing waits for an answer.
+    fn change_family(&mut self, ui: &Ui, ctx: &mut Ctx, change: Command) {
+        if crate::parental::opens(ui.ctx(), Some(model::parental::Feature::Always), None) {
+            self.family_busy = true;
+            ctx.send(change);
+        }
+    }
+
     fn family_confirm_modal(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        self.family_join_modal(ui, t, ctx);
         let Some(confirm) = self.family_confirm.clone() else { return };
         let (title, body, action_label) = match &confirm {
             FamilyConfirm::Leave { family_name, .. } => (
@@ -438,15 +664,19 @@ impl AccountPages {
         });
         if confirmed {
             self.family_confirm = None;
-            self.family_busy = true;
             let me = ctx.state.steam_id;
-            match confirm {
-                FamilyConfirm::Leave { family_id, .. } => ctx.send(Command::RemoveFromFamily { family_id, steam_id: me, language: language() }),
-                FamilyConfirm::RemoveMember { family_id, steam_id, .. } => ctx.send(Command::RemoveFromFamily { family_id, steam_id, language: language() }),
-                FamilyConfirm::CancelInvite { family_id, steam_id, .. } => ctx.send(Command::CancelFamilyInvite { family_id, steam_id, language: language() }),
-                FamilyConfirm::DeclineInvite { family_id, .. } => ctx.send(Command::CancelFamilyInvite { family_id, steam_id: me, language: language() }),
-                FamilyConfirm::DeleteFamily { family_id, .. } => ctx.send(Command::DeleteFamily { family_id, language: language() }),
-            }
+            let change = match confirm {
+                FamilyConfirm::Leave { family_id, .. } => Command::RemoveFromFamily { family_id, steam_id: me, language: language() },
+                FamilyConfirm::RemoveMember { family_id, steam_id, .. } => Command::RemoveFromFamily { family_id, steam_id, language: language() },
+                FamilyConfirm::CancelInvite { family_id, steam_id, .. } => Command::CancelFamilyInvite { family_id, steam_id, language: language() },
+                FamilyConfirm::DeclineInvite { family_id, .. } => {
+                    // An answer to somebody else, which needs no PIN.
+                    self.family_busy = true;
+                    return ctx.send(Command::CancelFamilyInvite { family_id, steam_id: me, language: language() });
+                }
+                FamilyConfirm::DeleteFamily { family_id, .. } => Command::DeleteFamily { family_id, language: language() },
+            };
+            self.change_family(ui, ctx, change);
         } else if cancelled {
             self.family_confirm = None;
         }
@@ -557,8 +787,7 @@ impl AccountPages {
         if let Some(steam_id) = chosen {
             self.family_invite_open = false;
             self.family_invite_query.clear();
-            self.family_busy = true;
-            ctx.send(Command::InviteToFamily {
+            self.change_family(ui, ctx, Command::InviteToFamily {
                 family_id: family.id,
                 steam_id,
                 role: self.family_invite_role,
@@ -619,8 +848,7 @@ impl AccountPages {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_enabled_ui(!self.family_busy, |ui| {
                                     if w::button(ui, t, Some(icons::CHECK), t!("Accept"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                        self.family_busy = true;
-                                        ctx.send(Command::JoinFamily { family_id: inv.family_id, language: language() });
+                                        self.family_join = Some((inv.clone(), JoinStep::Ask { inviter_name: inviter_name.clone(), understood: false }));
                                     }
                                     if w::button(ui, t, Some(icons::X), t!("Decline"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                         self.family_confirm = Some(FamilyConfirm::DeclineInvite {
@@ -653,8 +881,7 @@ impl AccountPages {
                         let can_create = !self.family_create_name.trim().is_empty();
                         ui.add_enabled_ui(can_create, |ui| {
                             if w::button(ui, t, Some(icons::USERS_THREE), t!("Create family"), w::Kind::Primary, w::Size::Md).clicked() {
-                                self.family_busy = true;
-                                ctx.send(Command::CreateFamily { name: self.family_create_name.trim().to_string(), language: language() });
+                                self.change_family(ui, ctx, Command::CreateFamily { name: self.family_create_name.trim().to_string(), language: language() });
                             }
                         });
                     });
@@ -678,8 +905,7 @@ impl AccountPages {
                 let can_save = !self.family_rename_text.trim().is_empty() && !self.family_busy;
                 ui.add_enabled_ui(can_save, |ui| {
                     if w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Sm).clicked() {
-                        self.family_busy = true;
-                        ctx.send(Command::RenameFamily {
+                        self.change_family(ui, ctx, Command::RenameFamily {
                             family_id: family.id,
                             name: self.family_rename_text.trim().to_string(),
                             language: language(),
@@ -816,8 +1042,7 @@ impl AccountPages {
                                         });
                                     }
                                     if w::button(ui, t, Some(icons::REFRESH), t!("Resend"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        self.family_busy = true;
-                                        ctx.send(Command::ResendFamilyInvite { family_id: family.id, steam_id: *id });
+                                        self.change_family(ui, ctx, Command::ResendFamilyInvite { family_id: family.id, steam_id: *id });
                                     }
                                 });
                             });
@@ -862,5 +1087,264 @@ impl AccountPages {
 
         self.family_invite_modal(ui, t, ctx, family);
         self.family_confirm_modal(ui, t, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Pos2, Shape};
+
+    const ACCEPT: &str = "Accept and join";
+    const TICK: &str = "I understand I can't join another family for a year";
+
+    struct Bench {
+        egui: egui::Context,
+        theme: Theme,
+        state: client::State,
+        pages: AccountPages,
+        size: egui::Vec2,
+    }
+
+    impl Bench {
+        fn new(theme: Theme, size: [f32; 2], role: FamilyRole) -> Self {
+            let egui = egui::Context::default();
+            ui::install_fonts(&egui);
+            theme.apply(&egui);
+            let invite = FamilyInvite { family_id: 7, inviter: 2, role, awaiting_2fa: false, invite_id: 9 };
+            let nova = model::Persona { steam_id: 2, name: "Nova".into(), ..Default::default() };
+            let status = model::FamilyStatus { invites: vec![invite], ..Default::default() };
+            let state = client::State { steam_id: 1, family: Some(Ok(status)), personas: [(2, nova)].into_iter().collect(), ..Default::default() };
+            Self { egui, theme, state, pages: AccountPages { account: 1, asked: [true; 4], ..Default::default() }, size: size.into() }
+        }
+
+        fn event(&mut self, event: client::Event) {
+            self.state.apply(&event);
+            self.pages.on_event(&event);
+        }
+
+        /// Account 55 signs in. Rex has invited it into another family, as a child.
+        fn change_account(&mut self) {
+            self.event(client::Event::LoggedOut { reason: String::new() });
+            self.frame(vec![]);
+            self.event(client::Event::LoggedIn { steam_id: 55, account: "other".into() });
+            self.state.personas.insert(3, model::Persona { steam_id: 3, name: "Rex".into(), ..Default::default() });
+            let invite = FamilyInvite { family_id: 8, inviter: 3, role: FamilyRole::Child, awaiting_2fa: false, invite_id: 10 };
+            let status = model::FamilyStatus { invites: vec![invite], ..Default::default() };
+            self.event(client::Event::Family { steam_id: 55, result: Ok(status) });
+        }
+
+        /// A frame: the texts that can be seen, with their places, and what Steam was asked for.
+        fn frame(&mut self, events: Vec<Event>) -> (Vec<(String, Rect)>, Vec<Command>) {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), events, ..Default::default() };
+            let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(sender);
+            let (local, mut registry, mut actions) = (local::LocalState::default(), extensions::Registry::default(), Vec::new());
+            let ctx = &mut Ctx::new(&self.state, &local, &self.theme, 1.0, &client, &mut registry, &mut actions);
+            let mut out = self.egui.run_ui(input, |ui| if ui::steam(&self.theme) { self.pages.steam_family(ui, &self.theme, ctx) } else { self.pages.family(ui, &self.theme, ctx) });
+            out.textures_delta.clear();
+            let seen = |s: &egui::epaint::ClippedShape| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().intersect(s.clip_rect))).filter(|t| t.1.is_positive()),
+                _ => None,
+            };
+            (out.shapes.iter().filter_map(seen).collect(), std::iter::from_fn(|| sent.try_recv().ok()).collect())
+        }
+
+        /// The texts on screen once the dialog has been measured.
+        fn texts(&mut self) -> Vec<(String, Rect)> {
+            self.frame(vec![]);
+            self.frame(vec![]);
+            self.frame(vec![]).0
+        }
+
+        fn has(&mut self, text: &str) -> bool {
+            self.texts().iter().any(|t| t.0.contains(text))
+        }
+
+        fn press(&mut self, label: &str) -> Vec<Command> {
+            // The last one is on top.
+            let at = self.texts().into_iter().rfind(|t| t.0.ends_with(label)).unwrap_or_else(|| panic!("no {label}")).1.center();
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]].map(|events| self.frame(events).1).into_iter().flatten().collect()
+        }
+
+        fn answer(&mut self, result: Result<FamilyActionDone, String>) {
+            self.event(client::Event::FamilyAction(result));
+        }
+    }
+
+    fn themes() -> [Theme; 2] {
+        [Theme { widget_style: ui::WidgetStyle::Steam, ..Theme::nevko() }, Theme::default()]
+    }
+
+    #[test]
+    fn in_family_view_an_invitation_can_be_answered_and_nothing_else_changed() {
+        let settings = model::parental::Settings { pin: true, ..Default::default() };
+        let limits = model::parental::Parental { settings: Some(settings.into()), ..Default::default() };
+        for theme in themes() {
+            for unlocked in [false, true] {
+                let mut bench = Bench::new(theme.clone(), [1010.0, 800.0], FamilyRole::Adult);
+                bench.state.parental = model::parental::Parental { unlocked, ..limits.clone() };
+                crate::parental::share(&bench.state, &bench.egui);
+                bench.pages.family_create_name = "Us".into();
+                let sent = bench.press(if ui::steam(&theme) { "Create" } else { "Create family" });
+                assert_eq!((matches!(sent[..], [Command::CreateFamily { .. }]), bench.pages.family_busy), (unlocked, unlocked), "{sent:?}");
+                bench.pages.family_busy = false;
+                bench.press("Decline");
+                assert!(matches!(&bench.press("Decline")[..], [Command::CancelFamilyInvite { family_id: 7, steam_id: 1, .. }]));
+            }
+        }
+    }
+
+    #[test]
+    fn joining_a_family_takes_a_question_and_a_tick() {
+        for theme in themes() {
+            let mut bench = Bench::new(theme, [1010.0, 800.0], FamilyRole::Adult);
+            assert!(bench.press("Accept").is_empty());
+            assert!(bench.has("Join Nova's family?") && bench.has("for one year, even if you leave") && !bench.has("full control"));
+            assert!(bench.press(ACCEPT).is_empty(), "without the tick the button is dead");
+            assert!(bench.press(TICK).is_empty());
+            assert!(matches!(&bench.press(ACCEPT)[..], [Command::JoinFamily { family_id: 7, .. }]));
+            assert!(!bench.has(ACCEPT));
+            assert!(bench.press("Accept").is_empty() && !bench.has(ACCEPT), "Steam has not answered yet");
+
+            // A refusal ends it. A new question has no tick.
+            bench.answer(Err("busy".into()));
+            assert!(bench.has("busy") && !bench.has(ACCEPT));
+            bench.press("Accept");
+            assert_eq!(bench.texts().iter().filter(|t| t.0.contains("busy")).count(), 1, "the old refusal is on the page, not in the question");
+            assert!(bench.press(ACCEPT).is_empty());
+            let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            assert!(bench.frame(vec![key(Key::Enter)]).1.is_empty() && bench.frame(vec![key(Key::Escape)]).1.is_empty());
+            assert!(!bench.has(ACCEPT));
+        }
+    }
+
+    #[test]
+    fn another_account_starts_with_a_clean_family_page() {
+        for theme in themes() {
+            // How far account 1 gets: the tick, the join on its way, the field for the code.
+            for reached in 0..3 {
+                let mut bench = Bench::new(theme.clone(), [1010.0, 800.0], FamilyRole::Adult);
+                bench.press("Accept");
+                bench.press(TICK);
+                if reached > 0 {
+                    bench.press(ACCEPT);
+                }
+                if reached > 1 {
+                    bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::ConfirmByEmail)));
+                    bench.frame(vec![]);
+                }
+                let step = |bench: &Bench| bench.pages.family_join.as_ref().map(|j| std::mem::discriminant(&j.1));
+                let before = step(&bench);
+                bench.event(client::Event::LoggedIn { steam_id: 1, account: "me".into() });
+                assert!(before.is_some() && step(&bench) == before, "a new connection of the same account changes nothing");
+
+                bench.change_account();
+                assert!(!bench.has("Nova") && !bench.has("Confirm joining the family") && !bench.has("Updating Steam Family"), "{reached}");
+                bench.press("Accept");
+                assert!(bench.has("Join Rex's family?"), "{reached}");
+                assert!(bench.press(ACCEPT).is_empty(), "the tick is not set");
+                bench.press(TICK);
+                assert!(matches!(&bench.press(ACCEPT)[..], [Command::JoinFamily { family_id: 8, .. }]));
+                bench.answer(Err("busy".into()));
+                assert!(bench.has("busy") && !bench.has("Updating Steam Family"), "its first answer counts");
+            }
+        }
+    }
+
+    #[test]
+    fn another_page_takes_the_question_away_and_keeps_the_field_for_the_code() {
+        for theme in themes() {
+            let mut bench = Bench::new(theme, [1010.0, 800.0], FamilyRole::Adult);
+            bench.press("Accept");
+            bench.press(TICK);
+            bench.pages.open(AccountView::Home);
+            assert!(!bench.has(ACCEPT));
+            bench.press("Accept");
+            assert!(bench.press(ACCEPT).is_empty(), "the tick is not set");
+            bench.press(TICK);
+            bench.press(ACCEPT);
+            bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::ConfirmByEmail)));
+            bench.frame(vec![]);
+            bench.pages.open(AccountView::Home);
+            assert!(bench.has("Confirm joining the family"));
+        }
+    }
+
+    #[test]
+    fn enter_sends_the_code() {
+        let enter = || Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for theme in themes() {
+            let mut bench = Bench::new(theme, [1010.0, 800.0], FamilyRole::Adult);
+            bench.press("Accept");
+            bench.press(TICK);
+            bench.press(ACCEPT);
+            bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::ConfirmByEmail)));
+            bench.texts();
+            // Without a click: the field has the keyboard, and keeps it.
+            bench.frame(vec![Event::Text("12a".into())]);
+            assert!(bench.frame(vec![enter()]).1.is_empty(), "this is no code");
+            bench.frame(vec![Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+            bench.frame(vec![Event::Text("3".into())]);
+            let sent = bench.frame(vec![enter()]).1;
+            assert!(matches!(&sent[..], [Command::ConfirmJoinFamily { family_id: 7, code: 123, .. }]), "{sent:?}");
+            assert!(bench.frame(vec![enter()]).1.is_empty(), "Steam has not answered yet");
+            bench.answer(Err("wrong code".into()));
+            bench.frame(vec![]);
+            assert_eq!(bench.frame(vec![enter()]).1.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_code_from_the_email_finishes_joining() {
+        for theme in themes() {
+            let mut bench = Bench::new(theme, [1010.0, 800.0], FamilyRole::Child);
+            bench.press("Accept");
+            assert!(bench.has("full control over a child's account"));
+            bench.press(TICK);
+            bench.press(ACCEPT);
+            bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::ConfirmByEmail)));
+            assert!(bench.has("Confirm joining the family") && bench.has("full control over a child's account"));
+            assert!(bench.press("Confirm").is_empty(), "there is no code yet");
+            for (code, right) in [("12a", false), ("123456", true)] {
+                bench.pages.family_join.as_mut().unwrap().1 = JoinStep::Code(code.into());
+                let sent = bench.press("Confirm");
+                assert_eq!(matches!(&sent[..], [Command::ConfirmJoinFamily { family_id: 7, invite_id: 9, code: 123_456, .. }]), right, "{code}: {sent:?}");
+            }
+            // A wrong code leaves the field open.
+            bench.answer(Err("wrong code".into()));
+            assert!(bench.has("Confirm joining the family") && bench.has("wrong code"));
+            assert_eq!(bench.press("Confirm").len(), 1);
+            bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::Done)));
+            assert!(!bench.has("Confirm joining the family") && bench.has("You joined the Steam Family."));
+
+            bench.answer(Ok(FamilyActionDone::Joined(FamilyOutcome::ConfirmOnPhone)));
+            assert!(bench.has("Approve it there"));
+        }
+    }
+
+    #[test]
+    fn the_question_stays_inside_its_window() {
+        for theme in themes() {
+            for size in [[1268.0, 1384.0], [860.0, 640.0], [420.0, 360.0]] {
+                let mut bench = Bench::new(theme.clone(), size, FamilyRole::Child);
+                let invite = FamilyInvite { family_id: 7, role: FamilyRole::Child, ..Default::default() };
+                bench.pages.family_join = Some((invite, JoinStep::Ask { inviter_name: "Le Grand Chevalier Noir du Nord".into(), understood: false }));
+                let texts = bench.texts();
+                let at = |label: &str| texts.iter().rfind(|t| t.0 == label).unwrap_or_else(|| panic!("{size:?}: no {label}")).1;
+                let window = Rect::from_min_size(Pos2::ZERO, size.into()).shrink(8.0);
+                for label in ["Join Le Grand Chevalier Noir du Nord's family?", TICK, ACCEPT, "Cancel"] {
+                    assert!(window.contains_rect(at(label)), "{size:?}: {label} at {:?}", at(label));
+                }
+                assert!(at(TICK).bottom() < at(ACCEPT).top() && !at(ACCEPT).intersects(at("Cancel")), "{size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_code_is_a_number() {
+        assert_eq!(parse_code(" 123456\n"), Some(123_456));
+        assert!(["", "12a", "-5", "99999999999999999999999"].iter().all(|code| parse_code(code).is_none()));
     }
 }

@@ -8,7 +8,7 @@ use i18n::t;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
-use model::AppId;
+use model::{AppId, Article};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,11 @@ mod suggest;
 mod micro;
 #[path = "store_points.rs"]
 mod points;
+#[path = "../steam/store.rs"]
+mod steam;
+pub(crate) use steam::{address, arg_of_url};
+#[path = "../steam/settings_store.rs"]
+mod steam_settings;
 
 enum Load<T> {
     Loading,
@@ -53,7 +58,11 @@ enum View {
     Discovery(usize),
     Points,
     Wishlist,
+    /// The wishlist of somebody else.
+    WishlistOf(model::SteamId),
     Cart,
+    /// In the Steam interface only.
+    Charts(store::charts::Chart),
 }
 
 pub struct Store {
@@ -75,6 +84,8 @@ pub struct Store {
     egui: egui::Context,
     api: StoreClient,
     front: Option<Shared<Arc<StoreFront>>>,
+    /// When it was asked for (unix seconds).
+    front_asked: u64,
     details: HashMap<AppId, Shared<Arc<Details>>>,
     browse: HashMap<AppId, Shared<Arc<BrowseInfo>>>,
     /// Games whose details, info, players and price history are kept.
@@ -96,6 +107,10 @@ pub struct Store {
     ai_flagged: Arc<Mutex<AiFlagged>>,
     /// Descriptor ids the user chose to hide (incl. the AI pseudo descriptors).
     hidden: std::collections::BTreeSet<u32>,
+    /// Those of `hidden` that the player chose, and those that the family did.
+    /// Nobody can look at one of the family's all the same.
+    chosen: std::collections::BTreeSet<u32>,
+    by_family: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
     allowed: HashSet<AppId>,
     /// Text in the Store subnav search bar.
@@ -116,7 +131,8 @@ pub struct Store {
     demo_ignored: HashMap<AppId, bool>,
     demo_wish_removed: HashSet<AppId>,
     demo_wish_added: Vec<(AppId, u64)>,
-    search: Option<(String, Shared<Arc<[Item]>>)>,
+    /// What was searched for, and the answer once `search_results` has asked for it.
+    search: Option<(String, Option<Shared<Arc<[Item]>>>)>,
     view: View,
     hero: usize,
     hero_changed: f64,
@@ -141,7 +157,9 @@ pub struct Store {
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
-    cart_names: Option<(Vec<u32>, Shared<Vec<(u32, String, String, AppId)>>)>,
+    /// Whose wishlists Steam was asked for and has not answered yet.
+    wishes_asked: HashSet<model::SteamId>,
+    cart_names: Option<(Vec<Article>, Shared<Vec<(Article, String, String, Vec<AppId>)>>)>,
     /// Steam's "Added to your cart!" popup, for one game.
     cart_popup: Option<more::CartPopup>,
     gift: Option<more::Gift>,
@@ -152,6 +170,8 @@ pub struct Store {
     lists_requested: bool,
     /// Big Picture's search, kept apart from the store page's own.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
+    /// What the pages of the Steam interface remember.
+    steam: steam::State,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -162,6 +182,7 @@ struct Saved {
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     ai_flagged: Vec<AppId>,
     ai_flagged_at: u64,
+    search_hides: steam::Hide,
 }
 
 /// The AI Check curators' list, refreshed once a day while the filter is on.
@@ -192,6 +213,7 @@ impl Store {
             egui,
             api: StoreClient::default(),
             front: None,
+            front_asked: unix_now(),
             details: HashMap::new(),
             browse: HashMap::new(),
             recent: super::RecentApps::new(24),
@@ -205,6 +227,8 @@ impl Store {
             ai_notes: Default::default(),
             ai_flagged: Default::default(),
             hidden: [3, 4].into_iter().collect(),
+            chosen: [3, 4].into_iter().collect(),
+            by_family: Default::default(),
             allowed: Default::default(),
             bar_query: String::new(),
             suggest: Default::default(),
@@ -225,6 +249,7 @@ impl Store {
             hide_owned: false,
             wish: Default::default(),
             wish_items: None,
+            wishes_asked: HashSet::new(),
             cart_names: None,
             cart_popup: None,
             gift: None,
@@ -238,6 +263,7 @@ impl Store {
             price_log_dirty: false,
             lists_requested: false,
             tv_search: None,
+            steam: Default::default(),
             search: None,
             view: View::Home,
             hero: 0,
@@ -378,8 +404,7 @@ impl Store {
     /// Follow the wallet's country (prices) and the interface language.
     /// `false` while signed in but Steam hasn't said the country yet.
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
-        let wallet = ctx.state.wallet.map(|w| w.1);
-        let Some(country) = model::store_country(wallet, &ctx.state.country) else {
+        let Some(country) = ctx.state.store_country() else {
             if ctx.state.steam_id != 0 {
                 return false;
             }
@@ -393,18 +418,44 @@ impl Store {
         if (self.locale.0.as_str(), self.locale.1.as_str()) != (country.as_str(), language) {
             self.api = self.api.with_locale(&country, language);
             self.locale = (country, language.to_string());
-            self.front = None;
-            self.details.clear();
-            self.browse.clear();
-            self.recent.clear();
-            // Browse results carry prices too: load them again in the new currency.
-            self.query = None;
-            self.tv_search = None;
-            self.tags = None;
-            self.ratings.lock().unwrap().clear();
-            self.ai_notes.lock().unwrap().clear();
+            self.forget_answers();
         }
         true
+    }
+
+    /// Ask Steam once more for what the pages show. What the player looks at stays, the
+    /// discovery queue too.
+    pub(crate) fn reload(&mut self, ctx: &Ctx) {
+        self.api.reload();
+        self.forget_answers();
+        self.points.forget_answers();
+        // What goes by the games in it, which stay the same.
+        (self.wish_items, self.cart_names) = Default::default();
+        self.players.clear();
+        self.history.clear();
+        self.recs_asked = false;
+        if let View::WishlistOf(id) = self.view {
+            ctx.send(client::Command::LoadUserWishlist { steam_id: id });
+        }
+        if let Some((_, answer)) = &mut self.search {
+            *answer = None;
+        }
+    }
+
+    fn forget_answers(&mut self) {
+        // The cart has prices too.
+        self.lists_requested = false;
+        self.front = None;
+        self.details.clear();
+        self.browse.clear();
+        self.recent.clear();
+        // Browse results carry prices too: load them again in the new currency.
+        self.query = None;
+        self.tv_search = None;
+        self.tags = None;
+        self.ratings.lock().unwrap().clear();
+        self.ai_notes.lock().unwrap().clear();
+        self.steam.forget_answers();
     }
 
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
@@ -516,6 +567,13 @@ impl Store {
         self.trailer = None;
         self.micro = Default::default();
         self.suggest.open = false;
+        self.steam.close_menu();
+        if let View::Charts(_) = view {
+            self.steam_charts_opened();
+        }
+        if view == View::Points {
+            self.points_opened();
+        }
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
@@ -533,35 +591,24 @@ impl Store {
     }
 
     pub(super) fn start_search(&mut self, q: String) {
-        let api = self.api.clone();
-        let qq = q.clone();
-        let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
-        self.search = Some((q.clone(), slot));
+        self.steam_fresh_search();
+        self.search = Some((q.clone(), None));
         self.open(View::Search(q));
     }
 
     /// This view's address on Steam's store (for "Copy page URL").
     fn page_url(&self, me: model::SteamId) -> String {
-        const STORE: &str = "https://store.steampowered.com";
-        let app = |id: AppId| format!("{STORE}/app/{id}/");
-        match &self.view {
-            View::Home => format!("{STORE}/"),
-            View::Section(id) => match id.as_str() {
-                "specials" => format!("{STORE}/specials"),
-                "top_sellers" => format!("{STORE}/charts/topselling"),
-                "new_releases" => format!("{STORE}/explore/new/"),
-                "coming_soon" => format!("{STORE}/explore/upcoming/"),
-                _ => format!("{STORE}/"),
-            },
-            View::Search(q) => crate::links::with_query(&format!("{STORE}/search/"), &[("term", q)]),
-            View::Creator(kind, name) => crate::links::with_query(&format!("{STORE}/search/"), &[(if kind == "publisher" { "publisher" } else { "developer" }, name)]),
-            View::App(id) => app(*id),
-            View::Browse => format!("{STORE}/search/"),
-            View::Discovery(pos) => self.discovery.as_ref().and_then(|r| r.as_ref().ok()).and_then(|q| q.get(*pos).copied()).map(app).unwrap_or_else(|| format!("{STORE}/explore/")),
-            View::Points => format!("{STORE}/points/shop"),
-            View::Wishlist => format!("{STORE}/wishlist/profiles/{me}/"),
-            View::Cart => format!("{STORE}/cart/"),
+        if let (View::Search(_) | View::Creator(..) | View::Browse, Some(url)) = (&self.view, self.steam_results_url()) {
+            return url;
         }
+        let shown = match &self.view {
+            View::Discovery(pos) => self.discovery.as_ref().and_then(|r| r.as_ref().ok()).and_then(|q| q.get(*pos).copied()),
+            _ => None,
+        };
+        if let (View::Points, points::Shelf::Game(id)) = (&self.view, self.points.shelf) {
+            return address(Some(&format!("points:{id}")), me);
+        }
+        address(view_arg(&shown.map_or_else(|| self.view.clone(), View::App)).as_deref(), me)
     }
 
     pub(super) fn wishlist_entries(&self, ctx: &Ctx) -> Option<Vec<(AppId, u64)>> {
@@ -601,9 +648,8 @@ impl Store {
 
     /// A developer's or publisher's games, like their store page.
     fn open_creator(&mut self, kind: &str, name: &str) {
-        let (api, k, n) = (self.api.clone(), kind.to_string(), name.to_string());
-        let slot = self.fetch(async move { api.creator(&k, &n).await.map(Arc::from) });
-        self.search = Some((format!("{kind}:{name}"), slot));
+        self.steam_fresh_search();
+        self.search = Some((format!("{kind}:{name}"), None));
         self.open(View::Creator(kind.to_string(), name.to_string()));
     }
 
@@ -632,10 +678,7 @@ impl Store {
         if !self.sync_locale(ctx) {
             return None;
         }
-        if self.front.is_none() {
-            let api = self.api.clone();
-            self.front = Some(self.fetch(async move { api.front().await.map(Arc::new) }));
-        }
+        self.ask_front();
         self.flush_ratings();
         self.front_data()
     }
@@ -679,7 +722,34 @@ impl Store {
     }
 
     pub(crate) fn allow_big_picture_page(&mut self, id: AppId) {
-        self.allowed.insert(id);
+        self.allow(id);
+    }
+
+    /// Show a game although it has what the player chose to hide.
+    fn allow(&mut self, id: AppId) {
+        if !self.family_hides(id) {
+            self.allowed.insert(id);
+        }
+    }
+
+    /// The game has a kind of content that the family has closed.
+    fn family_hides(&mut self, id: AppId) -> bool {
+        let known = self.ratings.lock().unwrap().get(&id).map(|d| d.iter().any(|x| self.by_family.contains(x)));
+        known.unwrap_or_else(|| self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.by_family.contains(x))))
+    }
+
+    /// The settings have changed `hidden`.
+    fn choose_hidden(&mut self) {
+        // What the family hides stays as it is, and so does the choice behind it.
+        let before = std::mem::take(&mut self.chosen);
+        self.chosen = self.hidden.difference(&self.by_family).chain(before.intersection(&self.by_family)).copied().collect();
+        self.hide_all();
+    }
+
+    /// What the family hides comes to what the player chose in the settings.
+    fn hide_all(&mut self) {
+        self.hidden = self.chosen.union(&self.by_family).copied().collect();
+        super::chat_cards::hide(self.hidden.iter().copied());
     }
 
     pub(crate) fn details_for(&mut self, ctx: &Ctx, id: AppId) -> Option<Arc<Details>> {
@@ -711,8 +781,21 @@ impl Extension for Store {
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
         }
+        if let client::Event::Parental(limits) = event {
+            self.by_family = limits.no_store().iter().copied().collect();
+            self.allowed.clear();
+            self.hide_all();
+        }
+        self.steam_voted(event);
+        self.steam_points_event(event, ctx);
+        if let client::Event::ReviewVoted { result: Err(e), .. } = event {
+            ctx.toast(i18n::tr_dyn(e));
+        }
         if let client::Event::Wishlist(_) = event {
             self.wish.pending = None;
+        }
+        if let client::Event::UserWishlist { steam_id, .. } = event {
+            self.wishes_asked.remove(steam_id);
         }
         if let client::Event::DiscoveryQueue(r) = event {
             self.discovery_wait = false;
@@ -724,6 +807,7 @@ impl Extension for Store {
             // A new account: its own picks and discovery queue.
             self.recs_asked = false;
             self.recs = None;
+            self.wishes_asked.clear();
             self.discovery = None;
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -732,12 +816,15 @@ impl Extension for Store {
             self.demo_ignored.clear();
             self.demo_wish_removed.clear();
             self.demo_wish_added.clear();
+            self.steam_forget_demo();
         }
         if let client::Event::FreeLicense { app_id, result } = event {
             if self.free_pending == Some(*app_id) {
                 self.free_pending = None;
             }
+            let installs = self.steam_demo_license(*app_id, result.is_ok());
             match result {
+                Ok(()) if installs => {}
                 Ok(()) => ctx.toast(t!("Added to your library. You can install it from there.")),
                 Err(e) => ctx.toast(i18n::tr_dyn(e).to_string()),
             }
@@ -750,7 +837,8 @@ impl Extension for Store {
         match arg {
             Some(a) if a.starts_with("section:") => self.open(View::Section(a.trim_start_matches("section:").to_string())),
             Some(a) if a.starts_with("search:") => self.start_search(a.trim_start_matches("search:").to_string()),
-            Some(a) if a.starts_with("developer:") || a.starts_with("publisher:") => {
+            Some(a) if a.starts_with("results:") => self.steam_results_at(a.trim_start_matches("results:")),
+            Some(a) if ["developer:", "publisher:", "franchise:"].iter().any(|kind| a.starts_with(kind)) => {
                 let (kind, name) = a.split_once(':').unwrap_or_default();
                 self.open_creator(kind, name);
             }
@@ -759,7 +847,10 @@ impl Extension for Store {
                     self.open_tag(tag);
                 }
             }
-            Some("browse") => self.open(View::Browse),
+            Some("browse") => {
+                self.steam_fresh_search();
+                self.open(View::Browse);
+            }
             Some("discovery") => self.open(View::Discovery(0)),
             Some(a) if a.starts_with("discovery/") => {
                 let pos = a.trim_start_matches("discovery/").parse().unwrap_or(0);
@@ -774,7 +865,13 @@ impl Extension for Store {
                 }
             }
             Some("wishlist") => self.open(View::Wishlist),
+            Some(a) if a.starts_with("wishlist/") => {
+                if let Ok(id) = a.trim_start_matches("wishlist/").parse() {
+                    self.open(View::WishlistOf(id));
+                }
+            }
             Some("cart") => self.open(View::Cart),
+            Some(a) if a.starts_with("charts:") => self.open(View::Charts(store::charts::Chart::from_path(&a[7..]).unwrap_or_default())),
             Some(a) => {
                 if let Ok(id) = a.trim_start_matches("app:").parse() {
                     self.open(View::App(id));
@@ -785,16 +882,19 @@ impl Extension for Store {
         self.in_nav = false;
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) {
+    fn tick(&mut self, ctx: &mut Ctx) {
+        self.steam_demo(ctx);
         self.frames += 1;
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
             self.trailer = None;
             self.micro = Default::default();
+            self.steam.quiet();
         }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
+        self.steam_is_on(ui::steam(ctx.theme));
         if let Some(arg) = self.nav_out.take() {
             ctx.navigate("store", arg);
         }
@@ -817,13 +917,10 @@ impl Extension for Store {
             ctx.send(client::Command::LoadWishlist);
             ctx.send(client::Command::LoadCart);
         }
-        if self.front.is_none() {
-            let api = self.api.clone();
-            self.front = Some(self.fetch(async move { api.front().await.map(Arc::new) }));
-        }
+        self.ask_front();
         let url = self.page_url(ctx.state.steam_id);
         crate::links::page_url_menu(ui, &url);
-        egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]).show(ui, |ui| {
+        w::page_scroll(ui, egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false])).show(ui, |ui| {
             // Paint game background art from the very top of the page so the
             // Store sub-bar and Discovery Queue bar merge seamlessly into it.
             let bg_app = match &self.view {
@@ -838,12 +935,21 @@ impl Extension for Store {
                 });
                 if let Some(url) = bg_url {
                     let full = ui.max_rect();
-                    let bg = Rect::from_min_size(full.min, vec2(full.width(), 580.0));
+                    let mut bg = Rect::from_min_size(full.min, vec2(full.width(), 580.0));
+                    if ui::steam(&t) {
+                        // Whole, at most 2300 wide, in the middle of a wider window.
+                        let wide = full.width().min(2300.0);
+                        bg = Rect::from_min_size(pos2(full.center().x - wide / 2.0, full.top()), vec2(wide, (wide * 0.5635).round()));
+                    }
                     if w::paint_cover(ui, bg, &url, CornerRadius::ZERO) {
-                        ui.painter().rect_filled(bg, CornerRadius::ZERO, t.bg.gamma_multiply(0.55));
+                        // Steam's own picture behind the page is much darker than the raw one.
+                        ui.painter().rect_filled(bg, CornerRadius::ZERO, t.bg.gamma_multiply(if ui::steam(&t) { 0.85 } else { 0.55 }));
                     }
                     w::fade_down(ui, bg, t.bg, 0.0);
                 }
+            }
+            if self.steam_page(ui, &t, ctx) {
+                return;
             }
             ui.add_space(6.0);
             w::centered(ui, 1200.0, 28.0, |ui| {
@@ -858,6 +964,8 @@ impl Extension for Store {
                 },
                 View::App(id) => self.app_page(ui, &t, ctx, id),
                 View::Discovery(pos) => self.discovery_page(ui, &t, ctx, pos),
+                // After a change of the theme: the others have no such page.
+                View::Charts(_) => self.open(View::Home),
                 view => {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
@@ -866,14 +974,14 @@ impl Extension for Store {
                             View::Section(id) => self.section(ui, &t, &id),
                             View::Search(q) => self.search_results(ui, &t, &t!("Results for “{q}”", q = q)),
                             View::Creator(kind, name) => {
-                                let title = if kind == "publisher" { t!("Published by {name}", name = name) } else { t!("Developed by {name}", name = name) };
+                                let title = if kind == "publisher" { t!("Published by {name}", name = name) } else if kind == "franchise" { name.clone() } else { t!("Developed by {name}", name = name) };
                                 self.search_results(ui, &t, &title)
                             }
                             View::Browse => self.browse_page(ui, &t, ctx),
                             View::Points => self.points_page(ui, &t, ctx),
-                            View::Wishlist => self.wishlist_page(ui, &t, ctx),
+                            View::Wishlist | View::WishlistOf(_) => self.wishlist_page(ui, &t, ctx),
                             View::Cart => self.cart_page(ui, &t, ctx),
-                            View::App(_) | View::Discovery(_) => {}
+                            View::App(_) | View::Discovery(_) | View::Charts(_) => {}
                         }
                         ui.add_space(40.0);
                     });
@@ -893,6 +1001,11 @@ impl Extension for Store {
 
     fn settings(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         let t = ctx.theme.clone();
+        if ui::steam(&t) {
+            self.steam_settings(ui);
+            self.choose_hidden();
+            return true;
+        }
         ui.label(w::text_semibold(t!("Mature content"), 15.0, t.text));
         ui.label(w::text(t!("Choose which kinds of content the store shows. Hidden games don't appear in lists, and opening one asks first."), 12.5, t.text_dim));
         ui.add_space(8.0);
@@ -957,6 +1070,7 @@ impl Extension for Store {
                 crate::links::open_http("https://isthereanydeal.com/apps/my/");
             }
         });
+        self.choose_hidden();
         true
     }
 
@@ -967,27 +1081,30 @@ impl Extension for Store {
     fn save(&self) -> Option<String> {
         let f = self.ai_flagged.lock().unwrap();
         serde_json::to_string(&Saved {
-            hidden: self.hidden.iter().copied().collect(),
+            hidden: self.chosen.iter().copied().collect(),
             itad_key: self.itad_key.clone(),
             price_log: self.price_log.clone(),
             ai_flagged: f.ids.iter().copied().collect(),
             ai_flagged_at: f.fetched_at,
+            search_hides: self.steam.hide,
         })
         .ok()
     }
 
     fn load(&mut self, data: &str) {
         if let Ok(saved) = serde_json::from_str::<Saved>(data) {
-            self.hidden = saved.hidden.into_iter().collect();
+            self.chosen = saved.hidden.into_iter().collect();
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
+            self.steam.hide = saved.search_hides;
             let mut f = self.ai_flagged.lock().unwrap();
             f.ids = saved.ai_flagged.into_iter().collect();
             f.fetched_at = saved.ai_flagged_at;
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
-            self.hidden = h;
+            self.chosen = h;
         }
+        self.hide_all();
     }
 }
 
@@ -1002,7 +1119,9 @@ fn view_key(v: &View) -> String {
         View::Discovery(pos) => format!("d:{pos}"),
         View::Points => "points".into(),
         View::Wishlist => "wishlist".into(),
+        View::WishlistOf(id) => format!("wishlist:{id}"),
         View::Cart => "cart".into(),
+        View::Charts(chart) => format!("charts:{}", chart.path()),
     }
 }
 
@@ -1061,6 +1180,14 @@ fn plan_subnav_middle(available_width: f32, right_tabs_width: f32, saved_tab_wid
 }
 
 impl Store {
+    fn ask_front(&mut self) {
+        if self.front.is_none() {
+            let api = self.api.clone();
+            self.front = Some(self.fetch(async move { api.front().await.map(Arc::new) }));
+            self.front_asked = unix_now();
+        }
+    }
+
     fn front_data(&self) -> Option<Result<Arc<StoreFront>, String>> {
         match &*self.front.as_ref()?.lock().unwrap() {
             Load::Loading => None,
@@ -1481,7 +1608,18 @@ impl Store {
 
     fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
         w::page_title(ui, t, title, None);
-        let Some((_, slot)) = &self.search else { return };
+        let Some((q, slot)) = self.search.clone() else { return };
+        let slot = slot.unwrap_or_else(|| {
+            let (api, view, term) = (self.api.clone(), self.view.clone(), q.clone());
+            let slot = self.fetch(async move {
+                match view {
+                    View::Creator(kind, name) => api.creator(&kind, &name).await.map(Arc::from),
+                    _ => api.search(&term).await.map(Arc::from),
+                }
+            });
+            self.search = Some((q, Some(slot.clone())));
+            slot
+        });
         let items = match &*slot.lock().unwrap() {
             Load::Loading => None,
             Load::Ready(v) => Some(Ok(v.clone())),
@@ -1545,7 +1683,7 @@ impl Store {
                     if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Store"), w::Kind::Ghost, w::Size::Sm).clicked() {
                         self.open(View::Home);
                     }
-                    w::empty(ui, t, icons::WARNING, t!("This game isn't available"), &e);
+                    w::empty(ui, t, icons::WARNING, t!("This game isn't available"), &i18n::tr_dyn(&e));
                 });
                 return;
             }
@@ -1555,6 +1693,9 @@ impl Store {
                 return;
             }
         };
+        if ui::steam(t) {
+            return self.steam_game(ui, t, ctx, id, &d);
+        }
 
         ui.add_space(6.0);
         w::centered(ui, max, pad.min(28.0), |ui| {
@@ -1740,11 +1881,12 @@ impl Store {
                     blocks(ui, t, &d.about, left_w);
                     ui.add_space(24.0);
                     w::section(ui, t, t!("System requirements"), None);
+                    let needs = d.requirements.iter().find(|r| r.system == store::System::Windows);
                     ui.columns(2, |cols| {
                         cols[0].label(w::text_semibold(t!("Minimum"), 14.0, t.text_dim));
-                        blocks(&mut cols[0], t, &d.requirements_min, left_w / 2.0);
+                        blocks(&mut cols[0], t, needs.map_or(&[], |r| &r.minimum), left_w / 2.0);
                         cols[1].label(w::text_semibold(t!("Recommended"), 14.0, t.text_dim));
-                        blocks(&mut cols[1], t, &d.requirements_rec, left_w / 2.0);
+                        blocks(&mut cols[1], t, needs.map_or(&[], |r| &r.recommended), left_w / 2.0);
                     });
                 });
                 ui.vertical(|ui| {
@@ -1756,7 +1898,7 @@ impl Store {
                             ui.set_width(ui.available_width());
                             ui.label(w::text_semibold(t!("Features"), 14.0, t.text));
                             ui.add_space(4.0);
-                            for c in &d.categories {
+                            for (_, c) in &d.categories {
                                 ui.horizontal(|ui| {
                                     ui.label(w::text(feature_icon(c), 15.0, t.accent));
                                     ui.label(w::text(c, 13.5, t.text_dim));
@@ -1852,6 +1994,9 @@ impl Store {
     /// The thumbnail strip: arrows at both ends, and the picked thumbnail
     /// scrolls to the middle, like Steam's.
     fn strip(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], width: f32) {
+        if ui::steam(t) {
+            return self.steam_strip(ui, t, d, trailers, width);
+        }
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
         let arrow_w = 28.0;
@@ -2025,7 +2170,8 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
         match b {
             Block::Heading(s) => {
                 ui.add_space(12.0);
-                ui.label(w::text_bold(s.to_uppercase(), 13.5, t.text));
+                let title = s.to_uppercase();
+                ui.label(if ui::steam(t) { w::text(title, 14.0, crate::steam::web_style::TITLE) } else { w::text_bold(title, 13.5, t.text) });
                 ui.add_space(2.0);
             }
             Block::Paragraph(runs) => {
@@ -2039,11 +2185,15 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
                 });
             }
             Block::Image(url) => {
-                ui.add_space(6.0);
                 let max_w = width.min(860.0);
                 let sized = crate::sized_images::inline_url(url, max_w, 1200.0, ui.ctx().pixels_per_point());
-                ui.add(egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small()));
-                ui.add_space(6.0);
+                let image = egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small());
+                // One that can't be shown (Steam also has AVIF) leaves no trace.
+                if image.load_for_size(ui.ctx(), ui.available_size()).is_ok() {
+                    ui.add_space(6.0);
+                    ui.add(image);
+                    ui.add_space(6.0);
+                }
             }
             Block::Video(id) => {
                 let Some(id) = crate::links::valid_youtube_id(id) else { continue };
@@ -2088,7 +2238,7 @@ impl Store {
                 row(ui, icons::CHECK, t.play, t!("It's already in your library").to_string());
             }
             if let Some(r) = info.as_ref().and_then(|i| i.reviews.as_ref()) {
-                let (icon, color) = if r.score >= 7 { (icons::CHECK, t.play) } else if r.score <= 4 { (icons::X, t.danger) } else { (icons::INFO, t.away) };
+                let (icon, color) = if r.score >= 6 { (icons::CHECK, t.play) } else if r.score <= 4 { (icons::X, t.danger) } else { (icons::INFO, t.away) };
                 row(ui, icon, color, t!("User reviews: {label}", label = i18n::tr_dyn(&r.label)));
             }
             if top_seller {
@@ -2241,6 +2391,9 @@ impl Store {
         if !mature && self.hidden.contains(&AI_DISCLOSED) && self.ai_notes.lock().unwrap().contains_key(&id) {
             return t!("This game's store page discloses generative AI, which you chose to hide.").to_string();
         }
+        if self.family_hides(id) {
+            return t!("This game contains kinds of content that your Steam Family has closed.").to_string();
+        }
         t!("This game contains content you chose to hide in your store preferences.").to_string()
     }
 
@@ -2270,8 +2423,8 @@ impl Store {
                     if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Back to the store"), w::Kind::Primary, w::Size::Md).clicked() {
                         self.open(View::Home);
                     }
-                    if w::button(ui, t, None, t!("View page"), w::Kind::Secondary, w::Size::Md).clicked() {
-                        self.allowed.insert(id);
+                    if !self.family_hides(id) && w::button(ui, t, None, t!("View page"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        self.allow(id);
                     }
                 });
             });
@@ -2292,17 +2445,41 @@ fn view_arg(view: &View) -> Option<String> {
         View::Discovery(pos) => Some(format!("discovery/{pos}")),
         View::Points => Some("points".into()),
         View::Wishlist => Some("wishlist".into()),
+        View::WishlistOf(id) => Some(format!("wishlist/{id}")),
         View::Cart => Some("cart".into()),
+        View::Charts(chart) => Some(format!("charts:{}", chart.path())),
     }
 }
 
 /// A store card from a store query result.
 pub(super) fn query_card(q: store::query::QueryItem) -> Item {
-    Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, price: q.price, windows: q.platforms.0 }
+    Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, small: q.small, tall: q.tall, price: q.price, windows: q.platforms.0 }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_a_family_hides_comes_back_only_with_the_limits_gone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let hidden = |store: &super::Store| store.hidden.iter().copied().collect::<Vec<_>>();
+        store.by_family = [2, 4].into();
+        store.hide_all();
+        assert_eq!(hidden(&store), [2, 3, 4]);
+        store.ratings.lock().unwrap().extend([(10, vec![2]), (20, vec![3])]);
+        store.allow(10);
+        store.allow(20);
+        assert!(!store.allowed.contains(&10) && store.allowed.contains(&20), "only the player's own choice can be passed over");
+        // The settings show all kinds, and hide one more.
+        store.hidden = [5].into();
+        store.choose_hidden();
+        assert_eq!(hidden(&store), [2, 4, 5]);
+        assert!(super::Extension::save(&store).unwrap().contains("\"hidden\":[4,5]"), "the family's are not saved as the player's");
+        store.by_family.clear();
+        store.hide_all();
+        assert_eq!(hidden(&store), [4, 5]);
+    }
+
     use super::{
         SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
         SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
@@ -2313,6 +2490,7 @@ mod tests {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+        assert_eq!(view_arg(&View::WishlistOf(76561197960265728)).as_deref(), Some("wishlist/76561197960265728"));
     }
 
     #[test]

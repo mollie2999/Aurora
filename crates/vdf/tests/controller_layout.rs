@@ -1,4 +1,4 @@
-use vdf::controller::{LayoutDocument, MAX_ACTIONS_PER_INPUT};
+use vdf::controller::{LayoutDocument, MAX_ACTIONS_PER_INPUT, MAX_PARTS};
 
 #[test]
 fn preserves_unknown_fields_and_ordered_duplicates() {
@@ -15,4 +15,16 @@ fn rejects_action_amplification_through_repeated_preset_references() {
         r#""controller_mappings" {{ "group" {{ "id" "1" "inputs" {{ "button_a" {{ "activators" {{ "Full_Press" {{ "bindings" {{ {bindings} }} }} }} }} }} }} "preset" {{ "name" "Example" "group_source_bindings" {{ "1" "button_diamond active" "1" "button_diamond active" }} }} }}"#
     );
     assert!(LayoutDocument::parse(&cfg).is_err());
+}
+
+#[test]
+fn a_file_has_a_limit_for_its_settings_and_activators() {
+    let with = |settings: &str, activators: &str| LayoutDocument::parse(&format!(
+        r#""controller_mappings" {{ "group" {{ "id" "0" "settings" {{ {settings} }} "inputs" {{ "click" {{ "activators" {{ {activators} }} }} }} }} }}"#
+    ));
+    let settings = |n: usize| (0..n).map(|n| format!("\"k{n}\" \"1\" ")).collect::<String>();
+    assert!(with(&settings(MAX_PARTS - 1), "").is_ok());
+    assert!(with(&settings(MAX_PARTS), "").is_err());
+    assert!(with("", &"\"Full_Press\" { } ".repeat(MAX_PARTS)).is_err());
+    assert!(with("", &format!("\"Full_Press\" {{ \"settings\" {{ {} }} }}", settings(MAX_PARTS))).is_err());
 }

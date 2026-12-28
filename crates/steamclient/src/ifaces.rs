@@ -8,11 +8,14 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use crate::protocol::{Reply, Request, Session};
+use crate::protocol::{Friend, Reply, Request, Session};
 use crate::state::{self, Bytes, Global, cb, lock};
 use crate::vt::Fp;
+use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub(crate) type This = *mut c_void;
 
@@ -63,6 +66,7 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamUtils", "GetIPCountry") => f!(ut_country),
         ("ISteamUtils", "GetCurrentBatteryPower") => f!(ut_battery),
         ("ISteamUtils", "GetAppID") => f!(ut_app_id),
+        ("ISteamUtils", "CheckFileSignature") => f!(ut_check_file_signature),
         ("ISteamUtils", "IsAPICallCompleted") => f!(ut_call_completed),
         ("ISteamUtils", "GetAPICallFailureReason") => f!(ut_call_failure),
         ("ISteamUtils", "GetAPICallResult") => f!(ut_call_result),
@@ -83,6 +87,7 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamApps", "GetAppOwner") => f!(u_steam_id),
         ("ISteamApps", "GetLaunchQueryParam") => f!(empty_str),
         ("ISteamApps", "GetAppBuildId") => f!(a_build_id),
+        ("ISteamApps", "GetFileDetails") => f!(a_file_details),
         ("ISteamApps", "SetDlcContext") => f!(yes),
 
         // ISteamFriends
@@ -110,6 +115,7 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamFriends", "GetFriendRichPresence") => f!(fr_rich_presence),
         ("ISteamFriends", "GetFriendRichPresenceKeyCount") => f!(fr_rich_presence_count),
         ("ISteamFriends", "GetFriendRichPresenceKeyByIndex") => f!(fr_rich_presence_key),
+        ("ISteamFriends", "RequestFriendRichPresence") => f!(fr_request_rich_presence),
 
         // ISteamUserStats
         ("ISteamUserStats", "RequestCurrentStats") => f!(st_request_current),
@@ -236,19 +242,44 @@ extern "C" fn has_session(_t: This) -> bool {
 
 // ----------------------------------------------------------- ISteamClient
 
-extern "C" fn c_create_pipe(_t: This) -> i32 {
-    1
+/// Every pipe has a number of its own: a game server in the game opens and closes one while the game goes on.
+static LAST_PIPE: AtomicI32 = AtomicI32::new(0);
+/// The pipes that the player is connected on. With the last of them the game leaves Steam.
+static PLAYER_PIPES: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+
+pub(crate) fn new_pipe() -> i32 {
+    LAST_PIPE.fetch_add(1, Ordering::Relaxed) + 1
 }
-extern "C" fn c_release_pipe(_t: This, _pipe: i32) -> bool {
+
+pub(crate) fn connect_player(pipe: i32) {
+    PLAYER_PIPES.lock().unwrap_or_else(|e| e.into_inner()).insert(pipe);
+    crate::layout::come_back();
+}
+
+pub(crate) fn release_pipe(pipe: i32) {
+    let mut pipes = PLAYER_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    let last = pipes.remove(&pipe) && pipes.is_empty();
+    drop(pipes);
+    if last {
+        crate::layout::leave();
+    }
+}
+
+extern "C" fn c_create_pipe(_t: This) -> i32 {
+    new_pipe()
+}
+extern "C" fn c_release_pipe(_t: This, pipe: i32) -> bool {
+    release_pipe(pipe);
     true
 }
-extern "C" fn c_connect_global(_t: This, _pipe: i32) -> i32 {
+extern "C" fn c_connect_global(_t: This, pipe: i32) -> i32 {
+    connect_player(pipe);
     if state::ensure_session() { 1 } else { 0 }
 }
 /// Used by game servers (SteamGameServer_Init); they get a user that can't
 /// do much, like an anonymous server.
 extern "C" fn c_create_local(_t: This, pipe: *mut i32, _account_type: i32) -> i32 {
-    put(pipe, 1);
+    put(pipe, new_pipe());
     1
 }
 extern "C" fn c_release_user(_t: This, _pipe: i32, _user: i32) {}
@@ -656,6 +687,25 @@ extern "C" fn ut_call_failure(_t: This, call: u64) -> i32 {
 extern "C" fn ut_call_result(_t: This, call: u64, buf: *mut u8, size: i32, expected: i32, failed: *mut bool) -> bool {
     call_result(call, buf, size, expected, failed)
 }
+/// A file the game names; a relative path starts in the game's folder.
+fn game_file(name: *const c_char) -> PathBuf {
+    let dir = with_session(|s| s.install_dir.clone()).unwrap_or_default();
+    PathBuf::from(dir).join(unsafe { text(name) })
+}
+
+/// ECheckFileSignature values.
+const SIGNATURE_FILE_NOT_FOUND: i32 = 2;
+const SIGNATURE_NONE_FOR_THIS_APP: i32 = 3;
+/// CheckFileSignature_t: ECheckFileSignature. Source games ask this for each
+/// of their DLLs and wait in a loop until the call is done, so it always
+/// finishes. We have no signatures to compare with and say so ("none for this
+/// app") instead of calling the file valid. Not tried with a real game.
+extern "C" fn ut_check_file_signature(_t: This, name: *const c_char) -> u64 {
+    let result = if game_file(name).is_file() { SIGNATURE_NONE_FOR_THIS_APP } else { SIGNATURE_FILE_NOT_FOUND };
+    let mut b = Bytes::new(4);
+    b.i32(0, result);
+    lock().call_now(cb::CHECK_FILE_SIGNATURE, b.0)
+}
 extern "C" fn ut_ui_language(_t: This) -> *const c_char {
     let mut g = lock();
     let l = g.session.as_ref().map(|s| s.ui_language.clone()).unwrap_or_else(|| "english".into());
@@ -730,6 +780,40 @@ extern "C" fn a_installed(_t: This, app: u32) -> bool {
 extern "C" fn a_build_id(_t: This) -> i32 {
     with_session(|s| s.build_id as i32).unwrap_or(0)
 }
+/// FileDetailsResult_t: result, size, SHA-1, flags. Steam gives them from the
+/// depot's manifest, which this DLL doesn't have. Size and SHA-1 are those of
+/// the file on the disk: the same for a file that nobody changed, but a game
+/// can't find a changed one this way. The flags stay zero. Not tried with a
+/// real game.
+extern "C" fn a_file_details(_t: This, name: *const c_char) -> u64 {
+    let path = game_file(name);
+    let call = lock().new_call();
+    std::thread::spawn(move || {
+        let mut b = Bytes::new(40);
+        match size_and_sha1(&path) {
+            Ok((size, sha1)) => {
+                b.i32(0, state::RESULT_OK).u64(8, size);
+                b.0[16..36].copy_from_slice(&sha1);
+            }
+            Err(_) if !path.is_file() => {
+                b.i32(0, state::RESULT_FILE_NOT_FOUND);
+            }
+            Err(e) => {
+                crate::log!("GetFileDetails {}: {e}", path.display());
+                b.i32(0, state::RESULT_FAIL);
+            }
+        }
+        lock().complete(call, cb::FILE_DETAILS_RESULT, b.0, false);
+    });
+    call
+}
+
+fn size_and_sha1(path: &std::path::Path) -> std::io::Result<(u64, [u8; 20])> {
+    use sha1::Digest;
+    let mut hash = sha1::Sha1::new();
+    let size = std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok((size, hash.finalize().into()))
+}
 
 // ---------------------------------------------------------- ISteamFriends
 
@@ -781,17 +865,74 @@ extern "C" fn fr_name(_t: This, id: u64) -> *const c_char {
     lock().intern(&name)
 }
 extern "C" fn fr_game_played(_t: This, id: u64, out: *mut u8) -> bool {
-    let game = with_session(|s| if id == s.steam_id { s.app_id } else { s.friends.iter().find(|f| f.steam_id == id).map(|f| f.game).unwrap_or(0) }).unwrap_or(0);
-    if game == 0 {
-        return false;
-    }
+    let info = with_session(|s| {
+        if id == s.steam_id {
+            return Some(friend_game_info(&Friend { game: s.app_id, ..Default::default() }));
+        }
+        s.friends.iter().find(|f| f.steam_id == id && f.game != 0).map(friend_game_info)
+    });
+    let Some(Some(info)) = info else { return false };
     if !out.is_null() {
-        // FriendGameInfo_t: CGameID, IP, game port, query port, lobby.
-        let mut b = Bytes::new(24);
-        b.u64(0, game as u64);
-        unsafe { std::ptr::copy_nonoverlapping(b.0.as_ptr(), out, 24) };
+        unsafe { std::ptr::copy_nonoverlapping(info.as_ptr(), out, info.len()) };
     }
     true
+}
+
+/// FriendGameInfo_t: CGameID, IP, game port, query port, lobby.
+fn friend_game_info(f: &Friend) -> Vec<u8> {
+    // Steam often gives one port, which then serves for both.
+    let query = if f.query_port == 0 { f.server_port } else { f.query_port };
+    let mut b = Bytes::new(24);
+    b.u64(0, f.game as u64).u32(8, f.server_ip).u32(12, f.server_port as u32 | (query as u32) << 16).u64(16, f.lobby);
+    b.0
+}
+
+/// Keep what Steam says about a friend now, and tell the game.
+pub(crate) fn friend_changed(friend: Friend) {
+    let mut g = lock();
+    let Some(s) = g.session.as_mut() else { return };
+    let (id, app) = (friend.steam_id, s.app_id);
+    let old = match s.friends.iter_mut().find(|f| f.steam_id == id) {
+        Some(f) => std::mem::replace(f, friend.clone()),
+        None => {
+            s.friends.push(friend.clone());
+            Friend::default()
+        }
+    };
+    let changes = persona_changes(&old, &friend);
+    if changes != 0 {
+        let mut b = Bytes::new(16);
+        b.u64(0, id).u32(8, changes);
+        g.post(cb::PERSONA_STATE_CHANGE, b.0);
+    }
+    if old.rich != friend.rich && friend.game == app {
+        g.post(cb::FRIEND_RICH_PRESENCE_UPDATE, rich_presence_update(id, app));
+    }
+}
+
+/// FriendRichPresenceUpdate_t: friend, app.
+fn rich_presence_update(friend: u64, app: u32) -> Vec<u8> {
+    let mut b = Bytes::new(12);
+    b.u64(0, friend).u32(8, app);
+    b.0
+}
+
+/// EPersonaChange, as PersonaStateChange_t has it.
+fn persona_changes(old: &Friend, new: &Friend) -> u32 {
+    let server = |f: &Friend| (f.lobby, f.server_ip, f.server_port, f.query_port);
+    [
+        (old.name != new.name, 0x1),
+        (old.state != new.state, 0x2),
+        (old.state == 0 && new.state != 0, 0x4),
+        (old.state != 0 && new.state == 0, 0x8),
+        (old.game != new.game, 0x10),
+        (server(old) != server(new), 0x20),
+        (old.relationship != new.relationship, 0x200),
+        (old.rich != new.rich, 0x4000),
+    ]
+    .iter()
+    .filter(|(changed, _)| *changed)
+    .fold(0, |all, (_, flag)| all | flag)
 }
 extern "C" fn fr_level(_t: This, id: u64) -> i32 {
     with_session(|s| if id == s.steam_id { s.level as i32 } else { 0 }).unwrap_or(0)
@@ -866,17 +1007,31 @@ extern "C" fn fr_clear_rich_presence(_t: This) {
 extern "C" fn fr_rich_presence(_t: This, id: u64, key: *const c_char) -> *const c_char {
     let k = unsafe { text(key) };
     let mut g = lock();
-    let v = if id == g.me() { g.rich.iter().find(|(kk, _)| kk.eq_ignore_ascii_case(&k)).map(|(_, v)| v.clone()).unwrap_or_default() } else { String::new() };
+    let v = rich_of(&g, id).iter().find(|(kk, _)| kk.eq_ignore_ascii_case(&k)).map(|(_, v)| v.clone()).unwrap_or_default();
     g.intern(&v)
 }
 extern "C" fn fr_rich_presence_count(_t: This, id: u64) -> i32 {
     let g = lock();
-    if id == g.me() { g.rich.len() as i32 } else { 0 }
+    rich_of(&g, id).len() as i32
 }
 extern "C" fn fr_rich_presence_key(_t: This, id: u64, i: i32) -> *const c_char {
     let mut g = lock();
-    let k = if id == g.me() { g.rich.get(i.max(0) as usize).map(|(k, _)| k.clone()).unwrap_or_default() } else { String::new() };
+    let k = rich_of(&g, id).get(i.max(0) as usize).map(|(k, _)| k.clone()).unwrap_or_default();
     g.intern(&k)
+}
+/// Aurora sends friends' rich presence by itself, so it is here already.
+/// Other players have none: Aurora doesn't ask Steam about them.
+extern "C" fn fr_request_rich_presence(_t: This, id: u64) {
+    let mut g = lock();
+    let app = g.app_id();
+    g.post(cb::FRIEND_RICH_PRESENCE_UPDATE, rich_presence_update(id, app));
+}
+/// Our own rich presence, or a friend's as Steam last sent it.
+fn rich_of(g: &Global, id: u64) -> &[(String, String)] {
+    if id == g.me() {
+        return &g.rich;
+    }
+    g.session.as_ref().and_then(|s| s.friends.iter().find(|f| f.steam_id == id)).map_or(&[], |f| &f.rich)
 }
 
 /// Rich presence goes up in the background, newest state last.
@@ -1476,10 +1631,76 @@ mod tests {
     }
 
     #[test]
+    fn friend_game_info_carries_the_lobby() {
+        let mut friend = Friend { game: 526870, server_ip: 0x0A00_0001, server_port: 7777, lobby: 109775242473528898, ..Default::default() };
+        let b = friend_game_info(&friend);
+        assert_eq!(b.len(), 24);
+        assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 526870);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x0A00_0001);
+        assert_eq!(u16::from_le_bytes(b[12..14].try_into().unwrap()), 7777);
+        assert_eq!(u16::from_le_bytes(b[14..16].try_into().unwrap()), 7777);
+        assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 109775242473528898);
+        friend.query_port = 27015;
+        assert_eq!(friend_game_info(&friend)[12..16], [7777u16.to_le_bytes(), 27015u16.to_le_bytes()].concat());
+    }
+
+    #[test]
+    fn a_change_names_what_changed() {
+        let here = Friend { name: "Nova".into(), state: 1, relationship: 3, game: 526870, ..Default::default() };
+        assert_eq!(persona_changes(&here, &here), 0);
+        let lobby = Friend { lobby: 7, rich: vec![("status".into(), "In a session".into())], ..here.clone() };
+        assert_eq!(persona_changes(&here, &lobby), 0x20 | 0x4000);
+        let gone = Friend { state: 0, game: 0, ..here.clone() };
+        assert_eq!(persona_changes(&here, &gone), 0x2 | 0x8 | 0x10);
+        assert_eq!(persona_changes(&gone, &here), 0x2 | 0x4 | 0x10);
+    }
+
+    #[test]
     fn copy_out_truncates() {
         let mut buf = [1 as c_char; 4];
         assert_eq!(copy_out("hello", buf.as_mut_ptr(), 4), 4);
         assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "hel");
+    }
+
+    /// Runs `ask` for a name and takes its finished call: callback id and data.
+    fn answer(ask: extern "C" fn(This, *const c_char) -> u64, name: &str) -> (i32, Vec<u8>) {
+        let name = std::ffi::CString::new(name).unwrap();
+        let call = ask(std::ptr::null_mut(), name.as_ptr());
+        let since = std::time::Instant::now();
+        while !ut_call_completed(std::ptr::null_mut(), call, std::ptr::null_mut()) {
+            assert!(since.elapsed().as_secs() < 10, "a game waits for ever on this call");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let done = lock().calls.remove(&call).unwrap();
+        (done.callback, done.data)
+    }
+
+    #[test]
+    fn file_signature_and_details_calls_finish() {
+        let dir = std::env::temp_dir().join(format!("aurora-file-checks-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/client.dll"), b"12345").unwrap();
+        let found = dir.join("bin/client.dll").to_string_lossy().into_owned();
+        let missing = dir.join("bin/missing.dll").to_string_lossy().into_owned();
+
+        assert_eq!(answer(ut_check_file_signature, &found), (705, vec![3, 0, 0, 0]));
+        assert_eq!(answer(ut_check_file_signature, &missing), (705, vec![2, 0, 0, 0]));
+
+        let (id, details) = answer(a_file_details, &found);
+        assert_eq!((id, details.len()), (1023, 40));
+        assert_eq!(details[..4], state::RESULT_OK.to_le_bytes());
+        assert_eq!(details[8..16], 5u64.to_le_bytes());
+        // SHA-1 of "12345", as sha1sum gives it.
+        assert_eq!(details[16..36].iter().map(|b| format!("{b:02x}")).collect::<String>(), "8cb2237d0679ca88db6464eac60da96345513964");
+        assert_eq!(details[36..], [0; 4]);
+        assert_eq!(answer(a_file_details, &missing).1[..4], state::RESULT_FILE_NOT_FOUND.to_le_bytes());
+
+        // A relative path starts in the game's folder.
+        let before = lock().session.replace(Session { install_dir: dir.to_string_lossy().into_owned(), ..Default::default() });
+        let relative = answer(ut_check_file_signature, "bin/client.dll");
+        lock().session = before;
+        assert_eq!(relative.1, [3, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Main window chrome: top navigation, friends drawer, status bar, toasts.
 
+use model::parental::Feature;
 use ui::widgets::EditMenu;
 use i18n::t;
 use crate::app::SteamApp;
@@ -29,6 +30,9 @@ pub fn show_with_theme(
     mut paint_bg: Option<&mut dyn FnMut(&egui::Painter, Rect)>,
     mut paint_chrome: Option<&mut dyn FnMut(&egui::Painter, Rect)>,
 ) {
+    if ui::steam(&app.prefs.theme) && crate::steam::shell::show(app, ui, actions) {
+        return;
+    }
     if let Some(res) = resolved {
         if !res.layout.shell.is_empty() {
             crate::theme_renderer::render_shell(app, ui, actions, res, bg_tex, logo_tex, paint_bg, paint_chrome);
@@ -58,7 +62,7 @@ pub fn show_with_theme(
         .frame(egui::Frame::new().fill(t.chrome).corner_radius(bot_round).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| status_bar(app, ui, &t));
 
-    if app.prefs.friends_open && app.prefs.page != "community" {
+    if app.prefs.friends_open && app.prefs.page != "community" && !app.state.closed(Feature::Friends) {
         egui::Panel::right("friends")
             .exact_size(290.0)
             .resizable(false)
@@ -80,6 +84,9 @@ pub fn show_with_theme(
 
 /// Compact single-column library view (`View -> Small Mode`).
 pub fn show_small_mode(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    if ui::steam(&app.prefs.theme) && crate::steam::small_mode::show(app, ui, actions) {
+        return;
+    }
     let t = app.prefs.theme.clone();
     let wr = crate::chrome::window_rounding(ui.ctx());
     let top_round = egui::CornerRadius { nw: wr.nw, ne: wr.ne, sw: 0, se: 0 };
@@ -141,7 +148,7 @@ pub(crate) fn show_active_page(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actio
     let env = Env {
         state: &app.state,
         local: &app.local,
-        theme: &app.prefs.theme,
+        theme: t,
         zoom: app.prefs.zoom,
         client: &app.client,
         actions: &mut *actions,
@@ -205,7 +212,7 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
             notifications_button(app, ui, t, actions);
             let fr = w::icon_button_sized(ui, t, icons::USERS, t!("Friends"), app.prefs.friends_open, unread, CTRL);
             if fr.clicked() {
-                app.prefs.friends_open = !app.prefs.friends_open;
+                app.prefs.friends_open = crate::parental::may(app, Some(Feature::Friends), None) && !app.prefs.friends_open;
             }
             friends_hover(app, ui, t, &fr, actions);
         });
@@ -346,6 +353,9 @@ pub(crate) fn hover_menu(ui: &mut Ui, t: &Theme, id: egui::Id, anchor: &egui::Re
 /// Hovering the friends button shows a quick friends list, like Steam's,
 /// with a way into the undocked Friends & Chat window.
 pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: &egui::Response, actions: &mut Vec<Action>) {
+    if app.state.closed(Feature::Friends) {
+        return;
+    }
     let id = egui::Id::unique("friends-hover");
     let now = ui.input(|i| i.time);
     let mut since: Option<f64> = ui.data(|d| d.get_temp(id));
@@ -598,7 +608,7 @@ fn notification_target(state: &client::State, n: &model::Notification) -> Notifi
             }
         }
         3 => {
-            if let Some(url) = notification_steam_url(n).filter(|u| u.contains("/discussions/") || u.contains("/app/")) {
+            if let Some(url) = notification_steam_url(n).filter(|u| ["/discussions/", "/app/", "/eventcomments/"].iter().any(|part| u.contains(part))) {
                 nav("thread", Some(url))
             } else if n.from.is_some_and(|id| id != me) {
                 match app {
@@ -659,23 +669,7 @@ fn notification_picture(ui: &Ui, t: &Theme, state: &client::State, n: &model::No
 
 pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::State, n: &model::Notification, icon: &str, rect: Rect, s: f32) {
     let radius = egui::CornerRadius::same((6.0 * s).round().clamp(4.0, 255.0) as u8);
-    let game = match n.kind {
-        4 if n.app_id == Some(753) => n.source_app,
-        _ => n.app_id,
-    }
-    .filter(|a| *a != 0 && *a != 753);
-    let person = n.from.filter(|id| *id != state.steam_id);
-    // People first where the person is the point; the game otherwise.
-    let person_first = matches!(n.kind, 3 | 5 | 9 | 13 | 15 | 16 | 18);
-    let draw_person = |id: u64| w::paint_cover(ui, rect, &art::avatar(state.persona(id).avatar_hash.as_deref()), radius);
-    // Portrait library art crops well to a square; fall back to the header.
-    let draw_game = |app: model::AppId| w::paint_cover(ui, rect, &art::capsule(app), radius) || w::paint_cover(ui, rect, &art::header(app), radius);
-    let drawn = match (person, game) {
-        (Some(p), _) if person_first => draw_person(p),
-        (_, Some(g)) => draw_game(g),
-        (Some(p), None) => draw_person(p),
-        (None, None) => false,
-    };
+    let drawn = notification_cover(ui, state, n, rect, radius);
     let p = ui.painter();
     if !drawn {
         p.rect_filled(rect, radius, t.raised);
@@ -689,6 +683,27 @@ pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::St
     p.text(c, Align2::CENTER_CENTER, icon, w::font(10.5 * s), if n.read { t.text_dim } else { t.on_accent });
 }
 
+/// The game or the person a notification is about. False: neither, or not loaded yet.
+pub(crate) fn notification_cover(ui: &Ui, state: &client::State, n: &model::Notification, rect: Rect, radius: egui::CornerRadius) -> bool {
+    let game = match n.kind {
+        4 if n.app_id == Some(753) => n.source_app,
+        _ => n.app_id,
+    }
+    .filter(|a| *a != 0 && *a != 753);
+    let person = n.from.filter(|id| *id != state.steam_id);
+    // People first where the person is the point; the game otherwise.
+    let person_first = matches!(n.kind, 3 | 5 | 9 | 13 | 15 | 16 | 18);
+    let draw_person = |id: u64| w::paint_cover(ui, rect, &art::avatar(state.persona(id).avatar_hash.as_deref()), radius);
+    // Portrait library art crops well to a square; fall back to the header.
+    let draw_game = |app: model::AppId| w::paint_cover(ui, rect, &art::capsule(app), radius) || w::paint_cover(ui, rect, &art::header(app), radius);
+    match (person, game) {
+        (Some(p), _) if person_first => draw_person(p),
+        (_, Some(g)) => draw_game(g),
+        (Some(p), None) => draw_person(p),
+        (None, None) => false,
+    }
+}
+
 /// The bell: Steam notifications with an unread badge.
 fn notifications_button(app: &SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
     let Some(data) = &app.state.notifications else { return };
@@ -698,7 +713,26 @@ fn notifications_button(app: &SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Ve
     notifications_popup(app, &r, t, data, actions);
 }
 
+/// Things waiting for you, like the summary rows in Steam's bell: icon, text
+/// and the kind of notification they stand for.
+pub(crate) fn notifications_waiting(data: &model::Notifications) -> Vec<(&'static str, String, i32)> {
+    let mut summary = Vec::new();
+    if data.pending_gifts > 0 {
+        summary.push((icons::GIFT, t!("{n} gifts waiting for you", n = data.pending_gifts), 2));
+    }
+    if data.pending_friends > 0 {
+        summary.push((icons::USER_PLUS, t!("{n} friend requests", n = data.pending_friends), 5));
+    }
+    if data.confirmations > 0 {
+        summary.push((icons::SHIELD, t!("{n} confirmations waiting in the Steam Mobile app", n = data.confirmations), 26));
+    }
+    summary
+}
+
 pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme, data: &model::Notifications, actions: &mut Vec<Action>) {
+    if ui::steam(t) && crate::steam::notifications::panel(app, r, t, data, actions) {
+        return;
+    }
     egui::Popup::from_toggle_button_response(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(380.0).show(|ui| {
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
@@ -709,18 +743,7 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
                     }
                 });
             });
-            // Things waiting for you, like the summary rows in Steam's bell.
-            let mut summary = Vec::new();
-            if data.pending_gifts > 0 {
-                summary.push((icons::GIFT, t!("{n} gifts waiting for you", n = data.pending_gifts), 2));
-            }
-            if data.pending_friends > 0 {
-                summary.push((icons::USER_PLUS, t!("{n} friend requests", n = data.pending_friends), 5));
-            }
-            if data.confirmations > 0 {
-                summary.push((icons::SHIELD, t!("{n} confirmations waiting in the Steam Mobile app", n = data.confirmations), 26));
-            }
-            for (icon, text, kind) in summary {
+            for (icon, text, kind) in notifications_waiting(data) {
                 if ui.add(egui::Button::new(w::text_semibold(format!("{icon}  {text}"), 13.0, t.accent)).frame(false)).clicked() {
                     let row = model::Notification { kind, ..Default::default() };
                     open_notification(&app.state, &row, actions);
@@ -920,6 +943,9 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
 
 /// "Activate a product" dialog (product keys).
 pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
+    if ui::steam(&app.prefs.theme) && crate::steam::launch::activate_dialog(app, ctx) {
+        return;
+    }
     let t = app.prefs.theme.clone();
     let Some(dlg) = &mut app.activate else { return };
     let mut close = false;
@@ -991,6 +1017,9 @@ fn account_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Ac
 }
 
 pub(crate) fn account_menu_popup(app: &mut SteamApp, resp: &egui::Response, t: &Theme, me: &Persona, actions: &mut Vec<Action>) {
+    if ui::steam(t) && crate::steam::menus::account(app, resp, t, me, actions) {
+        return;
+    }
     egui::Popup::menu(resp).width(250.0).show(|ui| {
         // Every row is a full-width menu row: icon column at 18 px, text at
         // 36 px, same height and hover, so nothing sits against the border.
@@ -1020,6 +1049,9 @@ pub(crate) fn account_menu_popup(app: &mut SteamApp, resp: &egui::Response, t: &
             }
         }
         ui.separator();
+        if app.state.parental.enabled() && w::menu_item(ui, t, icons::USERS_THREE, crate::parental::button_label(&app.state.parental)).clicked() {
+            crate::parental::button_clicked(app);
+        }
         if w::menu_item(ui, t, icons::USER_CIRCLE, t!("View profile")).clicked() {
             actions.push(Action::Navigate { page: "profile".into(), arg: None });
         }
@@ -1045,7 +1077,7 @@ fn status_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             let name = app.state.app_name(id).unwrap_or("").to_string();
             ui.label(w::text(format!("{}  {}", icons::CONTROLLER, t!("Playing {game}", game = name)), 12.5, t.in_game));
             if cfg!(windows) {
-                ui.label(w::text(t!("· Shift+Tab opens the overlay"), 12.5, t.text_faint));
+                ui.label(w::text(t!("· {keys} opens the overlay", keys = crate::overlay_keys::current().overlay.label()), 12.5, t.text_faint));
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1154,20 +1186,20 @@ pub fn invite_options(state: &client::State) -> Vec<(Invite, String)> {
 /// The others are a `steam://run` link with the join arguments: Steam
 /// strips invite markup that doesn't come from its own client, and any Steam
 /// client opens the link. Ours shows it as an invite card.
-pub fn send_invite(app: &mut SteamApp, to: &Persona, invite: Invite, actions: &mut Vec<Action>) {
+pub fn send_invite(state: &client::State, client: &client::Client, to: &Persona, invite: Invite, actions: &mut Vec<Action>) {
     let friend = to.steam_id;
-    let game = |id| app.state.app_name(id).unwrap_or_default().to_string();
+    let game = |id| state.app_name(id).unwrap_or_default().to_string();
     match invite {
-        Invite::Lobby(app_id, lobby) => app.client.send(Command::InviteToLobby { app_id, lobby, friend }),
+        Invite::Lobby(app_id, lobby) => client.send(Command::InviteToLobby { app_id, lobby, friend }),
         Invite::Game(app_id, connect) => {
-            let link = model::GameInvite { app_id, connect }.link();
+            let link = model::GameInvite { app_id, connect, ..Default::default() }.link();
             let text = t!("Join me in {game}! {link}", game = game(app_id), link = link).to_string();
-            app.client.send(Command::SendMessage { to: friend, text });
+            client.send(Command::SendMessage { to: friend, text });
         }
         Invite::Play(app_id) => {
-            let link = model::GameInvite { app_id, connect: String::new() }.link();
+            let link = model::GameInvite { app_id, ..Default::default() }.link();
             let text = t!("Play {game} with me! {link}", game = game(app_id), link = link).to_string();
-            app.client.send(Command::SendMessage { to: friend, text });
+            client.send(Command::SendMessage { to: friend, text });
         }
     }
     let offline = to.state == PersonaState::Offline;
@@ -1343,11 +1375,11 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
             let game_name = app.state.app_name(game).map(String::from).unwrap_or_else(|| t!("the game").to_string());
             ui.separator();
-            if let Some(args) = persona.join_args() {
+            if let Some((friend, args)) = persona.join() {
                 if ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args).clicked() {
                     match app.local.games.iter().find(|g| g.app_id == game) {
                         Some(g) => {
-                            app.client.send(Command::Launch { app_id: game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(args) });
+                            app.client.send(Command::Launch { app_id: game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::join(friend, args) });
                             actions.push(Action::Toast(t!("Joining {name} in {game}…", name = persona.display_name(), game = game_name)));
                         }
                         None => actions.push(Action::Toast(t!("Install {game} to join {name}.", game = game_name, name = persona.display_name()))),
@@ -1363,7 +1395,7 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
                 }
             }
             if persona.broadcasting && ui.button(format!("{}  {}", icons::EYE, t!("Watch game"))).on_hover_text(t!("Opens their Steam broadcast")).clicked() {
-                crate::links::open_http(&format!("https://steamcommunity.com/broadcast/watch/{}", persona.steam_id));
+                actions.push(Action::Navigate { page: crate::builtin::community_home::PAGE.into(), arg: Some(format!("watch:{}", persona.steam_id)) });
                 ui.close();
             }
             if ui.button(format!("{}  {}", icons::CONTROLLER, t!("View game info"))).clicked() {
@@ -1374,7 +1406,7 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         // While you're in a game: invite them to it, its lobby or its match.
         for (invite, label) in invite_options(&app.state) {
             if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
-                send_invite(app, persona, invite, actions);
+                send_invite(&app.state, &app.client, persona, invite, actions);
                 ui.close();
             }
         }
@@ -1463,6 +1495,9 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
 }
 
 pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
+    if ui::steam(&app.prefs.theme) && crate::steam::notifications::toasts(app, ctx, keyboard_inset) {
+        return;
+    }
     let now = ctx.input(|i| i.time);
     app.toasts.retain(|t| t.until > now);
     if app.toasts.is_empty() {
@@ -1508,6 +1543,9 @@ pub enum FriendDialog {
 
 /// Draw the open friend dialog, in the window it was opened from.
 pub fn friend_dialogs(app: &mut SteamApp, ctx: &egui::Context) {
+    if ui::steam(&app.prefs.theme) && crate::steam::friends::questions(app, ctx) {
+        return;
+    }
     let Some((vp, dialog)) = app.friend_dialog.clone() else { return };
     if vp != ctx.viewport_id() {
         return;
@@ -1698,6 +1736,12 @@ mod tests {
             ),
             "thread",
             Some("https://steamcommunity.com/app/570/discussions/0/123/"),
+        );
+        // Under an announcement of a group.
+        assert_nav(
+            notification_target(&state, &model::Notification { kind: 3, from: Some(friend), data: r#"{"url":"https://steamcommunity.com/groups/nightowls/eventcomments/42/"}"#.into(), ..Default::default() }),
+            "thread",
+            Some("https://steamcommunity.com/groups/nightowls/eventcomments/42/"),
         );
 
         // Kind 4: inventory item (handles None and Some(0) cleanly).

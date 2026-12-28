@@ -18,7 +18,7 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{VirtualXboxPad, is_available};
+pub use linux::{VirtualKeys, VirtualXboxPad, is_available};
 #[cfg(windows)]
 pub use windows::{VirtualXboxPad, is_available};
 
@@ -63,3 +63,19 @@ mod unsupported {
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub use unsupported::{VirtualXboxPad, is_available};
+
+/// The virtual keyboard and mouse of the controller layouts. On Windows the game's own library types.
+#[cfg(not(target_os = "linux"))]
+pub struct VirtualKeys(());
+#[cfg(not(target_os = "linux"))]
+impl VirtualKeys {
+    pub fn create() -> Result<Self, String> {
+        Err("no virtual keyboard on this system".into())
+    }
+    pub fn key(&mut self, _: vdf::controller::engine::Key, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn mouse(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> {
+        Ok(())
+    }
+}

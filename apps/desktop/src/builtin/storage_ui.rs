@@ -9,19 +9,32 @@ use model::{AppId, InstalledGame, art};
 use std::path::{Path, PathBuf};
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/storage.rs"]
+mod steam;
+pub(crate) use steam::{Folder, Folders, LibraryDialog, YELLOW};
+#[cfg(test)]
+pub(crate) use steam::folder_name;
+use steam::saves_note;
+
 /// Modal state for moving, backing up, or restoring a game.
 pub(super) enum StorageDialog {
     Move(MoveDialog),
     Backup(BackupDialog),
     Restore(RestoreDialog),
+    /// Only the Steam interface asks for it.
+    Library(LibraryDialog),
 }
 
 impl StorageDialog {
-    pub(super) fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
+    pub(super) fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, place: &str) -> bool {
+        if ui::steam(t) && let Some(open) = self.steam_show(ui, t, ctx, place) {
+            return open;
+        }
         match self {
-            StorageDialog::Move(d) => d.show(ui, t, ctx, salt),
-            StorageDialog::Backup(d) => d.show(ui, t, ctx, salt),
-            StorageDialog::Restore(d) => d.show(ui, t, ctx, salt),
+            StorageDialog::Move(d) => d.show(ui, t, ctx, place),
+            StorageDialog::Backup(d) => d.show(ui, t, ctx, place),
+            StorageDialog::Restore(d) => d.show(ui, t, ctx, place),
+            StorageDialog::Library(_) => false,
         }
     }
 }
@@ -31,9 +44,31 @@ pub(super) struct MoveDialog {
     name: String,
     libraries: Vec<PathBuf>,
     dest: Option<PathBuf>,
+    folders: Folders,
+    job: Option<steam::Job>,
+    /// The size of its prefix, shaders and workshop items. Counted on a thread
+    /// of its own, because a prefix can have thousands of files.
+    beside: Option<std::sync::Arc<std::sync::OnceLock<[u64; 3]>>>,
+    /// What was said about the saves when the move began.
+    saves: Option<(&'static str, bool)>,
 }
 
 impl MoveDialog {
+    /// How many bytes the move copies, and whether there is room for them.
+    fn room(&mut self, egui: &egui::Context) -> (u64, bool) {
+        let beside = self.beside.get_or_insert_with(|| {
+            let sizes = std::sync::Arc::new(std::sync::OnceLock::new());
+            let (out, egui, game) = (sizes.clone(), egui.clone(), self.game.clone());
+            std::thread::spawn(move || {
+                let _ = out.set(local::manage::sizes_beside(&game));
+                egui.request_repaint();
+            });
+            sizes
+        });
+        let beside = beside.get().copied().unwrap_or_default();
+        self.dest.as_deref().map_or((self.game.size_on_disk, true), |to| local::manage::room_for_move(&self.game, to, beside))
+    }
+
     pub(super) fn new(game: InstalledGame, name: String, ctx: &Ctx) -> Self {
         let libraries: Vec<PathBuf> = ctx
             .local
@@ -46,19 +81,19 @@ impl MoveDialog {
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
-        Self { game, name, libraries, dest }
+        Self { game, name, libraries, dest, folders: Folders::default(), job: None, beside: None, saves: None }
     }
 
-    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
+    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, place: &str) -> bool {
         let app = self.game.app_id;
         let running = ctx.state.playing == Some(app);
         let downloading = is_downloading(ctx, app);
         let busy = ctx.state.moving.contains_key(&app) || ctx.state.backing_up.contains_key(&app);
-        let need = self.game.size_on_disk;
+        let (need, enough_space) = self.room(ui.ctx());
         let mut go = false;
         let mut close = false;
 
-        w::modal(ui.ctx(), egui::Id::unique(("move-game", salt, app))).show(ui.ctx(), |ui| {
+        w::modal(ui.ctx(), egui::Id::unique(("move-game", place, app))).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(140.0, 65.0), egui::Sense::hover());
@@ -90,6 +125,7 @@ impl MoveDialog {
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    let p = local::library_root_of(&p);
                     if same_lib(&p, &self.game.library) {
                         ctx.toast(t!("Choose a different library folder."));
                     } else {
@@ -106,14 +142,12 @@ impl MoveDialog {
                 }
             }
             ui.add_space(8.0);
+            if let Some((note, care)) = saves_note(&self.game, self.dest.as_deref()) {
+                ui.add(egui::Label::new(w::text(note, 13.0, if care { t.away } else { t.text_dim })).wrap());
+            }
             if need > 0 {
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(need)), 13.0, t.text));
             }
-            let enough_space = self
-                .dest
-                .as_deref()
-                .and_then(available_space)
-                .is_none_or(|avail| avail >= need);
             if !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
@@ -147,11 +181,14 @@ pub(super) struct BackupDialog {
     name: String,
     folder: Option<PathBuf>,
     target: Option<PathBuf>,
+    job: Option<steam::Job>,
+    /// How large the finished backup is.
+    saved: Option<u64>,
 }
 
 impl BackupDialog {
     pub(super) fn new(game: InstalledGame, name: String) -> Self {
-        Self { game, name, folder: None, target: None }
+        Self { game, name, folder: None, target: None, job: None, saved: None }
     }
 
     fn compute_target(base: &Path, name: &str, app_id: AppId) -> PathBuf {
@@ -167,7 +204,7 @@ impl BackupDialog {
         base.join(format!("{sub}-{stamp}"))
     }
 
-    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
+    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, place: &str) -> bool {
         let app = self.game.app_id;
         let running = ctx.state.playing == Some(app);
         let downloading = is_downloading(ctx, app);
@@ -176,7 +213,7 @@ impl BackupDialog {
         let mut go = false;
         let mut close = false;
 
-        w::modal(ui.ctx(), egui::Id::unique(("backup-game", salt, app))).show(ui.ctx(), |ui| {
+        w::modal(ui.ctx(), egui::Id::unique(("backup-game", place, app))).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
             ui.label(w::text(icons::PACKAGE, 26.0, t.accent));
             ui.label(w::text_bold(t!("Back up {name}", name = self.name), 19.0, t.text));
@@ -216,10 +253,12 @@ impl BackupDialog {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Close the game first.")), 13.0, t.away));
             } else if downloading {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Wait for the download to finish first.")), 13.0, t.away));
+            } else if let Some(why) = no_copy(ctx, app) {
+                ui.label(w::text(format!("{}  {why}", icons::WARNING), 13.0, t.away));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let can = self.target.is_some() && enough_space && !running && !downloading && !busy;
+                let can = self.target.is_some() && enough_space && !running && !downloading && !busy && no_copy(ctx, app).is_none();
                 if ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::PACKAGE), t!("Back up"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     go = true;
                 }
@@ -242,24 +281,23 @@ pub(super) struct RestoreDialog {
     inspected: Option<Result<BackupInfo, String>>,
     libraries: Vec<PathBuf>,
     dest_library: Option<PathBuf>,
+    folders: Folders,
+    job: Option<steam::Job>,
 }
 
 impl RestoreDialog {
     pub(super) fn new(ctx: &Ctx) -> Self {
         let libraries = ctx.local.libraries.clone();
-        let dest_library = libraries
-            .iter()
-            .max_by_key(|l| available_space(l).unwrap_or(0))
-            .cloned();
-        Self { backup_dir: None, inspected: None, libraries, dest_library }
+        let dest_library = usual_library(&libraries);
+        Self { backup_dir: None, inspected: None, libraries, dest_library, folders: Folders::default(), job: None }
     }
 
-    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, salt: &str) -> bool {
+    fn show(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, place: &str) -> bool {
         let restoring = ctx.state.restoring.is_some();
         let mut go = false;
         let mut close = false;
 
-        w::modal(ui.ctx(), egui::Id::unique(("restore-backup", salt))).show(ui.ctx(), |ui| {
+        w::modal(ui.ctx(), egui::Id::unique(("restore-backup", place))).show(ui.ctx(), |ui| {
             ui.set_width(540.0);
             ui.label(w::text(icons::RESTORE, 26.0, t.accent));
             ui.label(w::text_bold(t!("Restore game backup"), 19.0, t.text));
@@ -329,6 +367,7 @@ impl RestoreDialog {
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    let p = local::library_root_of(&p);
                     if let Err(e) = local::add_library(&p) {
                         ctx.toast(format!("{}: {e}", p.display()));
                     } else {
@@ -427,12 +466,29 @@ pub(super) fn restore_progress_card(ui: &mut Ui, t: &Theme, ctx: &Ctx, p: &clien
     });
 }
 
+/// The folder that the player chose for new games.
+pub(super) fn default_library(libraries: &[PathBuf]) -> Option<PathBuf> {
+    let chosen = local::libraries::default_library()?;
+    libraries.iter().find(|l| same_lib(l, &chosen)).cloned()
+}
+
+/// Where a new game goes: the folder the player chose for it, or the one with
+/// the most free space.
+pub(super) fn usual_library(libraries: &[PathBuf]) -> Option<PathBuf> {
+    default_library(libraries).or_else(|| libraries.iter().max_by_key(|l| available_space(l).unwrap_or(0)).cloned())
+}
+
 fn is_downloading(ctx: &Ctx, app_id: AppId) -> bool {
     ctx.state
         .downloads
         .get(&app_id)
         .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
         || ctx.state.download_queue.contains(&app_id)
+}
+
+/// Why the files of a game make no good backup while nothing else is in the way.
+fn no_copy(ctx: &Ctx, app_id: AppId) -> Option<&'static str> {
+    ctx.state.half_updated(app_id).then(|| t!("Its update is partly installed. Let it finish first."))
 }
 
 fn same_lib(a: &Path, b: &Path) -> bool {

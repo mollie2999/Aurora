@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/settings_plugins.rs"]
+mod steam_settings;
+
 const MAX_ROW_DEPTH: usize = 8;
 
 pub struct Plugins {
@@ -244,6 +247,10 @@ impl Extension for Plugins {
     fn settings(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         self.ensure_loaded();
         let t = ctx.theme.clone();
+        if ui::steam(&t) {
+            self.steam_settings(ui, &t, ctx);
+            return true;
+        }
         ui.horizontal(|ui| {
             if w::button(ui, &t, Some(icons::FOLDER), t!("Open plugins folder"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 local::open_folder(&self.dir);

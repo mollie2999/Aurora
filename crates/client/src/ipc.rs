@@ -12,11 +12,12 @@
 #[path = "../../steamclient/src/protocol.rs"]
 pub mod protocol;
 
-use model::AppId;
+use model::{AppId, SteamId};
 use net::Connection;
 use protocol::{Achievement, GameEvent, Reply, Request, Stat, Stats};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 /// A game's request, for the online loop to answer through `reply`.
@@ -34,11 +35,98 @@ pub struct Server {
     task: Option<tokio::task::AbortHandle>,
 }
 
-/// One running launch: its game and the events waiting for its next Poll.
+/// One running launch: its game and the events that wait for a Poll. A launch
+/// can be several processes that poll on their own (Satisfactory's launcher
+/// stays open beside the game). With one queue for all of them the launcher
+/// took what the game waited for, so each process gets every event.
 struct Slot {
     app_id: AppId,
-    events: std::collections::VecDeque<GameEvent>,
+    /// Only the overlay uses the token: the game runs without our steamclient
+    /// and never polls.
+    overlay_only: bool,
+    /// The latest events, for a process that starts to poll later.
+    recent: VecDeque<(Instant, GameEvent)>,
+    procs: HashMap<u32, Proc>,
+    /// When every process last polled. It stays here once the process has left
+    /// `procs`: one that was only stuck on a long load gets what it missed, and
+    /// nothing twice.
+    polled: HashMap<u32, Instant>,
+}
+
+/// One process of a launch.
+struct Proc {
+    events: VecDeque<GameEvent>,
     notify: Arc<tokio::sync::Notify>,
+    last_poll: Instant,
+}
+
+/// Most events kept in a queue.
+const QUEUE_CAP: usize = 4096;
+/// What a process that starts to poll gets of the past.
+const RECENT: Duration = Duration::from_secs(60);
+/// A process that hasn't polled for this long is gone (a poll waits 20 s).
+const GONE: Duration = Duration::from_secs(90);
+/// How long events are kept: longer than `GONE`, for a process that comes back.
+const KEEP: Duration = Duration::from_secs(150);
+
+impl Slot {
+    fn new(app_id: AppId, overlay_only: bool) -> Self {
+        Slot { app_id, overlay_only, recent: Default::default(), procs: HashMap::new(), polled: HashMap::new() }
+    }
+
+    fn push(&mut self, event: GameEvent) {
+        self.push_at(event, Instant::now());
+    }
+
+    fn push_at(&mut self, event: GameEvent, now: Instant) {
+        self.procs.retain(|_, p| now.saturating_duration_since(p.last_poll) < GONE);
+        // A change says all there is to say about the friend, so only the last
+        // one is kept. A game that polls late would find nothing else here. And
+        // for the subscriptions the game asks for the whole list each time.
+        let outdated = |old: &GameEvent| match (old, &event) {
+            (GameEvent::FriendChanged(old), GameEvent::FriendChanged(new)) => old.steam_id == new.steam_id,
+            (GameEvent::SubscriptionsChanged, GameEvent::SubscriptionsChanged) => true,
+            _ => false,
+        };
+        self.recent.retain(|(_, e)| !outdated(e));
+        for p in self.procs.values_mut() {
+            p.events.retain(|e| !outdated(e));
+            if p.events.len() < QUEUE_CAP {
+                p.events.push_back(event.clone());
+            }
+            p.notify.notify_one();
+        }
+        // Until the first poll everything waits, however long the game takes to start.
+        if !self.polled.is_empty() {
+            self.recent.retain(|(t, _)| now.saturating_duration_since(*t) < KEEP);
+        }
+        if self.recent.len() < QUEUE_CAP {
+            self.recent.push_back((now, event));
+        }
+    }
+
+    /// The queue of a process that polls now.
+    fn proc_at(&mut self, pid: u32, now: Instant) -> &mut Proc {
+        let (recent, last, first) = (&self.recent, self.polled.get(&pid).copied(), self.polled.is_empty());
+        // Whoever polled since then has the join. A game that restarts must not
+        // be sent to the same place again.
+        let taken = |t: &Instant, e: &GameEvent| matches!(e, GameEvent::JoinRequested { .. } | GameEvent::ServerRequested { .. }) && self.polled.values().any(|p| p >= t);
+        let p = self.procs.entry(pid).or_insert_with(|| Proc {
+            events: recent
+                .iter()
+                .filter(|(t, e)| match last {
+                    Some(last) => *t > last,
+                    None => (first || now.saturating_duration_since(*t) < RECENT) && !taken(t, e),
+                })
+                .map(|(_, e)| e.clone())
+                .collect(),
+            notify: Arc::default(),
+            last_poll: now,
+        });
+        p.last_poll = now;
+        self.polled.insert(pid, now);
+        p
+    }
 }
 
 type Tokens = Arc<Mutex<HashMap<String, Slot>>>;
@@ -144,8 +232,17 @@ impl Server {
 
     /// A new token for a game about to start.
     pub fn register(&self, app_id: AppId) -> String {
+        self.add(Slot::new(app_id, false))
+    }
+
+    /// A token for the overlay of a game that runs without our steamclient.
+    pub fn register_overlay(&self, app_id: AppId) -> String {
+        self.add(Slot::new(app_id, true))
+    }
+
+    fn add(&self, slot: Slot) -> String {
         let token = random_hex();
-        self.tokens.lock().unwrap().insert(token.clone(), Slot { app_id, events: Default::default(), notify: Arc::default() });
+        self.tokens.lock().unwrap().insert(token.clone(), slot);
         token
     }
 
@@ -157,30 +254,38 @@ impl Server {
 
     /// Queue an event for every running copy of `app_id`.
     pub fn push(&self, app_id: AppId, event: GameEvent) {
-        for slot in self.tokens.lock().unwrap().values_mut().filter(|s| s.app_id == app_id) {
-            if slot.events.len() < 4096 {
-                slot.events.push_back(event.clone());
+        self.pusher()(app_id, event);
+    }
+
+    /// [`Server::push`] for a task that goes on by itself.
+    pub fn pusher(&self) -> impl Fn(AppId, GameEvent) + Send + use<> {
+        let tokens = self.tokens.clone();
+        move |app_id, event| {
+            for slot in tokens.lock().unwrap().values_mut().filter(|s| s.app_id == app_id && !s.overlay_only) {
+                slot.push(event.clone());
             }
-            slot.notify.notify_one();
         }
     }
 
     /// Queue an event for one launch only.
     pub fn push_to(&self, token: &str, event: GameEvent) {
         if let Some(slot) = self.tokens.lock().unwrap().get_mut(token) {
-            if slot.events.len() < 4096 {
-                slot.events.push_back(event);
-            }
-            slot.notify.notify_one();
+            slot.push(event);
         }
     }
 
-    /// Games running right now (for routing Steam's pushes).
+    /// The running games that use our steamclient: those an event can reach.
     pub fn running_apps(&self) -> Vec<AppId> {
-        let mut apps: Vec<AppId> = self.tokens.lock().unwrap().values().map(|s| s.app_id).collect();
+        let mut apps: Vec<AppId> = self.tokens.lock().unwrap().values().filter(|s| !s.overlay_only).map(|s| s.app_id).collect();
         apps.sort_unstable();
         apps.dedup();
         apps
+    }
+
+    /// The events that wait for a game that hasn't polled yet.
+    #[cfg(test)]
+    pub fn waiting(&self, token: &str) -> Vec<GameEvent> {
+        self.tokens.lock().unwrap()[token].recent.iter().map(|(_, e)| e.clone()).collect()
     }
 
     pub fn forget(&self, token: &str) {
@@ -255,7 +360,6 @@ async fn serve_one<S>(pipe: S, tokens: Tokens, tx: mpsc::UnboundedSender<Call>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let (r, mut w) = tokio::io::split(pipe);
     let mut line = String::new();
@@ -266,7 +370,11 @@ where
             let app_id = tokens.lock().unwrap().get(&env.token).map(|s| s.app_id);
             match app_id {
                 None => Reply::Err { message: "unknown launch".into() },
-                Some(_) if matches!(env.req, Request::Poll) => Reply::Events { events: poll(&tokens, &env.token).await },
+                Some(_) if matches!(env.req, Request::Poll) => tokio::select! {
+                    events = poll(&tokens, &env.token, env.pid) => Reply::Events { events },
+                    // The process is gone. What comes now is for the next one.
+                    _ = reader.read_u8() => return,
+                },
                 Some(app_id) => {
                     let (rtx, rrx) = oneshot::channel();
                     // Workshop downloads can take long (big levels); the rest answer quickly.
@@ -288,17 +396,18 @@ where
     }
 }
 
-/// Hand over queued events, waiting up to 20 s for the first one.
-async fn poll(tokens: &Tokens, token: &str) -> Vec<GameEvent> {
+/// Hand over the events of this process, waiting up to 20 s for the first one.
+async fn poll(tokens: &Tokens, token: &str, pid: u32) -> Vec<GameEvent> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let notify = {
             let mut t = tokens.lock().unwrap();
             let Some(slot) = t.get_mut(token) else { return Vec::new() };
-            if !slot.events.is_empty() {
-                return slot.events.drain(..).collect();
+            let p = slot.proc_at(pid, Instant::now());
+            if !p.events.is_empty() {
+                return p.events.drain(..).collect();
             }
-            slot.notify.clone()
+            p.notify.clone()
         };
         if tokio::time::timeout_at(deadline, notify.notified()).await.is_err() {
             return Vec::new();
@@ -515,10 +624,27 @@ pub async fn store_stats(conn: &Connection, app_id: AppId, me: u64, stats: &[(u3
     }
 }
 
+/// Build the CM header and payload for `ClientRichPresenceUpload`.
+///
+/// Steam's CM routes rich presence updates using `routing_appid` in the
+/// protobuf header and pushes immediate updates to `steamid_broadcast`.
+fn build_rich_presence_upload(
+    app_id: AppId,
+    pairs: &[(String, String)],
+    broadcast: &[SteamId],
+) -> (proto::CMsgProtoBufHeader, proto::CMsgClientRichPresenceUpload) {
+    let header = proto::CMsgProtoBufHeader { routing_appid: Some(app_id), ..Default::default() };
+    let body = proto::CMsgClientRichPresenceUpload {
+        rich_presence_kv: Some(rich_presence_kv(pairs)),
+        steamid_broadcast: broadcast.to_vec(),
+    };
+    (header, body)
+}
+
 /// Send the game's rich presence (shown to friends: "In a match", …).
-pub fn rich_presence(conn: &Connection, pairs: &[(String, String)]) {
-    let msg = proto::CMsgClientRichPresenceUpload { rich_presence_kv: Some(rich_presence_kv(pairs)), steamid_broadcast: vec![] };
-    let _ = conn.send(EMSG_RICH_PRESENCE_UPLOAD, &msg);
+pub fn rich_presence(conn: &Connection, app_id: AppId, pairs: &[(String, String)], broadcast: &[SteamId]) {
+    let (header, msg) = build_rich_presence_upload(app_id, pairs, broadcast);
+    let _ = conn.send_with(EMSG_RICH_PRESENCE_UPLOAD, header, &msg);
 }
 
 /// Binary KeyValues `"RP" { key value … }`.
@@ -1432,6 +1558,31 @@ mod tests {
     }
 
     #[test]
+    fn rich_presence_upload_sets_routing_appid_and_broadcast() {
+        let pairs = vec![
+            ("steam_display".into(), "#Status_InMatch".into()),
+            ("status".into(), "In a match".into()),
+            ("connect".into(), "+connect_lobby 12345".into()),
+        ];
+        let friends = [76561198000000001u64, 76561198000000002u64];
+        let (header, body) = build_rich_presence_upload(730, &pairs, &friends);
+        assert_eq!(header.routing_appid, Some(730));
+        assert_eq!(body.steamid_broadcast, friends);
+        let parsed = vdf::binary::parse(body.rich_presence_kv()).unwrap();
+        let rp = parsed.obj("RP").expect("RP root object");
+        assert_eq!(rp.str("steam_display"), Some("#Status_InMatch"));
+        assert_eq!(rp.str("status"), Some("In a match"));
+        assert_eq!(rp.str("connect"), Some("+connect_lobby 12345"));
+
+        // Clearing rich presence still routes to the app with an empty RP object.
+        let (clear_hdr, clear_body) = build_rich_presence_upload(730, &[], &friends);
+        assert_eq!(clear_hdr.routing_appid, Some(730));
+        assert_eq!(clear_body.steamid_broadcast, friends);
+        let cleared = vdf::binary::parse(clear_body.rich_presence_kv()).unwrap();
+        assert!(cleared.obj("RP").is_some());
+    }
+
+    #[test]
     fn session_ticket_layout() {
         let token = [7u8; 20];
         let t = session_ticket(&token, 0x0100007f, 5, 1, &[9u8; 10]);
@@ -1471,6 +1622,138 @@ mod tests {
         assert!(matches!(back.req, Request::AchievementsUnlocked { unlocks } if unlocks[0].title == "First win"));
     }
 
+    fn signal(from: u64) -> GameEvent {
+        GameEvent::Signal { from, data: Vec::new() }
+    }
+
+    #[test]
+    fn every_process_of_a_launch_gets_the_events() {
+        let t0 = Instant::now();
+        let mut slot = Slot::new(526870, false);
+        // The launcher polls first, the game itself later: both see the lobby data.
+        slot.proc_at(100, t0);
+        slot.push_at(signal(1), t0);
+        assert_eq!(slot.proc_at(200, t0).events.len(), 1, "a process that starts later gets the last minute's events");
+        slot.push_at(signal(2), t0);
+        assert_eq!(slot.proc_at(100, t0).events.drain(..).count(), 2);
+        assert_eq!(slot.proc_at(200, t0).events.drain(..).count(), 2);
+        // A process that stopped polling is dropped.
+        slot.proc_at(200, t0 + GONE);
+        slot.push_at(signal(3), t0 + GONE);
+        assert!(!slot.procs.contains_key(&100) && slot.procs.contains_key(&200));
+    }
+
+    #[test]
+    fn a_stuck_process_gets_no_event_twice() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut slot = Slot::new(526870, false);
+        slot.proc_at(100, t0);
+        slot.push_at(signal(1), t0 + s(1));
+        assert_eq!(slot.proc_at(100, t0 + s(2)).events.drain(..).count(), 1);
+        // A 95 s load: the process is dropped, then polls again.
+        slot.push_at(signal(2), t0 + s(96));
+        assert!(!slot.procs.contains_key(&100));
+        slot.push_at(signal(3), t0 + s(97));
+        let got: Vec<_> = slot.proc_at(100, t0 + s(97)).events.drain(..).collect();
+        assert_eq!(got.len(), 2, "what came since its last poll, not the first event again");
+        // Stuck for 100 s: an invite sent 80 s before it polls again isn't lost.
+        slot.push_at(signal(4), t0 + s(117));
+        slot.push_at(signal(5), t0 + s(190));
+        assert!(!slot.procs.contains_key(&100));
+        assert_eq!(slot.proc_at(100, t0 + s(197)).events.len(), 2);
+        // A new process still gets only the last minute.
+        assert_eq!(slot.proc_at(300, t0 + s(197)).events.len(), 1);
+    }
+
+    fn join() -> GameEvent {
+        GameEvent::JoinRequested { lobby: 5, friend: 9, connect: "+connect_lobby 5".into() }
+    }
+
+    #[test]
+    fn a_join_is_for_one_process() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut slot = Slot::new(526870, false);
+        let joins = |slot: &mut Slot, pid, t| slot.proc_at(pid, t).events.drain(..).filter(|e| matches!(e, GameEvent::JoinRequested { .. })).count();
+        assert_eq!(joins(&mut slot, 1, t0), 0);
+        slot.push_at(join(), t0 + s(5));
+        // The launcher ended without a poll since then: the join waits for the game.
+        assert_eq!(joins(&mut slot, 2, t0 + s(20)), 1);
+        // The game restarts itself.
+        assert_eq!(joins(&mut slot, 3, t0 + s(40)), 0, "the join was taken");
+        // One for processes that all poll goes to each: only the game itself listens.
+        slot.push_at(join(), t0 + s(41));
+        assert_eq!((joins(&mut slot, 2, t0 + s(42)), joins(&mut slot, 3, t0 + s(42))), (1, 1));
+    }
+
+    #[test]
+    fn a_late_game_gets_the_last_word_about_each_friend() {
+        let t0 = Instant::now();
+        let changed = |steam_id, lobby| GameEvent::FriendChanged(protocol::Friend { steam_id, lobby, ..Default::default() });
+        let mut slot = Slot::new(526870, false);
+        slot.push_at(changed(8, 1), t0);
+        for lobby in 0..2 * QUEUE_CAP as u64 {
+            slot.push_at(changed(9, lobby), t0);
+        }
+        slot.push_at(join(), t0);
+        slot.push_at(changed(9, 777), t0);
+        let seen = |slot: &mut Slot, t| {
+            let events = slot.proc_at(1, t).events.drain(..);
+            events.map(|e| match e { GameEvent::FriendChanged(f) => (f.steam_id, f.lobby), GameEvent::JoinRequested { lobby, .. } => (0, lobby), other => panic!("{other:?}") }).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(&mut slot, t0), [(8, 1), (0, 5), (9, 777)]);
+        // The same while the game is busy between two polls.
+        slot.push_at(changed(9, 1), t0);
+        slot.push_at(changed(9, 2), t0);
+        assert_eq!(seen(&mut slot, t0 + Duration::from_secs(1)), [(9, 2)]);
+        // A row of the load order that goes 30 places with the arrow keys is one change.
+        for _ in 0..30 {
+            slot.push_at(GameEvent::SubscriptionsChanged, t0);
+        }
+        assert_eq!(slot.proc_at(1, t0 + Duration::from_secs(1)).events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ended_takes_nothing() {
+        use tokio::io::AsyncWriteExt;
+        let (server, _rx) = Server::start();
+        let token = server.register(480);
+        let ask = serde_json::to_string(&protocol::Envelope { token: token.clone(), pid: 1, req: Request::Poll }).unwrap();
+        let (mut launcher, pipe) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(serve_one(pipe, server.tokens.clone(), mpsc::unbounded_channel().0));
+        launcher.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+        drop(launcher);
+        // A poll waits 20 s for an event.
+        tokio::time::timeout(Duration::from_secs(10), serving).await.expect("the poll ended with the process").unwrap();
+        server.push(480, join());
+        assert_eq!(poll(&server.tokens, &token, 2).await.len(), 1);
+    }
+
+    #[test]
+    fn events_wait_for_a_game_slow_to_start() {
+        let t0 = Instant::now();
+        let mut slot = Slot::new(526870, false);
+        slot.push_at(signal(1), t0);
+        slot.push_at(signal(2), t0 + Duration::from_secs(150));
+        // First poll 3 minutes after launch: nothing was dropped.
+        assert_eq!(slot.proc_at(100, t0 + Duration::from_secs(180)).events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn events_go_to_games_that_use_our_steamclient() {
+        let (server, _rx) = Server::start();
+        let (ours, overlay) = (server.register(480), server.register_overlay(620));
+        assert_eq!(server.running_apps(), [480]);
+        for app in [480, 620] {
+            server.push(app, signal(1));
+        }
+        assert_eq!((server.waiting(&ours).len(), server.waiting(&overlay).len()), (1, 0), "nobody would ever take them");
+        for pid in [1, 2] {
+            assert_eq!(poll(&server.tokens, &ours, pid).await.len(), 1, "process {pid}");
+        }
+    }
+
     #[test]
     fn push_to_caps_queue_at_4096() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1482,7 +1765,7 @@ mod tests {
         for _ in 0..5000 {
             server.push_to(&token, GameEvent::Signal { from: 1, data: Vec::new() });
         }
-        let queued = server.tokens.lock().unwrap().get(&token).unwrap().events.len();
+        let queued = server.tokens.lock().unwrap().get(&token).unwrap().recent.len();
         assert_eq!(queued, 4096, "push_to must cap queued events at 4096");
 
         let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

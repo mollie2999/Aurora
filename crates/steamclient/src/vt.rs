@@ -214,6 +214,9 @@ fn versioned(version: &str, kind: &str, method: &'static str) -> &'static str {
     match (kind, method) {
         // int32* outputs until 013, uint64* from 014 on.
         ("ISteamRemoteStorage", "GetQuota") if num < 14 => "GetQuota32",
+        // From 021 on the game can also ask for items that are turned off.
+        ("ISteamUGC", "GetNumSubscribedItems") if num >= 21 => "GetNumSubscribedItems021",
+        ("ISteamUGC", "GetSubscribedItems") if num >= 21 => "GetSubscribedItems021",
         _ => method,
     }
 }
@@ -384,6 +387,19 @@ mod tests {
     }
 
     #[test]
+    fn first_controller_interface_is_not_a_later_one() {
+        // Its Init takes a path, that of SteamController005 takes nothing: the
+        // wrong table breaks a 32-bit game's stack. Order and sizes are those
+        // of the wrappers in Proton's 32-bit lsteamclient.dll.
+        let (kind, m) = layout32("STEAMCONTROLLER_INTERFACE_VERSION").unwrap();
+        assert_eq!(kind, "ISteamController");
+        assert_eq!(m, [("Init", 4), ("Shutdown", 0), ("RunFrame", 0), ("GetControllerState", 8), ("TriggerHapticPulse", 12), ("SetOverrideMode", 4)]);
+        assert_eq!(layout("STEAMCONTROLLER_INTERFACE_VERSION").unwrap().1, m.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        // No implementation behind it: the stub's false means "no controller".
+        assert!(crate::ifaces::imp(kind, "GetControllerState").is_none());
+    }
+
+    #[test]
     fn old_versions_have_their_own_layout() {
         // 64-bit games on old SDKs get their exact version, not a neighbour's.
         assert_eq!(layout("SteamUser019").unwrap().1.len(), 29);
@@ -398,6 +414,21 @@ mod tests {
                 assert_eq!(names.to_vec(), m32.iter().map(|(n, _)| *n).collect::<Vec<_>>(), "{v}");
             }
         }
+    }
+
+    #[test]
+    fn only_the_newest_workshop_interface_asks_for_items_that_are_off() {
+        // Before 021 the slot has no third argument: what is there is not to be read.
+        for version in ["STEAMUGC_INTERFACE_VERSION003", "STEAMUGC_INTERFACE_VERSION018", "STEAMUGC_INTERFACE_VERSION020"] {
+            assert_eq!(versioned(version, "ISteamUGC", "GetSubscribedItems"), "GetSubscribedItems");
+            assert!(!layout(version).unwrap().1.contains(&"SetItemsDisabledLocally"));
+        }
+        let version = "STEAMUGC_INTERFACE_VERSION021";
+        for (method, bytes) in [("GetNumSubscribedItems", 4), ("GetSubscribedItems", 12), ("SetItemsDisabledLocally", 12), ("SetSubscriptionsLoadOrder", 8)] {
+            assert!(layout32(version).unwrap().1.contains(&(method, bytes)));
+            assert!(crate::ifaces::imp("ISteamUGC", versioned(version, "ISteamUGC", method)).is_some(), "{method}");
+        }
+        assert_ne!(versioned(version, "ISteamUGC", "GetSubscribedItems"), "GetSubscribedItems");
     }
 
     #[test]

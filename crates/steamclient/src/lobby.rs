@@ -72,6 +72,7 @@ const LOBBY_CHAT_MSG: i32 = 507;
 const LOBBY_GAME_CREATED: i32 = 509;
 const LOBBY_MATCH_LIST: i32 = 510;
 const LOBBY_CREATED: i32 = 513;
+const GAME_SERVER_CHANGE_REQUESTED: i32 = 332;
 const GAME_LOBBY_JOIN_REQUESTED: i32 = 333;
 const GAME_RICH_PRESENCE_JOIN_REQUESTED: i32 = 337;
 
@@ -633,6 +634,13 @@ pub fn start_events() {
     });
 }
 
+/// GameServerChangeRequested_t: server[64], password[64].
+fn server_change(server: &str, password: &str) -> Vec<u8> {
+    let mut b = Bytes::new(128);
+    b.str(0, 64, server).str(64, 64, password);
+    b.0
+}
+
 fn apply(e: GameEvent) {
     match e {
         GameEvent::LobbyData(new) => {
@@ -714,6 +722,8 @@ fn apply(e: GameEvent) {
         }
         GameEvent::Signal { from, data } => crate::p2p::signal(from, &data),
         GameEvent::Rendezvous { from, data } => crate::sns::rendezvous(from, &data),
+        GameEvent::FriendChanged(friend) => crate::ifaces::friend_changed(friend),
+        GameEvent::SubscriptionsChanged => crate::ugc::subscriptions_changed(),
         GameEvent::JoinRequested { lobby, friend, connect } => {
             crate::log!("join requested: lobby {lobby}, connect {connect:?}");
             if lobby != 0 {
@@ -728,6 +738,10 @@ fn apply(e: GameEvent) {
                 lock().post(GAME_RICH_PRESENCE_JOIN_REQUESTED, b.0);
             }
         }
+        GameEvent::ServerRequested { server, password } => {
+            crate::log!("server requested: {server}");
+            lock().post(GAME_SERVER_CHANGE_REQUESTED, server_change(&server, &password));
+        }
     }
 }
 
@@ -740,6 +754,10 @@ mod tests {
         assert_eq!(data_update(1, 2, true).len(), 24);
         assert_eq!(chat_update(1, 2, 1).len(), 32);
         assert_eq!(enter(1, 1)[16], 1);
+        // As in isteamfriends.h: two texts of 64 bytes, each with its zero.
+        let server = server_change("10.0.0.1:27015", "pw");
+        assert_eq!((server.len(), &server[..15], &server[64..67]), (128, &b"10.0.0.1:27015\0"[..], &b"pw\0"[..]));
+        assert_eq!((GAME_SERVER_CHANGE_REQUESTED, GAME_LOBBY_JOIN_REQUESTED, GAME_RICH_PRESENCE_JOIN_REQUESTED), (300 + 32, 300 + 33, 300 + 37));
     }
 
     #[test]

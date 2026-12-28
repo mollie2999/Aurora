@@ -116,6 +116,15 @@ impl Directory {
         read_file(&self.path.join(name))
     }
 
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty())?)
+        }
+        #[cfg(not(unix))]
+        fs::remove_file(self.path.join(name))
+    }
+
     pub fn commit(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("controller layout exceeds 4 MiB"));

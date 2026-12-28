@@ -5,12 +5,15 @@
 //! signed-in web session).
 
 use crate::market::Web;
-use model::{AppId, AppReview, AppReviews, ReviewFilter, ReviewKind, ReviewOrder, ReviewWindow, UserReview};
+use model::{AppId, AppReview, AppReviews, ReviewFilter, ReviewKind, ReviewOrder, ReviewVote, ReviewWindow, UserReview};
+use net::Connection;
+use proto::webui::{CUserReviewsGetFriendsRecommendedAppRequest, CUserReviewsGetFriendsRecommendedAppResponse};
 use serde_json::Value;
 
 const STORE: &str = "https://store.steampowered.com";
 const API: &str = "https://api.steampowered.com";
 const COMMUNITY: &str = "https://steamcommunity.com";
+const BASE_ID: u64 = 76561197960265728;
 
 /// Build the `input_json` query payload for `IUserReviewsService/GetAppReviews/v1/`.
 pub fn request_input(app_id: AppId, language: &str, cursor: &str, filter: ReviewFilter) -> Value {
@@ -189,6 +192,46 @@ pub async fn delete(web: &Web, app_id: AppId) -> Result<(), String> {
     if resp.status().is_success() { Ok(()) } else { Err(format!("Steam said {}", resp.status())) }
 }
 
+/// Your friends' reviews of a game, those that recommend it first.
+pub async fn friends(conn: &Connection, app_id: AppId) -> Result<Vec<AppReview>, String> {
+    let r: CUserReviewsGetFriendsRecommendedAppResponse =
+        conn.call("UserReviews.GetFriendsRecommendedApp#1", &CUserReviewsGetFriendsRecommendedAppRequest { appid: Some(app_id) }).await.map_err(|e| e.to_string())?;
+    let writers = r.accountids_recommended.iter().chain(&r.accountids_not_recommended).map(|id| BASE_ID + u64::from(*id)).collect();
+    let mut reviews = crate::game_page::reviews(conn, app_id, writers).await?;
+    reviews.retain(|r| r.id != "0");
+    reviews.sort_by_key(|r| !r.recommended);
+    Ok(reviews)
+}
+
+/// Vote on somebody's review, as the buttons under it on Steam's pages do.
+pub async fn vote(web: &Web, review: u64, vote: ReviewVote) -> Result<(), String> {
+    let (action, mut form) = ballot(vote);
+    form.push(("sessionid", web.session_id.as_str()));
+    let resp = web.http.post(format!("{COMMUNITY}/userreviews/{action}/{review}")).form(&form).send().await.map_err(|e| e.to_string())?;
+    voted(&resp.json().await.map_err(|_| "Steam didn't take the vote")?)
+}
+
+/// The part of the address and the fields that stand for a vote. Tag 1 is "funny".
+fn ballot(vote: ReviewVote) -> (&'static str, Vec<(&'static str, &'static str)>) {
+    let word = |yes| if yes { "true" } else { "false" };
+    match vote {
+        ReviewVote::Helpful | ReviewVote::NotHelpful => ("rate", vec![("rateup", word(vote == ReviewVote::Helpful))]),
+        ReviewVote::Funny(on) => ("votetag", vec![("tagid", "1"), ("rateup", word(on))]),
+    }
+}
+
+/// What Steam says to a vote, in the words of its own pages.
+fn voted(v: &Value) -> Result<(), String> {
+    Err(match v["success"].as_i64() {
+        Some(1) => return Ok(()),
+        Some(21) => "You must be logged in to perform that action.",
+        Some(15) => "Your account does not have sufficient privileges to perform this action.",
+        Some(24) => "Steam doesn't allow this for your account. Steam Support can tell you why.",
+        _ => "Steam didn't take the vote",
+    }
+    .into())
+}
+
 /// `{"success":true}` or Steam's reason.
 fn check(v: &Value) -> Result<(), String> {
     if v["success"].as_bool() == Some(true) || v["success"].as_i64() == Some(1) {
@@ -233,6 +276,52 @@ mod tests {
         let next = rt.block_on(super::load(1145360, "english", first.cursor.as_deref().unwrap())).unwrap();
         assert_eq!(next.items.len(), 20);
         assert!(next.items.iter().all(|r| !first.items.iter().any(|f| f.id == r.id)), "second page repeats the first");
+    }
+
+    #[tokio::test]
+    async fn friends_who_recommend_a_game_come_first() {
+        use proto::{Message, webui::*};
+        let review = |id: u64, friend: u64, recommended| RecommendationDetails { recommendationid: Some(id), steamid: Some(super::BASE_ID + friend), voted_up: Some(recommended), ..Default::default() };
+        let (conn, _) = crate::game_page::tests::steam(move |method| {
+            let body = match method {
+                "UserReviews.GetFriendsRecommendedApp#1" => CUserReviewsGetFriendsRecommendedAppResponse { accountids_recommended: vec![7, 8], accountids_not_recommended: vec![5] }.encode_to_vec(),
+                // Steam's own order, and one who has taken the review back.
+                "UserReviews.GetIndividualRecommendations#1" => CUserReviewsGetIndividualRecommendationsResponse { recommendations: vec![review(50, 5, false), review(80, 8, true), review(0, 7, true)] }.encode_to_vec(),
+                other => panic!("{other}"),
+            };
+            (1, body)
+        });
+        let reviews = super::friends(&conn, 570).await.unwrap();
+        assert_eq!(reviews.iter().map(|r| (r.id.as_str(), r.author - super::BASE_ID, r.recommended)).collect::<Vec<_>>(), [("80", 8, true), ("50", 5, false)]);
+
+        // Without such friends there is nothing more to ask.
+        let (conn, _) = crate::game_page::tests::steam(|method| {
+            assert!(method.contains("GetFriendsRecommendedApp"));
+            (1, Vec::new())
+        });
+        assert_eq!(super::friends(&conn, 570).await, Ok(Vec::new()));
+        let (conn, _) = crate::game_page::tests::steam(|_| (15, Vec::new()));
+        assert!(super::friends(&conn, 570).await.is_err());
+    }
+
+    #[test]
+    fn a_vote_is_what_steams_buttons_send() {
+        use model::ReviewVote::*;
+        assert_eq!(super::ballot(Helpful), ("rate", vec![("rateup", "true")]));
+        assert_eq!(super::ballot(NotHelpful), ("rate", vec![("rateup", "false")]));
+        assert_eq!(super::ballot(Funny(true)), ("votetag", vec![("tagid", "1"), ("rateup", "true")]));
+        assert_eq!(super::ballot(Funny(false)), ("votetag", vec![("tagid", "1"), ("rateup", "false")]));
+    }
+
+    #[test]
+    fn a_refused_vote_says_why() {
+        let answer = |v| super::voted(&v);
+        assert_eq!(answer(serde_json::json!({"success": 1})), Ok(()));
+        assert!(answer(serde_json::json!({"success": 21})).unwrap_err().contains("logged in"));
+        assert!(answer(serde_json::json!({"success": 24})).unwrap_err().contains("doesn't allow"));
+        for other in [serde_json::json!({"success": 2}), serde_json::json!({"success": true}), serde_json::json!(null)] {
+            assert_eq!(answer(other), Err("Steam didn't take the vote".into()));
+        }
     }
 
     #[test]

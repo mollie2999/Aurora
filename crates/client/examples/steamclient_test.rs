@@ -52,12 +52,11 @@ fn main() {
             Event::GameStarted { app_id } => println!("game {app_id} running"),
             Event::CloudReport { report, held_launch } => {
                 println!("cloud: {report:?}");
-                let names: Vec<String> = report.conflicts.iter().map(|c| c.name.clone()).collect();
                 match (held_launch, std::env::var("STEAMINRUST_TEST_CLOUD").as_deref()) {
                     (Some(args), Ok(side @ ("local" | "cloud"))) => {
-                        println!("settling {} conflict(s): keeping the {side} copy", names.len());
-                        let (keep_local, keep_cloud) = if side == "local" { (names, vec![]) } else { (vec![], names) };
-                        c.send(Command::CloudSync { app_id, install_dir: dir.clone(), mode: client::cloud::Mode::Sync, keep_local, keep_cloud, then_launch: Some(args) });
+                        println!("settling {} conflict(s): keeping the {side} copy", report.conflicts.len());
+                        let keep = Some(if side == "local" { client::cloud::Keep::Here(report.change) } else { client::cloud::Keep::Cloud });
+                        c.send(Command::CloudSync { app_id, install_dir: dir.clone(), mode: client::cloud::Mode::Sync, keep, then_launch: Some(args) });
                     }
                     (Some(_), _) => println!("launch held by a cloud conflict (set STEAMINRUST_TEST_CLOUD=local or cloud)"),
                     _ => {}

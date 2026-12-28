@@ -18,7 +18,7 @@ pub struct ConnectionError {
 }
 
 /// Pages that only work with a connection to Steam.
-const NEEDS_STEAM: &[&str] = &["store", "community", "community_home", "profile", "inventory", "workshop", "support"];
+const NEEDS_STEAM: &[&str] = &["store", "community", "community_home", "profile", "inventory", "workshop", "support", crate::steam::web_page::PAGE];
 
 fn needs_steam(page: &str) -> bool {
     NEEDS_STEAM.contains(&page) || crate::builtin::hub::PAGES.contains(&page)
@@ -127,14 +127,25 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
         }
     });
     if retry || offline {
-        app.login.connection_error = None;
-        app.login.signing_in = Some(err.account.clone());
-        app.client.send(if offline { Command::StartOffline { account: err.account.clone() } } else { Command::LoginSaved { account: err.account.clone() } });
+        try_again(app, &err.account, offline);
     }
     if cancel {
-        app.login.connection_error = None;
-        app.state.last_error = None;
+        give_up(app);
     }
+}
+
+/// Sign in once more after a connection error, or start offline.
+pub(crate) fn try_again(app: &mut SteamApp, account: &str, offline: bool) {
+    let account = account.to_owned();
+    app.login.connection_error = None;
+    app.login.signing_in = Some(account.clone());
+    app.client.send(if offline { Command::StartOffline { account } } else { Command::LoginSaved { account } });
+}
+
+/// Back from a connection error to the accounts.
+pub(crate) fn give_up(app: &mut SteamApp) {
+    app.login.connection_error = None;
+    app.state.last_error = None;
 }
 
 /// "Offline" / "Reconnecting…" in the top bar (nothing while online).
@@ -190,11 +201,12 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
 /// A page that needs Steam, while offline: "You're offline" instead.
 /// Returns true when it drew the page.
 pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
-    if app.state.online() || !needs_steam(page) {
+    let reconnecting = matches!(app.state.link, Link::Reconnecting { .. });
+    // A page of the website has a connection of its own, which may still work.
+    if app.state.online() || !needs_steam(page) || reconnecting && page == crate::steam::web_page::PAGE {
         return false;
     }
     let t = app.prefs.theme.clone();
-    let reconnecting = matches!(app.state.link, Link::Reconnecting { .. });
     ui.vertical_centered(|ui| {
         ui.add_space(110.0);
         ui.label(w::text(icons::PLUGS, 52.0, t.text_faint));
@@ -253,22 +265,30 @@ pub fn status_note(app: &SteamApp, ui: &mut Ui, t: &Theme) {
     }
 }
 
+/// Minutes played offline in Aurora that Steam doesn't have yet, and what to
+/// say about time played offline, if there is some.
+pub fn offline_play(state: &client::State, app_id: model::AppId) -> (u64, Option<String>) {
+    let (total, not_sent) = state.offline_playtime.get(&app_id).copied().unwrap_or((0, 0));
+    let tip = (total >= 60).then(|| {
+        if not_sent >= 60 {
+            t!("Includes {time} played offline that Steam doesn't have yet. It's sent to your Steam profile when you're back online.", time = ui::playtime(not_sent / 60))
+        } else {
+            t!("{time} of it was played offline and has been sent to Steam.", time = ui::playtime(total / 60))
+        }
+    });
+    (not_sent / 60, tip)
+}
+
 /// Play time on a game's page, with time played offline in Aurora
 /// that Steam doesn't have yet.
 pub fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId, steam_minutes: Option<u64>) {
-    let (offline_total, not_sent) = state.offline_playtime.get(&app_id).copied().unwrap_or((0, 0));
-    let extra = not_sent / 60;
+    let (extra, tip) = offline_play(state, app_id);
     let value = match (steam_minutes, extra) {
         (None, 0) => "—".to_string(),
         (m, extra) => ui::playtime(m.unwrap_or(0) + extra),
     };
     let r = ui.scope(|ui| w::stat(ui, t, t!("Play time"), &value)).response;
-    if offline_total >= 60 {
-        let tip = if not_sent >= 60 {
-            t!("Includes {time} played offline that Steam doesn't have yet. It's sent to your Steam profile when you're back online.", time = ui::playtime(not_sent / 60))
-        } else {
-            t!("{time} of it was played offline and has been sent to Steam.", time = ui::playtime(offline_total / 60))
-        };
+    if let Some(tip) = tip {
         r.on_hover_text(tip);
     }
 }

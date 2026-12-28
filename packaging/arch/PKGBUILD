@@ -15,8 +15,9 @@ license=('MIT')
 depends=('glibc' 'gcc-libs' 'dbus' 'openssl-3' 'systemd-libs' 'libglvnd' 'libxkbcommon' 'libxkbcommon-x11'
          'libx11' 'libxcursor' 'libxi' 'libxrandr' 'wayland')
 optdepends=('steam: Proton, and the windowless Steam host for Steam-DRM, native and anti-cheat games'
-            'ffmpeg: store trailers'
-            'libpulse: store trailer sound')
+            'ffmpeg: store trailers and game recordings'
+            'libpulse: sound of trailers and recordings'
+            'webkit2gtk-4.1: pages of the Steam website in a window of Aurora')
 provides=('aurora')
 # The package was called steamonrust-bin before the rename: pacman swaps it.
 conflicts=('aurora' 'steamonrust-bin' 'steamonrust')
@@ -66,5 +67,7 @@ Icon=aurora
 Terminal=false
 Categories=Game;
 StartupWMClass=SteamInRust
+StartupNotify=true
+SingleMainWindow=true
 DESKTOP
 }

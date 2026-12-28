@@ -3,7 +3,8 @@
 //! friend's achievements to compare with. Pictures are the games' own art.
 //!
 //! `--page=hub --arg=1145360`, `--page=guides --arg=1145360`,
-//! `--page=workshop_item --arg=1001` (item) or `--arg=2001` (guide),
+//! `--page=workshop_item --arg=1001` (item), `--arg=1010` (collection),
+//! `--arg=500` (screenshot) or `--arg=2001` (guide),
 //! `--page=discussions --arg=1145360`, `--page=thread --arg=` + [`THREAD`],
 //! `--page=achievements --arg=1145360/76561197960265828`.
 
@@ -16,6 +17,12 @@ pub const THREAD: &str = "https://steamcommunity.com/app/1145360/discussions/0/3
 const BASE: u64 = 76561197960265728;
 const HADES: u32 = 1145360;
 const STARDEW: u32 = 413150;
+
+/// What the account of the demo has to do with files: a few of each kind.
+pub fn marks(ids: &[u64]) -> Vec<(u64, client::hub::Mark)> {
+    let vote = |id: u64| if id % 7 == 0 { Some(true) } else if id % 13 == 0 { Some(false) } else { None };
+    ids.iter().map(|id| (*id, client::hub::Mark { subscribed: Some(id % 5 == 0), vote: vote(*id), reported: id % 23 == 0 })).collect()
+}
 
 fn entry(id: u64, app: u32, title: &str, pic: String, creator: u64, up: u32, down: u32, desc: &str, now: u64) -> FileEntry {
     FileEntry {
@@ -85,7 +92,7 @@ pub fn events() -> Vec<Event> {
             authors: "Ferris".into(),
             overview: "Everything a new player needs for the <b>first clear</b>, step by step. No spoilers past the first ending.".into(),
             sections: vec![
-                Section { title: "Before you start".into(), html: "Take your time in the house between runs. Talk to everyone: conversations unlock upgrades.<br><br><div class=\"bb_h2\">What to buy first</div><ul class=\"bb_ul\"><li>The extra death defiance from the mirror</li><li>Cheaper healing in shops</li><li>More gold from rooms</li></ul>".into() },
+                Section { title: "Before you start".into(), html: "Take your time in the house between runs <img src=\"https://community.fastly.steamstatic.com/economy/emoticon/steamhappy\" alt=\":steamhappy:\" class=\"emoticon\">. Talk to everyone 😀: conversations unlock upgrades.<br><br><div class=\"bb_h2\">What to buy first</div><ul class=\"bb_ul\"><li>The extra death defiance from the mirror</li><li>Cheaper healing in shops</li><li>More gold from rooms</li></ul>".into() },
                 Section { title: "Picking a weapon".into(), html: format!("The starting sword is a fine choice. If a run feels slow, try the bow from a distance.<br><img src=\"{}\"><br><blockquote class=\"bb_blockquote\"><div class=\"bb_quoteauthor\">Originally posted by <b>Nova</b>:</div>Dash-strike builds are the easiest to learn.</blockquote>", art::hero(HADES)) },
                 Section { title: "Boss tips".into(), html: "Watch for the tell before each big attack and dash <i>through</i> it, not away. <span class=\"bb_spoiler\"><span>The last boss has a second phase.</span></span><br>More in the <a href=\"https://steamcommunity.com/app/1145360/discussions/0/3001/\" class=\"bb_link\">discussion thread</a>.".into() },
             ],
@@ -96,6 +103,7 @@ pub fn events() -> Vec<Event> {
     let mut item = entry(1001, STARDEW, "Cozy Farmhouse Interiors", art::hero(STARDEW), friend(0), 2_480, 61, "", now);
     item.tags = vec!["Furniture".into(), "Decor".into(), "Content Patcher".into()];
     item.views = 182_440;
+    item.awards = vec![(24, 7), (26, 1), (29, 3), (17, 31), (7, 12)];
     let required = vec![entry(1002, STARDEW, "Content Patcher", art::header(STARDEW), friend(2), 9_000, 40, "", now), entry(1003, STARDEW, "SMAPI Helpers", art::capsule(STARDEW), friend(3), 4_100, 22, "", now)];
     out.push(Event::Hub(Response::Item {
         file_id: 1001,
@@ -115,6 +123,31 @@ pub fn events() -> Vec<Event> {
             ..Default::default()
         }),
     }));
+
+    // A collection of them, a screenshot, and what people wrote under both.
+    let titles = ["Cozy Farmhouse Interiors", "Content Patcher", "SMAPI Helpers", "Riverside Greenhouse", "Autumn Market Stalls", "Lantern Festival"];
+    let collected = titles.iter().enumerate().map(|(i, title)| entry(1001 + i as u64, STARDEW, title, [art::hero, art::header, art::capsule][i % 3](STARDEW), friend(i as u64), 900 - 140 * i as u32, 12, "New furniture and a few quiet corners for the farm, with settings for each season.", now)).collect();
+    let mut set = entry(1010, STARDEW, "A Calmer Farm: Complete Collection", art::capsule(STARDEW), friend(0), 312, 9, "", now);
+    set.tags = vec!["Decor".into()];
+    set.awards = vec![(24, 2)];
+    out.push(Event::Hub(Response::Item {
+        file_id: 1010,
+        result: Ok(Item {
+            entry: set,
+            app_name: "Stardew Valley".into(),
+            description: "[h1]Six mods for a quiet evening[/h1]\nThey work together and on every farm map.\n\n[h2]Before you start[/h2]\n[list]\n[*][b]Content Patcher[/b]: the others need it.\n[*]Start the game once after you subscribe.\n[/list]".into(),
+            required: collected,
+            file_type: client::hub::COLLECTION,
+            ..Default::default()
+        }),
+    }));
+    let mut shot = entry(500, HADES, "Boss down on the first try", art::hero(HADES), friend(0), 300, 4, "", now);
+    shot.size = 294_912;
+    out.push(Event::Hub(Response::Item { file_id: 500, result: Ok(Item { entry: shot, app_name: "Hades".into(), file_type: 5, ..Default::default() }) }));
+    for (file_id, words) in [(1001, ["Works on the beach farm too, thank you!", "Which rug is the one from the second picture?", "Subscribed. The winter wallpapers are lovely."]), (1010, ["Nice picks.", "Is the greenhouse one still updated?", "It is, since last week."]), (2001, ["The part about the mirror helped a lot.", "Is this still right after the patch?", "Yes, I looked yesterday."]), (500, ["First try? Respect.", "What build was that?", "Bow, and a lot of luck."])] {
+        let items = words.iter().enumerate().map(|(i, text)| model::Comment { author: friend(i as u64 + 1), name: ["Nova", "Pixel", "Ferris"][i].into(), time: now - 5_400 * (i as u64 * 9 + 1), html: (*text).into(), ..Default::default() }).collect();
+        out.push(Event::Hub(Response::FileComments { file_id, result: Ok(model::Comments { items, total: 3 }) }));
+    }
 
     // Discussions.
     let forums = vec![
@@ -140,19 +173,22 @@ pub fn events() -> Vec<Event> {
         last_post: now - 600 * (i as u64 * 7 + 1),
         pinned: *pinned,
         locked: *locked,
+        answered: i == 3,
         preview: "Short preview of the first post…".into(),
         url: format!("https://steamcommunity.com/app/1145360/discussions/0/{}/", 3000 + i),
+        awards: if i == 4 { 3 } else { 0 },
     })
     .collect();
-    out.push(Event::Hub(Response::Topics { key: client::hub::topics_key(HADES, "", 1), result: Ok(TopicPage { forum: "General Discussions".into(), total: 247, page_size: 15, topics, forums }) }));
-    let post = |who: u64, name: &str, ago: u64, html: &str| Post { id: ago, author: friend(who), name: name.into(), avatar: None, time: now - ago, html: html.into() };
+    out.push(Event::Hub(Response::Topics { key: client::hub::topics_key(HADES, "", 1), result: Ok(TopicPage { game: "Hades".into(), forum: "General Discussions".into(), total: 247, page_size: 15, topics, forums, new_topic: Some(crate::demo::groups::form(Some(HADES), "https://steamcommunity.com/app/1145360/discussions/0/")) }) }));
+    let post = |who: u64, name: &str, ago: u64, html: &str| Post { id: ago, author: friend(who), name: name.into(), avatar: None, time: now - ago, html: html.into(), owns: true, raw: client::hub::strip_tags(html), ..Default::default() };
     out.push(Event::Hub(Response::Thread {
         key: client::hub::thread_key(THREAD, 1),
         result: Ok(Thread {
             title: "How do I unlock the third weapon?".into(),
             forum: "General Discussions".into(),
             forum_url: "https://steamcommunity.com/app/1145360/discussions/0/".into(),
-            op: post(2, "Pixel", 7200, "I have the sword and the spear. Where does the <b>third</b> one come from?"),
+            op: Post { id: 3001, ..post(2, "Pixel", 7200, "I have the sword and the spear. Where does the <b>third</b> one come from?") },
+            reply: crate::demo::groups::reply(3001),
             posts: vec![
                 post(1, "Nova", 6400, "You buy it with the keys you find during runs, from the weapon rack in the courtyard."),
                 post(3, "Quartz", 5000, "<blockquote class=\"bb_blockquote\"><div class=\"bb_quoteauthor\">Originally posted by <b>Nova</b>:</div>from the weapon rack</blockquote>This. Keys also drop from some reward rooms."),
@@ -160,7 +196,8 @@ pub fn events() -> Vec<Event> {
             ],
             total: 3,
             page_size: 15,
-            locked: false,
+            more: vec![("Best keepsake for the final boss?".into(), 31, "https://steamcommunity.com/app/1145360/discussions/0/3002/".into()), ("Finally beat 32 heat!".into(), 57, "https://steamcommunity.com/app/1145360/discussions/0/3004/".into())],
+            ..Default::default()
         }),
     }));
 

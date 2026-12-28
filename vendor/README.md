@@ -23,6 +23,32 @@ the in-game overlay responsive on Wayland.
   dropping that viewport (so `eglDestroySurface` is not deferred past
   `wl_surface_destroy` on Wayland), and recover from `BadSurface` on
   `swap_buffers` by dropping and recreating the surface instead of exiting.
+- `native/winit_integration.rs`, `native/glow_integration.rs`,
+  `native/wgpu_integration.rs`: after `ViewportCommand::StartDrag` or
+  `ViewportCommand::BeginResize` hands pointer tracking to the window manager
+  / compositor (which swallows the OS mouse-up, emilk/egui#7959), inject a
+  synthetic primary-button release so egui doesn't stay stuck with the mouse
+  down (which forced users to click twice on the titlebar, edges, or UI). Also
+  release any pointer buttons egui still considers pressed when
+  `WindowEvent::Focused(false)` arrives.
+
+- `native/glow_integration.rs`: `WindowEvent::Focused` also updates the
+  `ViewportInfo::focused` of that viewport. Upstream updates it when the window
+  is drawn, which does not happen while it is covered on Wayland.
+- `native/glow_integration.rs` `run_viewport`, `native/epi_integration.rs`
+  `skip_first_show`: a root window that asks for `Visible(false)` in its first
+  pass (`aurora --tray`) is neither painted nor shown. Upstream reveals the
+  window after the first frame whatever the app asked for.
+
+- `native/glow_integration.rs` `run_viewport`: when egui threw a pass away and
+  another window was painted in the next one, the whole font atlas goes up
+  again. Upstream applies the glyphs of the discarded pass last, over newer
+  ones that the other window has uploaded: a window that opened together with
+  the main one (`--arg=props:620`) lost most of its letters.
+- `native/file_storage.rs` `save_to_disk`: the settings are written to
+  `app.ron.new`, which then takes the place of `app.ron`. Upstream empties the
+  file first, so a program killed while it writes (the computer turns off)
+  loses all of them.
 
 ## epaint
 

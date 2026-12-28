@@ -58,6 +58,8 @@ pub struct Shared {
     shot_mods: AtomicU8,
     shot_vk: AtomicU32,
     out_tx: Mutex<Option<mpsc::Sender<FromGame>>>,
+    /// The live connection, so `shutdown` can wake its reader.
+    stream: Mutex<Option<TcpStream>>,
     started: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -82,6 +84,7 @@ impl Shared {
             shot_mods: AtomicU8::new(sh.0),
             shot_vk: AtomicU32::new(sh.1),
             out_tx: Mutex::new(None),
+            stream: Mutex::new(None),
             started: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         }
@@ -328,6 +331,14 @@ impl Shared {
             st.resync = false;
         }
         *self.out_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(s) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The game made a Vulkan instance again: connect again when it draws.
+    pub fn revive(&self) {
+        self.shutdown.store(false, Ordering::Release);
     }
 }
 
@@ -380,6 +391,7 @@ fn start_client() {
                     continue;
                 }
             };
+            *shared().stream.lock().unwrap_or_else(|e| e.into_inner()) = stream.try_clone().ok();
             let mut writer = stream;
 
             let (width, height) = *shared().size.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,5 +453,6 @@ fn start_client() {
                 std::thread::sleep(Duration::from_secs(2));
             }
         }
+        shared().started.store(false, Ordering::SeqCst);
     });
 }

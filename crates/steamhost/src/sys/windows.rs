@@ -80,6 +80,9 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// The loaded steamclient64.dll's base address, for [`in_steamclient`].
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
+/// Valve's engine in the Steam folder.
+pub const ENGINE_FILE: &str = "steamclient64.dll";
+
 pub struct Lib(*mut c_void);
 
 impl Lib {
@@ -88,11 +91,12 @@ impl Lib {
         if let Some(pid) = steam_running() {
             return Err(format!("Steam is running (pid {pid}); only one global instance can exist"));
         }
+        super::check_build(&root.join(ENGINE_FILE))?;
         for_client(root)
     }
 
     fn load(root: &Path) -> Result<Lib, String> {
-        let dll = root.join("steamclient64.dll");
+        let dll = root.join(ENGINE_FILE);
         // Its own dependencies (tier0_s64.dll, vstdlib_s64.dll, …) sit beside it.
         // SAFETY: plain Win32 calls with NUL-terminated wide strings we built.
         let h = unsafe {

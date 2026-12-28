@@ -53,7 +53,7 @@ impl Store {
             }
         }
         let (_, items) = self.suggest.last.clone()?;
-        let shown: Vec<Item> = items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).take(SHOWN).collect();
+        let shown: Vec<Item> = items.into_iter().filter(|i| self.safe(i.app_id) != Some(false) && !ctx.state.parental.blocks_app(i.app_id)).take(SHOWN).collect();
         self.flush_ratings();
         Some(shown)
     }
@@ -68,7 +68,10 @@ impl Store {
     pub(super) fn search_box(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, width: f32) {
         let now = ui.input(|i| i.time);
         let q = self.bar_query.trim().to_string();
-        let items = if self.suggest.open { self.suggestions_for(ctx, &q, now).unwrap_or_default() } else { Vec::new() };
+        let mut items = if self.suggest.open { self.suggestions_for(ctx, &q, now).unwrap_or_default() } else { Vec::new() };
+        if ui::steam(t) {
+            items.truncate(4);
+        }
         // The rows: the games, then "See all results".
         let rows = items.len() + 1;
         // Up and down move through the rows while the field has focus
@@ -83,7 +86,7 @@ impl Store {
             }
         }
         let before = self.bar_query.clone();
-        let r = w::search(ui, t, &mut self.bar_query, t!("Search the store"), width);
+        let r = if ui::steam(t) { super::steam::field(ui, &mut self.bar_query, width) } else { w::search(ui, t, &mut self.bar_query, t!("Search the store"), width) };
         if self.bar_query != before {
             self.suggest.sel = None;
             self.suggest.open = true;
@@ -101,7 +104,11 @@ impl Store {
         }
         if self.suggest.open && q.chars().count() >= 2 {
             let loading = self.suggestions_loading(&q);
-            let (clicked, outside) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, loading, &mut self.suggest.sel);
+            let (clicked, outside) = if ui::steam(t) {
+                self.steam_suggestions(ui.ctx(), r.rect, &items, loading)
+            } else {
+                suggestion_popup(ui.ctx(), t, r.rect, &q, &items, loading, &mut self.suggest.sel)
+            };
             if clicked.is_some() {
                 pick = clicked;
             } else if outside && !r.has_focus() {
@@ -139,7 +146,7 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
     let width = anchor.width().max(380.0).min((screen.width() - 16.0).max(200.0));
     let x = anchor.left().min(screen.right() - width - 8.0).max(screen.left() + 8.0);
     let mut clicked = None;
-    let area = egui::Area::new(egui::Id::new("store-suggestions"))
+    let area = egui::Area::new(egui::Id::unique("store-suggestions"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(x, anchor.bottom() + 6.0))
         .show(ctx, |ui| {

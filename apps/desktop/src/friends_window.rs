@@ -18,6 +18,13 @@ pub struct FriendsWindow {
     pending: Vec<Action>,
 }
 
+impl FriendsWindow {
+    /// Another account is signed in, or none: only the window stays.
+    pub fn forget_account(&mut self) {
+        *self = Self { open: self.open, ..Default::default() };
+    }
+}
+
 struct AppPtr(*mut SteamApp);
 // SAFETY: deferred viewport callbacks run on the UI thread in their own frame,
 // never concurrently with `App::ui`, and `SteamApp` outlives all viewports.
@@ -31,6 +38,9 @@ impl AppPtr {
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     actions.append(&mut app.friends_window.pending);
+    if ui::steam(&app.prefs.theme) && crate::steam::friends::show(app, ctx, actions) {
+        return;
+    }
     if !app.friends_window.open {
         return;
     }
@@ -48,14 +58,27 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         .with_decorations(crate::chrome::system_frame(ctx))
         .with_icon(std::sync::Arc::new(ui::brand::window_icon(64)));
     let viewport = egui::ViewportId::from_hash_of("friends-window");
+    window(app, ctx, viewport, builder, actions, viewport_ui);
+}
+
+/// Shows a window that draws itself with `draw`, without a frame of the main
+/// window for each of its own. What it asks for goes to the main window, except
+/// for the marks of read messages.
+pub(crate) fn window(app: &mut SteamApp, ctx: &egui::Context, viewport: egui::ViewportId, builder: egui::ViewportBuilder, actions: &mut Vec<Action>, draw: fn(&mut SteamApp, &mut Ui, &mut Vec<Action>)) {
     if !ctx.embed_viewports() {
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _| {
             let app = unsafe { &mut *ptr.get() };
             let ctx = ui.ctx().clone();
             let mut local_actions = std::mem::take(&mut app.friends_window.pending);
+            let shown = |app: &SteamApp| (app.friends_window.open, app.friends_window.chat.is_some(), app.toasts.len());
+            let before = shown(app);
             app.drain_events(&ctx, &mut local_actions);
-            viewport_ui(app, ui, &mut local_actions);
+            draw(app, ui, &mut local_actions);
+            // The page opens in the main window, which may be behind this one or in the tray.
+            let pages = crate::links::take_pages();
+            app.steam.settings.to_main |= crate::links::follow(&ctx, &mut local_actions) || !pages.is_empty();
+            local_actions.extend(pages);
             // Apply chat read marks directly so they don't wait for the main window.
             let mut deferred_for_root = Vec::new();
             for act in local_actions {
@@ -72,13 +95,16 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 }
             }
             app.friends_window.pending = deferred_for_root;
-            if !app.friends_window.pending.is_empty() || !app.friends_window.open {
+            // The main window opens and closes this one, and shows the pop-ups for
+            // what came in with this frame.
+            if !app.friends_window.pending.is_empty() || before != shown(app) {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         });
     } else {
         ctx.show_viewport_immediate(viewport, builder, |ui, _| {
-            viewport_ui(app, ui, actions);
+            draw(app, ui, actions);
+            crate::links::follow(ui.ctx(), actions);
         });
     }
 }

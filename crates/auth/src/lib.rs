@@ -11,7 +11,7 @@
 use base64::Engine;
 use net::Connection;
 use proto::*;
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+use rsa::{BoxedUint, PublicKey};
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -206,12 +206,10 @@ pub async fn begin(
 }
 
 fn encrypt_password(modulus_hex: &str, exponent_hex: &str, password: &str) -> Result<String> {
-    let n = BigUint::from_bytes_be(&hex(modulus_hex).ok_or(Error::BadKey)?);
-    let e = BigUint::from_bytes_be(&hex(exponent_hex).ok_or(Error::BadKey)?);
-    let key = RsaPublicKey::new(n, e).map_err(|e| Error::Crypto(e.to_string()))?;
-    let bytes = key
-        .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, password.as_bytes())
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let n = BoxedUint::from_be_slice_vartime(&hex(modulus_hex).ok_or(Error::BadKey)?);
+    let e = BoxedUint::from_be_slice_vartime(&hex(exponent_hex).ok_or(Error::BadKey)?);
+    let key = PublicKey::new(n, e).map_err(|e| Error::Crypto(e.to_string()))?;
+    let bytes = key.pkcs1v15_encrypt(password.as_bytes()).map_err(|e| Error::Crypto(e.to_string()))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
@@ -327,6 +325,22 @@ pub fn random_hex(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Steam sends the two numbers of its key as text, with a leading zero or without.
+    #[test]
+    fn a_password_comes_out_as_it_went_in() {
+        use base64::Engine;
+        use rsa::{Generate, PrivateKey, traits::PublicKeyParts};
+        let steam = PrivateKey::generate();
+        let text = |n: &[u8]| n.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (n, e) = (text(&steam.n().to_be_bytes()), text(&steam.e().to_be_bytes()));
+        for e in [&*e, e.trim_start_matches('0')] {
+            let sent = super::encrypt_password(&n, e, "pässwörd 密码").unwrap();
+            let sent = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+            assert_eq!(steam.pkcs1v15_decrypt(&sent).unwrap(), "pässwörd 密码".as_bytes());
+        }
+        assert!(super::encrypt_password("", "10001", "x").is_err());
+    }
+
     #[test]
     fn reads_sub_from_jwt() {
         use base64::Engine;

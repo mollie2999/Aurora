@@ -9,6 +9,9 @@ use i18n::t;
 use model::SteamId;
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/badges.rs"]
+pub(super) mod steam_badges;
+
 /// Reviews per page on Steam.
 const REVIEWS_PER_PAGE: u32 = 10;
 
@@ -16,6 +19,9 @@ impl Profile {
     /// Badges, reviews or groups, with a way back to the profile.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn list_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool, section: Section) {
+        if self.steam_badges(ui, t, ctx, id, name, mine, section) {
+            return;
+        }
         ui.horizontal(|ui| {
             // A card collection is reached from the badges.
             let (label, to) = if section == Section::Cards { (t!("Back to badges"), format!("{id}/{}", Section::Badges.slug())) } else { (t!("Back to profile"), id.to_string()) };
@@ -79,7 +85,7 @@ impl Profile {
                 p.text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, format!("{}  {}", t!("Card collection"), icons::CARET_RIGHT), w::font_medium(12.5), t.text_dim);
             }
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let resp = if cards || badge.url.is_empty() { resp } else { resp.on_hover_text(t!("Opens in your browser")) };
+            let resp = if cards || badge.url.is_empty() { resp } else { resp.on_hover_text(crate::links::where_it_opens()) };
             if resp.clicked() || icon_clicked {
                 open_badge(ctx, id, badge);
             }
@@ -91,7 +97,7 @@ impl Profile {
     fn card_set(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let (app, foil) = self.cards;
         if self.lists_requested.insert((id, Section::Cards, app * 2 + u32::from(foil))) {
-            ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+            ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil, language: i18n::language().steam_name().into() });
         }
         let set = match ctx.state.card_sets.get(&(id, app, foil)).cloned() {
             None => {
@@ -166,7 +172,7 @@ impl Profile {
 
     fn reviews_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
         let page = self.review_page.max(1);
-        if self.lists_requested.insert((id, Section::Reviews, page)) {
+        if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert((id, Section::Reviews, page)) {
             ctx.send(Command::LoadReviews { steam_id: id, page });
         }
         let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
@@ -235,9 +241,8 @@ impl Profile {
             let p = ui.painter();
             p.text(pos2(x, r.top() + 22.0), Align2::LEFT_CENTER, &g.name, w::font_semibold(14.5), t.text);
             p.text(pos2(x, r.top() + 42.0), Align2::LEFT_CENTER, sub, w::font(12.5), t.text_dim);
-            p.text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(12.0), t.text_faint);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Opens in your browser")).clicked() {
-                crate::links::open_http(&g.url);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                super::showcases::follow(ctx, Some(g.url.clone()));
             }
         }
     }

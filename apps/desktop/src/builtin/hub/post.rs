@@ -13,8 +13,6 @@ use i18n::t;
 use model::{AppId, SteamId, art};
 use ui::{Theme, icons, widgets as w};
 
-const SMILEY: &str = "\u{E436}";
-
 /// What was clicked in a post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Click {
@@ -53,7 +51,7 @@ pub fn showable(p: &Post) -> bool {
 }
 
 /// Where a click on the post itself goes.
-fn open_target(p: &Post) -> Option<Click> {
+pub fn open_target(p: &Post) -> Option<Click> {
     // Announcements read best in the game's news (in the app).
     if p.kind == PostKind::Announcement && p.app_id != 0 {
         return Some(Click::News(p.app_id));
@@ -430,7 +428,7 @@ fn footer(ui: &mut Ui, t: &Theme, p: &Post) -> Option<Click> {
             ui.spacing_mut().item_spacing.x = 8.0;
             for (icon, label, n) in [
                 (icons::THUMBS_UP, Some(t!("Yes")), p.votes_up),
-                (SMILEY, Some(t!("Funny")), p.funny),
+                (icons::SMILEY, Some(t!("Funny")), p.funny),
                 (icons::CHAT, None, p.comments),
             ] {
                 if stat_chip(ui, t, icon, label, &number(n)).clicked() {
@@ -490,7 +488,7 @@ pub fn key(p: &Post) -> String {
 /// Ids for a list of posts: from each post's key, so they stay put while
 /// the list grows, with the n-th repeat of the same key told apart. Never
 /// two the same, however Steam repeats an event.
-pub fn post_ids(salt: &str, posts: &[&Post]) -> Vec<egui::Id> {
+pub fn post_ids(place: &str, posts: &[&Post]) -> Vec<egui::Id> {
     let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     posts
         .iter()
@@ -498,7 +496,7 @@ pub fn post_ids(salt: &str, posts: &[&Post]) -> Vec<egui::Id> {
             let k = key(p);
             let n = seen.entry(k.clone()).or_insert(0);
             *n += 1;
-            egui::Id::unique(("feed-post", salt, k, *n))
+            egui::Id::unique(("feed-post", place, k, *n))
         })
         .collect()
 }
@@ -507,14 +505,14 @@ pub fn post_ids(salt: &str, posts: &[&Post]) -> Vec<egui::Id> {
 /// column, like a social feed. Heights come from the last frame; a card
 /// off the screen only takes its space (its pictures aren't fetched until
 /// it's near).
-pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], salt: &str, show_game: bool) -> Option<Click> {
+pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], place: &str, show_game: bool) -> Option<Click> {
     let gap = 16.0;
     let total = ui.available_width();
     let cols = if total >= 900.0 { 2 } else { 1 };
     let col_w = ((total - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let store = egui::Id::unique(("feed-heights", salt, col_w as u32));
+    let store = egui::Id::unique(("feed-heights", place, col_w as u32));
     let mut heights: std::collections::HashMap<egui::Id, f32> = ui.data(|d| d.get_temp(store)).unwrap_or_default();
-    let ids = post_ids(salt, posts);
+    let ids = post_ids(place, posts);
     let mut fill = vec![0.0f32; cols];
     let mut columns: Vec<Vec<usize>> = vec![Vec::new(); cols];
     for (i, p) in posts.iter().enumerate().filter(|(_, p)| showable(p)) {

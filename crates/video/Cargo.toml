@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 egui.workspace = true
+local.workspace = true
 ui.workspace = true
 i18n.workspace = true
 tokio.workspace = true
@@ -15,6 +16,9 @@ tracing.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 libloading = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

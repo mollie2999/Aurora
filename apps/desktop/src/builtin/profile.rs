@@ -22,6 +22,10 @@ pub(crate) mod themes;
 mod showcases;
 #[path = "profile_sidebar.rs"]
 mod sidebar;
+#[path = "profile_backdrop.rs"]
+pub(crate) mod backdrop;
+#[path = "../steam/profile.rs"]
+mod steam;
 
 /// What the profile page shows: the profile, or one of its lists.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -88,12 +92,12 @@ pub struct Profile {
     games_sort: GameSort,
     showcase_requested: HashSet<SteamId>,
     classic_inventory_requested: HashSet<SteamId>,
-    /// Last request for an item showcase inventory: (profile, app, context).
-    /// Failed inventory RPCs need a retry; keeping only a set left the tiles
-    /// shimmering forever after one transient Steam failure.
-    showcase_inventories: HashMap<(SteamId, model::AppId, u64), std::time::Instant>,
-    /// Steam profile pages and name histories asked for.
-    page_requested: HashSet<SteamId>,
+    /// Inventories of the item showcases: (profile, app, context). `None`
+    /// until Steam has answered, then when it failed. A failed one needs
+    /// another try, or its tiles stay empty after one bad moment.
+    showcase_inventories: HashMap<(SteamId, model::AppId, u64), Option<std::time::Instant>>,
+    pages: Pages,
+    /// Name histories asked for.
     aliases_requested: HashSet<SteamId>,
     /// "Clear Previous Aliases" waiting for confirmation.
     confirm_clear_aliases: bool,
@@ -103,11 +107,26 @@ pub struct Profile {
     comment_start: std::collections::HashMap<SteamId, u32>,
     /// Editing your profile ("Edit profile" pages).
     edit: edit::EditState,
+    /// The pages of badges in the Steam interface.
+    badges: pages::steam_badges::State,
 }
 
 impl Profile {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, ..Self::default() }
+    }
+
+    /// Ask Steam once more for the profile that is shown and its lists.
+    pub(crate) fn reload(&mut self, ctx: &mut Ctx) {
+        if let Some(vanity) = self.vanity.clone() {
+            return ctx.send(Command::ResolveProfileUrl { vanity });
+        }
+        let id = self.viewing.unwrap_or(ctx.state.steam_id);
+        let language = || i18n::language().steam_name().to_string();
+        // As after a visit to Steam's page of it.
+        ctx.send(Command::WebPageLeft { profiles: vec![id], language: language() });
+        ctx.send(Command::LoadPlayerGames { steam_id: id, language: language() });
+        self.reload_badges(ctx, id);
     }
 }
 
@@ -121,13 +140,37 @@ impl Extension for Profile {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        self.pages.on_event(event);
         match event {
+            // Nobody answers what the account that has gone asked for.
+            client::Event::LoggedOut { .. } => {
+                self.showcase_inventories.clear();
+                self.edit = edit::EditState::default();
+            }
+            // The first page of the comments is on its way. The lists are asked for when they are shown again.
+            client::Event::WebPageLeft { profiles } => {
+                self.comment_start.retain(|id, _| !profiles.contains(id));
+                self.lists_requested.retain(|(id, ..)| !profiles.contains(id));
+                for id in profiles {
+                    for page in (1..).take_while(|page| ctx.state.reviews.contains_key(&(*id, *page))) {
+                        ctx.send(Command::LoadReviews { steam_id: *id, page });
+                    }
+                }
+            }
+            client::Event::Inventory(inv) => {
+                let key = (inv.steam_id, inv.app_id, inv.context_id);
+                self.showcase_inventories.remove(&key);
+                if inv.error.is_some() {
+                    self.showcase_inventories.insert(key, Some(std::time::Instant::now()));
+                }
+            }
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
             client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
             _ => {}
         }
         self.edit_event(event, ctx);
+        self.steam_badges_event(event, ctx);
         if let client::Event::AliasesCleared(result) = event {
             match result {
                 Ok(()) => ctx.toast(t!("Name history cleared")),
@@ -168,12 +211,13 @@ impl Extension for Profile {
         if self.section == Section::Cards {
             self.cards = (parts.next().and_then(|a| a.parse().ok()).unwrap_or(0), parts.next() == Some("foil"));
         }
+        self.badges.opened();
         self.games_search.clear();
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
-        let steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
+        let steam_profile_ui = ui::steam(&t) || self.flags.lock().unwrap().steam_profile_ui;
         ui.ctx().data_mut(|d| d.remove::<ProfileStyle>(profile_style_id()));
         // A custom profile URL: find its SteamID first.
         if let Some(vanity) = self.vanity.clone() {
@@ -228,8 +272,8 @@ impl Extension for Profile {
             Section::Reviews => "recommended/",
             Section::Groups => "groups/",
             Section::CommonGroups => "groupscommon/",
-            Section::Cards => "badges/",
-            Section::Edit => "edit/info",
+            Section::Cards => &format!("gamecards/{}/{}", self.cards.0, if self.cards.1 { "?border=1" } else { "" }),
+            Section::Edit => self.edit.section.path(),
             Section::Profile => "",
         };
         crate::links::page_url_menu(ui, &format!("https://steamcommunity.com/profiles/{id}/{path}"));
@@ -249,17 +293,21 @@ impl Extension for Profile {
             Some(p) if !p.theme.is_empty() => themes::get(&p.theme),
             _ => info.as_ref().map(|i| i.theme.as_str()).filter(|t| !t.is_empty() && *t != "Default").and_then(themes::get),
         };
+        let steam_theme = steam::theme_or_default(&t, steam_theme);
         ui.ctx().data_mut(|d| d.insert_temp(profile_style_id(), ProfileStyle::Steam(steam_theme)));
 
         // Full-page background, like a Steam profile.
         let full = ui.max_rect();
-        let bg_url = info.as_ref().and_then(|i| i.background.clone());
+        // Its lists stand on the ground of the community in the Steam interface.
+        let bg_url = info.as_ref().and_then(|i| i.background.clone()).filter(|_| !ui::steam(&t) || self.section == Section::Profile);
         // Steam's page is black around and below a profile background,
         // whatever Aurora theme is in use.
         if bg_url.is_some() && self.section == Section::Profile {
             ui.painter().rect_filled(full, CornerRadius::ZERO, Color32::BLACK);
         }
-        if bg_url.is_none() {
+        if bg_url.is_none() && ui::steam(&t) {
+            crate::steam::web_style::ground(ui);
+        } else if bg_url.is_none() {
             w::gradient(ui.painter(), Rect::from_min_size(full.min, vec2(full.width(), 340.0)), t.accent.gamma_multiply(0.30), t.accent_2.gamma_multiply(0.18), true);
             w::fade_down(ui, Rect::from_min_size(full.min, vec2(full.width(), 340.0)), t.bg, 0.0);
         }
@@ -267,12 +315,15 @@ impl Extension for Profile {
         let is_game_profile = matches!(ctx.state.profile_pages.get(&id), Some(Ok(p)) if p.theme == "GameProfile");
         let bg_full = info.as_ref().is_some_and(|i| i.background_full);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        w::page_scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false])).show(ui, |ui| {
             // As on Steam, the background belongs to the page: its own size,
-            // centered at the top ("Full Screen": as wide as the window), and
-            // it scrolls away with the content.
+            // centered at the top ("Full Screen": as wide as the window, once
+            // that is wider than 1920), and it scrolls away with the content.
             let page_top = ui.max_rect().top();
-            let bg_rect = bg_url.as_deref().and_then(|url| w::paint_page_background(ui, full.center().x, page_top, url, bg_full.then_some(full.width())));
+            let bg_rect = bg_url.as_deref().and_then(|url| w::paint_page_background(ui, full.center().x, page_top, url, (bg_full && full.width() > 1920.0).then_some(full.width())));
+            if let Some((rect, film)) = bg_rect.zip(info.as_ref().and_then(|i| i.background_video.as_deref())) {
+                backdrop::paint(ui, film, rect);
+            }
             // The page column and its parts, painted once their size is known.
             let column_slot = ui.painter().add(egui::Shape::Noop);
             let content_slot = ui.painter().add(egui::Shape::Noop);
@@ -289,7 +340,8 @@ impl Extension for Profile {
                         return self.edit_page(ui, &t, ctx);
                     }
                     other => {
-                        ui.add_space(40.0);
+                        // The badges of the Steam interface begin with a head of their own.
+                        ui.add_space(if ui::steam(&t) && matches!(other, Section::Badges | Section::Cards) { 0.0 } else { 40.0 });
                         return self.list_page(ui, &t, ctx, id, &display_name, mine, other);
                     }
                 }
@@ -308,7 +360,7 @@ impl Extension for Profile {
                 let header_side_w = right_w;
                 let header_top = col.top();
                 // ---- header ----
-                let avatar_box = Rect::from_min_size(pos2(col.left() + 24.0, header_top + 24.0), vec2(166.0, 166.0));
+                let avatar_box = Rect::from_min_size(pos2(col.left() + 24.0, header_top + if ui::steam(&t) { 35.0 } else { 24.0 }), vec2(166.0, 166.0));
                 {
                     // Steam: a 166 px box, the picture inset 2 px (162 px) on
                     // the status color's border, and the frame drawn over the
@@ -330,7 +382,7 @@ impl Extension for Profile {
                 }
                 let name_x = col.left() + 228.0;
                 let name_w = (right_x - GUTTER - name_x).max(160.0);
-                let mut name_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(name_x, header_top + 28.0), vec2(name_w, col_h))).layout(Layout::top_down(Align::Min)));
+                let mut name_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(name_x, header_top + if ui::steam(&t) { 36.0 } else { 28.0 }), vec2(name_w, col_h))).layout(Layout::top_down(Align::Min)));
                 {
                     let ui = &mut name_ui;
                     ui.set_width(name_w);
@@ -347,7 +399,7 @@ impl Extension for Profile {
                                 // when there's no location line).
                                 let persona_block = ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(w::text(name, 30.0, Color32::WHITE));
+                                    ui.label(steam::large(&t, name, 24.0, 30.0, Color32::WHITE));
                                     // Steam's chevron: the names this profile used before.
                                     let chevron = ui.add(egui::Label::new(w::text(icons::CARET_DOWN, 16.0, t.text_dim)).sense(Sense::click()));
                                     let chevron = chevron.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Previous names"));
@@ -411,7 +463,7 @@ impl Extension for Profile {
                 let since = info.as_ref().and_then(|i| i.member_since);
                 self.header_side(&mut side_ui, &t, ctx, id, mine, since);
                 // Steam's header is at least 230 px tall; taller when its text runs longer.
-                let header_bottom = (header_top + HEADER_H).max(name_ui.min_rect().bottom() + 24.0).max(side_ui.min_rect().bottom() + 24.0);
+                let header_bottom = (header_top + if ui::steam(&t) { 228.0 } else { HEADER_H }).max(name_ui.min_rect().bottom().max(side_ui.min_rect().bottom()) + if ui::steam(&t) { 18.0 } else { 24.0 });
                 ui.allocate_rect(Rect::from_min_max(col.min, pos2(col.right(), header_bottom)), Sense::hover());
 
                 // ---- the two columns ----
@@ -442,8 +494,9 @@ impl Extension for Profile {
                 }
                 // Steam's right column is its own box with its content 10 px
                 // in, 12 px away from the left column.
-                let right_inner = right_w - PANEL_PAD * 2.0;
-                let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(right_x + PANEL_PAD, content_top + GUTTER), vec2(right_inner, col_h))).layout(Layout::top_down(Align::Min)));
+                let pad = if ui::steam(&t) { 0.0 } else { PANEL_PAD };
+                let right_inner = right_w - pad * 2.0;
+                let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(right_x + pad, content_top + GUTTER), vec2(right_inner, col_h))).layout(Layout::top_down(Align::Min)));
                 right_ui.set_width(right_inner);
                 self.right_column(&mut right_ui, &t, ctx, id, mine, open, &persona);
                 let content_bottom = left_ui.min_rect().bottom().max(right_ui.min_rect().bottom()) + GUTTER;
@@ -467,7 +520,7 @@ impl Extension for Profile {
                     }
                     // Other themes: the whole column tinted, the panels on top.
                     Some(theme) => {
-                        ui.painter().set(column_slot, egui::Shape::rect_filled(column, CornerRadius::ZERO, theme.column_fill()));
+                        ui.painter().set(column_slot, steam::column(&t, &theme, column));
                     }
                     // Steam's default look.
                     None => {
@@ -476,11 +529,49 @@ impl Extension for Profile {
                 }
             });
             ui.add_space(40.0);
+            steam::end(ui, &t);
         });
         if mine {
             self.clear_aliases_dialog(ui, &t, ctx);
         }
     }
+}
+
+/// The pages of profiles on Steam's website that were asked for.
+#[derive(Default)]
+pub(crate) struct Pages {
+    /// With what the owner was to the account then: the page depends on it.
+    asked: HashMap<SteamId, Option<Relationship>>,
+    /// The page of the account itself is not what it was.
+    changed: bool,
+}
+
+impl Pages {
+    /// Asks for the page of a profile unless it is here. Once it isn't what it
+    /// was, asks again and returns true: other comments may show there too.
+    pub(crate) fn load(&mut self, state: &client::State, id: SteamId, send: impl FnOnce(Command)) -> bool {
+        let now = state.friends.get(&id).copied();
+        let before = self.asked.insert(id, now);
+        let changed = before.is_some_and(|before| before != now) || id == state.steam_id && std::mem::take(&mut self.changed);
+        if changed || before.is_none() && !state.profile_pages.contains_key(&id) {
+            send(Command::LoadProfilePage { steam_id: id, language: i18n::language().steam_name().into() });
+        }
+        changed
+    }
+
+    pub(crate) fn on_event(&mut self, event: &client::Event) {
+        match event {
+            // Nobody answers what the account that has gone asked for.
+            client::Event::LoggedOut { .. } => *self = Self::default(),
+            client::Event::ProfileSaved { what: model::ProfileSave::Privacy, result: Ok(()) } => self.changed = true,
+            _ => {}
+        }
+    }
+}
+
+/// What the page of a profile lets this account do with its comments, once it is here.
+pub(crate) fn wall(state: &client::State, id: SteamId) -> model::ProfileWall {
+    state.profile_pages.get(&id).and_then(|p| p.as_ref().ok()).map(|p| p.wall).unwrap_or_default()
 }
 
 /// Where a profile link goes.
@@ -497,7 +588,7 @@ impl Profile {
         if !open {
             return;
         }
-        let owned = ctx.state.apps.as_ref().map(|a| a.values().filter(|a| !a.is_dlc()).count());
+        let owned = ctx.state.apps.as_ref().map(|_| super::listed(ctx.state, ctx.local).count());
         let games = match ctx.state.player_games.get(&id) {
             Some(Ok(g)) if mine && g.is_empty() => owned.map(|n| n.to_string()).unwrap_or_default(),
             Some(Ok(g)) => g.len().to_string(),
@@ -547,7 +638,7 @@ impl Profile {
                     p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(12.0), t.text_faint);
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let resp = if external { resp.on_hover_text(t!("Opens in your browser")) } else { resp };
+                let resp = if external { resp.on_hover_text(crate::links::where_it_opens()) } else { resp };
                 if resp.clicked() {
                     match link {
                         Link::Page(page, arg) => ctx.navigate(page, arg),
@@ -601,7 +692,7 @@ impl Profile {
             self.social_requested.remove(&id);
         } else if self.social_requested.insert(id) {
             if !have_badges {
-                ctx.send(Command::LoadBadges { steam_id: id });
+                ctx.send(Command::LoadBadges { steam_id: id, language: i18n::language().steam_name().into(), order: Default::default(), page: 1 });
             }
             if !have_comments {
                 ctx.send(Command::LoadComments { steam_id: id, start: 0 });
@@ -620,6 +711,14 @@ impl Profile {
     /// off comments (Steam answers with the reason, which is shown).
     fn comments(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool) {
         self.request_social(ctx, id);
+        self.load_page(ctx, id);
+        let wall = wall(ctx.state, id);
+        if wall == model::ProfileWall::Closed {
+            return;
+        }
+        if ui::steam(t) {
+            return self.steam_comments(ui, t, ctx, id, mine, wall);
+        }
         panel(ui, t, |ui| {
             let total = match ctx.state.comments.get(&id) {
                 Some(Ok(c)) => c.total,
@@ -652,28 +751,30 @@ impl Profile {
                     } else {
                         t!("Comments aren't available on this profile: {reason}", reason = i18n::tr_dyn(e))
                     };
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.label(w::text(icons::LOCK_SIMPLE, 16.0, t.text_faint));
-                        ui.label(w::text(why, 13.0, t.text_dim));
+                        ui.add(egui::Label::new(w::text(why, 13.0, t.text_dim)).wrap());
                     });
                     return;
                 }
                 Some(Ok(c)) => c.clone(),
             };
-            // Composer.
-            let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-            ui.add(egui::TextEdit::multiline(&mut self.comment_draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let text = self.comment_draft.trim().to_string();
-                ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
-                    if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
-                        ctx.send(Command::PostComment { steam_id: id, text });
-                    }
+            // Composer, where Steam takes a comment from this account.
+            if wall != model::ProfileWall::ReadOnly {
+                let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
+                ui.add(egui::TextEdit::multiline(&mut self.comment_draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let text = self.comment_draft.trim().to_string();
+                    ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
+                        if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
+                            ctx.send(Command::PostComment { steam_id: id, text });
+                        }
+                    });
+                    ui.label(w::text(format!("{}/1000", self.comment_draft.chars().count()), 11.5, t.text_faint));
                 });
-                ui.label(w::text(format!("{}/1000", self.comment_draft.chars().count()), 11.5, t.text_faint));
-            });
-            ui.add_space(8.0);
+                ui.add_space(8.0);
+            }
             if data.items.is_empty() {
                 ui.label(w::text(t!("No comments yet."), 13.0, t.text_faint));
             }
@@ -1013,7 +1114,7 @@ pub(super) fn section_title(ui: &mut Ui, t: &Theme, title: &str) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             let bar = Rect::from_min_max(pos2(r.left() - PANEL_PAD, r.top() - PANEL_PAD), pos2(r.right() + PANEL_PAD, r.bottom()));
             w::gradient(ui.painter(), bar, theme.showcase_header_left, theme.showcase_header, true);
-            ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, w::font(16.0), Color32::WHITE);
+            ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, if ui::steam(t) { ui::steam_style::font_light(16.0) } else { w::font(16.0) }, Color32::WHITE);
             ui.add_space(PANEL_PAD);
         }
         None => {
@@ -1029,6 +1130,7 @@ pub(super) fn panel(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) {
     // Steam's panels: square, 10 px padding, 12 px apart.
     let style = profile_style(ui);
     let (fill, stroke, radius) = match style {
+        ProfileStyle::Steam(Some(_)) if let Some(look) = steam::panel_look(t) => look,
         ProfileStyle::Steam(Some(theme)) => (theme.panel_fill(), Stroke::NONE, CornerRadius::ZERO),
         _ => (t.chrome.gamma_multiply(0.85), Stroke::new(1.0, t.border), t.corner()),
     };
@@ -1056,6 +1158,9 @@ fn level_badge(ui: &mut Ui, t: &Theme, level: u32) {
     let c = colors[(level as usize / 10) % colors.len()];
     let color = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
     let (r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+    if ui::steam(t) {
+        return steam::level(ui, r.center(), level, color);
+    }
     ui.painter().circle_stroke(r.center(), 16.0, Stroke::new(2.5, color));
     ui.painter().text(r.center(), Align2::CENTER_CENTER, level.to_string(), w::font_bold(13.5), t.text);
 }
@@ -1099,7 +1204,7 @@ mod tests {
     use extensions::Extension;
 
     #[test]
-    fn only_steam_layout_requests_steam_profile_page_and_showcases() {
+    fn only_steam_layout_requests_showcases() {
         let flags = super::super::settings::SharedFlags::default();
         let mut profile = super::Profile::new(flags.clone());
         let egui = egui::Context::default();
@@ -1112,7 +1217,7 @@ mod tests {
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
 
-        for (steam_style, profile_arg) in [(false, None), (true, None), (false, Some("76561198000000001"))] {
+        for (steam_style, profile_arg, first) in [(false, None, true), (true, None, false), (false, Some("76561198000000001"), true)] {
             flags.lock().unwrap().steam_profile_ui = steam_style;
             profile.on_navigate("profile", profile_arg);
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -1127,8 +1232,49 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!((page, showcases), (steam_style, steam_style));
+            // Both layouts need the page: it says whether one may write a comment.
+            assert_eq!((page, showcases), (first, steam_style));
         }
+    }
+
+    #[test]
+    fn a_page_is_asked_for_again_once_it_is_not_what_it_was() {
+        use client::{Command, Event};
+        let (me, other) = (1, 2);
+        let mut state = client::State { steam_id: me, ..Default::default() };
+        let mut pages = super::Pages::default();
+        let load = |pages: &mut super::Pages, state: &client::State, id| {
+            let mut sent = false;
+            let changed = pages.load(state, id, |c| sent = matches!(c, Command::LoadProfilePage { steam_id, .. } if steam_id == id));
+            (sent, changed)
+        };
+        assert_eq!(load(&mut pages, &state, other), (true, false));
+        assert_eq!(load(&mut pages, &state, other), (false, false), "once");
+        state.apply(&Event::ProfilePage { steam_id: other, result: Ok(model::ProfilePage { wall: model::ProfileWall::ReadOnly, ..Default::default() }) });
+        assert_eq!(load(&mut pages, &state, other), (false, false));
+        // They become friends. The page that is here stays until the new one is.
+        state.apply(&Event::Friends(vec![(other, model::Relationship::Friend)]));
+        assert_eq!(load(&mut pages, &state, other), (true, true));
+        assert_eq!(super::wall(&state, other), model::ProfileWall::ReadOnly);
+        assert_eq!(load(&mut pages, &state, other), (false, false));
+
+        // Who may comment on the account's own profile is one of its privacy settings.
+        state.profile_pages.insert(me, Ok(Default::default()));
+        assert_eq!(load(&mut pages, &state, me), (false, false));
+        let saved = |what, result| Event::ProfileSaved { what, result };
+        pages.on_event(&saved(model::ProfileSave::Privacy, Err("no".into())));
+        pages.on_event(&saved(model::ProfileSave::Info, Ok(())));
+        assert_eq!(load(&mut pages, &state, me), (false, false));
+        pages.on_event(&saved(model::ProfileSave::Privacy, Ok(())));
+        assert_eq!(load(&mut pages, &state, other), (false, false));
+        assert_eq!(load(&mut pages, &state, me), (true, true));
+        assert_eq!(load(&mut pages, &state, me), (false, false));
+
+        // After a sign-out nothing is here any more.
+        let out = Event::LoggedOut { reason: String::new() };
+        state.apply(&out);
+        pages.on_event(&out);
+        assert_eq!(load(&mut pages, &state, other), (true, false));
     }
 
     #[test]
@@ -1136,6 +1282,92 @@ mod tests {
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/gamecards/570/"), Some((570, false)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/profiles/1/gamecards/20920/?border=1"), Some((20920, true)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/badges/13"), None);
+    }
+
+    #[test]
+    fn classic_column_math_bounds_widths() {
+        let (main_w, side_w, side_x) = super::classic::classic_columns(1180.0);
+        assert_eq!(main_w, 842.0);
+        assert_eq!(side_w, 320.0);
+        assert_eq!(side_x, 860.0);
+        assert_eq!(side_x + side_w, 1180.0);
+
+        // Narrow window clamps sidebar proportionally without negative widths.
+        let (narrow_main, narrow_side, narrow_x) = super::classic::classic_columns(500.0);
+        assert!(narrow_main >= 200.0);
+        assert!(narrow_side > 0.0 && narrow_side <= 320.0);
+        assert!((narrow_x + narrow_side - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn classic_layout_columns_stay_aligned_with_long_comment_error() {
+        let flags = super::super::settings::SharedFlags::default();
+        flags.lock().unwrap().steam_profile_ui = false;
+        let mut profile = super::Profile::new(flags);
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let id = 76561198000000000;
+        let mut state = client::State { steam_id: id, persona_name: "Yuyears".into(), ..Default::default() };
+        state.player_games.insert(
+            id,
+            Ok(vec![
+                model::PlayerGame {
+                    app_id: 105600,
+                    name: "Terraria".into(),
+                    playtime_minutes: 355 * 60,
+                    playtime_2weeks: 19 * 60,
+                    last_played: Some(1_700_000_000),
+                    icon: None,
+                },
+                model::PlayerGame {
+                    app_id: 322330,
+                    name: "Don't Starve Together".into(),
+                    playtime_minutes: 236 * 60,
+                    playtime_2weeks: 0,
+                    last_played: Some(1_699_000_000),
+                    icon: None,
+                },
+            ]),
+        );
+        state.comments.insert(
+            id,
+            Err("error sending request for url (https://steamcommunity.com/comment/Profile/render/76561198000000000/-1/): error trying to connect: tcp connect error: A connection attempt failed".into()),
+        );
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1706.0, 1018.0))),
+            ..Default::default()
+        };
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut output = egui.run_ui(raw, |ui| {
+            profile.page("profile", ui, &mut ctx);
+        });
+        output.textures_delta.clear();
+
+        let panel_rects: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect())
+            .filter(|r| r.width() > 200.0 && r.height() > 50.0 && r.width() < 1600.0)
+            .collect();
+        // Header spans the centered 1180px column: [263..1443].
+        let header = panel_rects.iter().find(|r| (r.width() - 1180.0).abs() < 2.0).expect("header panel");
+        // Right sidebar (~320px wide) must align flush with the header's right edge, not shift right.
+        let sidebar = panel_rects.iter().find(|r| (r.width() - 320.0).abs() < 2.0).expect("sidebar panel");
+        assert!((sidebar.max.x - header.max.x).abs() < 2.0, "sidebar right {} != header right {}", sidebar.max.x, header.max.x);
+        assert!((sidebar.min.x - (header.min.x + 860.0)).abs() < 2.0, "sidebar left {} != expected {}", sidebar.min.x, header.min.x + 860.0);
+        // No panel in the left column may overflow past the header's right edge or into the sidebar.
+        for r in &panel_rects {
+            assert!(r.max.x <= header.max.x + 2.0, "panel overflowed header right edge: {r:?}");
+            if (r.min.x - header.min.x).abs() < 2.0 && (r.width() - 1180.0).abs() > 2.0 {
+                assert!(r.max.x <= sidebar.min.x - 16.0, "left-column panel overflowed into sidebar: {r:?}");
+            }
+        }
     }
 
     #[test]
@@ -1153,5 +1385,26 @@ mod tests {
         assert!(p.viewing == Some(76561197960265729) && p.section == super::Section::Games);
         p.on_navigate("profile", None);
         assert!(p.viewing.is_none() && p.section == super::Section::Profile);
+    }
+
+    #[test]
+    fn after_a_visit_to_steams_page_the_lists_are_asked_for_again() {
+        const FRIEND: super::SteamId = 76561197960265828;
+        let (mut state, mut page) = (client::State::default(), super::Profile::default());
+        for id in [FRIEND, 5] {
+            page.comment_start.insert(id, 12);
+            page.lists_requested.insert((id, super::Section::Groups, 0));
+            for reviews in [1, 2] {
+                state.reviews.insert((id, reviews), Err("old".into()));
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (client, theme, local, mut registry, mut actions) = (client::Client::from_sender(tx), ui::Theme::nevko(), local::LocalState::default(), extensions::Registry::default(), Vec::new());
+        page.on_event(&client::Event::WebPageLeft { profiles: vec![FRIEND] }, &mut extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+        // The answer brings the first page of the comments.
+        assert_eq!(page.comment_start.into_iter().collect::<Vec<_>>(), [(5, 12)]);
+        assert_eq!(page.lists_requested.into_iter().map(|list| list.0).collect::<Vec<_>>(), [5]);
+        let asked: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|c| if let client::Command::LoadReviews { steam_id, page } = c { Some((steam_id, page)) } else { None }).collect();
+        assert_eq!(asked, [(FRIEND, 1), (FRIEND, 2)]);
     }
 }

@@ -3,7 +3,11 @@
 //! - Files that are already correct are skipped.
 //! - On updates, chunks that didn't change are copied from the installed file
 //!   instead of downloaded (the old manifest says where they are).
-//! - Chunks download in parallel; each is verified (SHA-1) before it's written.
+//! - Chunks download in parallel; each is verified (SHA-1) before it's written,
+//!   those from a cache on the home network too.
+//! - A chunk that no server answers for is tried again until the connection is
+//!   back (see [`CUT_LIMIT`]). When a download stops, the chunks that have
+//!   arrived are still written.
 //! - New files are written to `*.sirpart` and renamed when complete, so an
 //!   interrupted install never leaves a half-written game file.
 
@@ -12,7 +16,7 @@ use crate::manifest::{Chunk, FileEntry, Manifest};
 use crate::{Error, Result, chunk, crypto};
 use futures_util::StreamExt;
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -35,6 +39,9 @@ pub struct Progress {
     /// Bytes that must come over the network.
     pub download_total: AtomicU64,
     pub downloaded: AtomicU64,
+    /// Bytes that an earlier attempt already got over the network. They are in
+    /// neither of the two above, so that they don't count as speed.
+    pub fetched_before: AtomicU64,
     /// Bytes that end up on disk (including reused/skipped).
     pub disk_total: AtomicU64,
     pub disk_done: AtomicU64,
@@ -42,6 +49,22 @@ pub struct Progress {
     pub files_done: AtomicUsize,
     pub paused: AtomicBool,
     pub cancel: AtomicBool,
+    /// With `cancel`: another download goes first and this one goes on later,
+    /// so what has arrived stays on the disk.
+    pub set_aside: AtomicBool,
+    /// With `set_aside`: the depots of another choice for the same game, which
+    /// takes the place of this one. What was added beside them goes.
+    pub next: Mutex<Option<HashSet<u32>>>,
+    /// Another version may have left files of the same size: read those that
+    /// look installed, too.
+    pub recheck: AtomicBool,
+    /// The same for single files, by their path in lower case and with `/`.
+    pub suspects: Mutex<HashSet<String>>,
+    /// Somebody waits for this download, such as the start of a game: a network
+    /// cut ends it after one round of attempts, and is not waited out.
+    pub waited_for: AtomicBool,
+    /// The folder is this download's own: what is in it was downloaded before.
+    pub fresh: AtomicBool,
     /// The download ended (done, failed or cancelled): progress updates stop.
     pub ended: AtomicBool,
     /// Bytes actually written to disk (not files found already complete),
@@ -52,6 +75,8 @@ pub struct Progress {
     /// Parallel chunk downloads.
     pub concurrency: AtomicU32,
     pub phase: std::sync::Mutex<Phase>,
+    /// Chunks come from a cache server on the home network.
+    pub from_cache: AtomicBool,
     /// Things worth telling the user that don't stop the download,
     /// e.g. a part of the game this account doesn't include.
     pub notes: std::sync::Mutex<Vec<String>>,
@@ -87,7 +112,14 @@ pub struct Report {
     pub reused_bytes: u64,
     pub downloaded_bytes: u64,
     pub removed: usize,
+    /// Symbolic links that couldn't be made; the log says why.
+    pub unlinked: usize,
 }
+
+/// How long a chunk is tried again while no server answers. A lost connection
+/// to Steam is noticed after 60 to 150 seconds and pauses the download, so this
+/// has to be longer. The time in a pause doesn't count.
+const CUT_LIMIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(180) };
 
 /// One unit of work: produce `chunk` for `file` (download or copy).
 struct Work {
@@ -177,14 +209,19 @@ fn is_windows_reserved(seg: &str) -> bool {
     false
 }
 
+/// A name that Windows can't store, or reads as something else.
+fn is_bad_on_windows(seg: &str) -> bool {
+    seg.ends_with(['.', ' ']) || seg.contains(':') || is_windows_reserved(seg)
+}
+
 fn is_valid_segment(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+    if seg.is_empty() || seg == "." || seg == ".." || (cfg!(windows) && is_bad_on_windows(seg)) {
         return false;
     }
-    if seg.contains(['/', '\\', ':', '\0']) || seg.chars().any(|c| (c as u32) < 0x20) {
+    if seg.contains(['/', '\\', '\0']) || seg.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
-    if seg.to_ascii_lowercase().ends_with(".sirpart") || is_windows_reserved(seg) {
+    if seg.to_ascii_lowercase().ends_with(".sirpart") {
         return false;
     }
     let mut comps = Path::new(seg).components();
@@ -192,6 +229,8 @@ fn is_valid_segment(seg: &str) -> bool {
 }
 
 /// Validate a single folder name (e.g. `<library>/steamapps/common/<folder>`).
+/// The same names pass where the installed games are read
+/// (`local::is_valid_folder_name`).
 pub fn validate_folder_name(name: &str) -> Result<String> {
     if !is_valid_segment(name) {
         return Err(Error::Format(format!("unsafe folder name: {name:?}")));
@@ -200,7 +239,8 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
 }
 
 /// Validate a relative manifest path (`\` normalized to `/`), allowing only
-/// non-empty `Component::Normal` segments without reserved names or `.sirpart`.
+/// non-empty `Component::Normal` segments without `.sirpart`, and on Windows
+/// without the names it reserves.
 pub fn validate_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') {
         return Err(Error::Format(format!("unsafe manifest path: {rel:?}")));
@@ -276,6 +316,65 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
+/// The place of a link inside `dir`. Only the link itself may be one, not a
+/// folder on the way to it.
+fn link_path(dir: &Path, rel: &str) -> Result<PathBuf> {
+    let rel = validate_rel_path(rel)?;
+    match rel.parent().and_then(Path::to_str).filter(|p| !p.is_empty()) {
+        Some(parent) => Ok(resolve_inside(dir, parent)?.join(rel.file_name().unwrap_or_default())),
+        None => ensure_real_dir(dir).map(|()| dir.join(rel)),
+    }
+}
+
+/// Delete `rel` if it is a symbolic link.
+fn remove_link(dir: &Path, rel: &str) -> bool {
+    link_path(dir, rel).is_ok_and(|p| fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) && fs::remove_file(p).is_ok())
+}
+
+/// Delete the file or the link that `f` stands for.
+pub fn remove_entry(dir: &Path, f: &FileEntry) -> bool {
+    if f.link.is_some() { remove_link(dir, &f.name) } else { resolve_inside(dir, &f.name).is_ok_and(|p| fs::remove_file(p).is_ok()) }
+}
+
+/// Whether the file or the link that `f` stands for is there, with the content
+/// that it has in its version.
+pub fn has_entry(dir: &Path, f: &FileEntry) -> bool {
+    if let Some(target) = &f.link {
+        return link_path(dir, &f.name).is_ok_and(|p| fs::read_link(p).is_ok_and(|t| t == Path::new(target)));
+    }
+    let Ok(path) = resolve_inside(dir, &f.name) else { return false };
+    let same_size = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == f.size);
+    same_size && f.sha.len() == 20 && sha1_file_with_buf(&path, &mut vec![0; 64 * 1024]).is_some_and(|sha| sha == f.sha)
+}
+
+/// Delete the empty folders in `dir`, and `dir` if nothing else was in it.
+pub fn remove_empty(dir: &Path) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let _ = remove_empty(&e.path());
+    }
+    fs::remove_dir(dir)
+}
+
+/// Make `rel` a symbolic link to `target`, a path from the link's own folder
+/// that may start with `..` but not leave `dir`.
+#[cfg(unix)]
+fn make_link(dir: &Path, rel: &str, target: &str) -> Result<()> {
+    let path = link_path(dir, rel)?;
+    let up = target.split('/').take_while(|s| *s == "..").count();
+    // `..` further on could follow another link out of the folder.
+    if up > validate_rel_path(rel)?.components().count() - 1 || !target.split('/').skip(up).all(is_valid_segment) {
+        return Err(Error::Format("the target is outside the install folder".into()));
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() && fs::read_link(&path)? == Path::new(target) => return Ok(()),
+        // The older version's folder: its files are gone by now.
+        Ok(m) if m.is_dir() => remove_empty(&path).map_err(|e| Error::Format(format!("a folder is in its place: {e}")))?,
+        Ok(_) => fs::remove_file(&path)?,
+        Err(_) => fs::create_dir_all(path.parent().unwrap_or(dir))?,
+    }
+    Ok(std::os::unix::fs::symlink(target, &path)?)
+}
+
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
@@ -283,7 +382,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
 
     // Run blocking manifest validation, existing-file SHA-1 checking, and `.sirpart`
     // preallocation on a blocking thread so tokio's async workers stay responsive.
-    let (jobs, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (jobs, owner, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
         let dir = dir_buf.as_path();
         let mut report = Report::default();
         ensure_real_dir(dir)?;
@@ -300,6 +399,12 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         // earlier one is skipped, so the file is never written (and its
         // temporary file renamed) twice.
         let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
+        // A link of the installed version that is a file or a folder now
+        // would be in the way.
+        let real: HashSet<String> = jobs.iter().flat_map(|j| &j.manifest.files).filter(|f| f.link.is_none()).map(|f| key_of(&f.name)).collect();
+        for f in jobs.iter().filter_map(|j| j.old.as_ref()).flat_map(|m| &m.files).filter(|f| f.link.is_some() && real.contains(&key_of(&f.name))) {
+            remove_link(dir, &f.name);
+        }
         let mut owner: HashMap<String, usize> = HashMap::new();
         for (i, job) in jobs.iter().enumerate() {
             for f in job.manifest.files.iter().filter(|f| !f.directory) {
@@ -308,10 +413,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         }
 
         // Plan: which files need work, and where each chunk comes from.
-        let mut files: Vec<(PathBuf, String, FileEntry)> = Vec::new();
+        let mut files: Vec<(PathBuf, String, FileEntry, usize)> = Vec::new();
         let mut work: Vec<Work> = Vec::new();
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
+        let suspects = std::mem::take(&mut *progress_plan.suspects.lock().unwrap());
         for (job_index, job) in jobs.iter().enumerate() {
             let key = Arc::new(crypto::DepotKey::new(&job.key)?);
             let mut old_files: HashMap<String, &FileEntry> = HashMap::new();
@@ -332,7 +438,8 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     }
                 }
             }
-            for f in &job.manifest.files {
+            // Links are made at the end.
+            for f in job.manifest.files.iter().filter(|f| f.link.is_none()) {
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
                     fs::create_dir_all(&path)?;
@@ -340,23 +447,45 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     continue;
                 }
                 let fkey = key_of(&f.name);
-                if f.link.is_some() || owner.get(&fkey) != Some(&job_index) {
+                if owner.get(&fkey) != Some(&job_index) {
                     continue;
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
                 report.files += 1;
                 // Unchanged since the installed version and the size matches: trust it.
-                let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
+                let same_as_old = !progress_plan.recheck.load(Ordering::Relaxed) && !suspects.contains(&fkey) && old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
                 let size_ok = fs::symlink_metadata(&path)
                     .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
                     .unwrap_or(false);
+                // What didn't come from the installed version came over the network.
+                let fetched = |c: &Chunk| if old_chunks.contains_key(c.sha.as_slice()) { 0 } else { c.compressed as u64 };
                 if size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha)) {
+                    // Without the old manifest nobody knows whether an update got this file.
+                    if !same_as_old && (job.old.is_some() || progress_plan.fresh.load(Ordering::Relaxed)) {
+                        progress_plan.fetched_before.fetch_add(f.chunks.iter().map(fetched).sum(), Ordering::Relaxed);
+                    }
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
                 }
                 let idx = files.len();
-                for c in &f.chunks {
+                // What an earlier attempt left of this file: the chunks that
+                // are there already don't come over the network again.
+                let part = part_path(&path);
+                let begun = fs::symlink_metadata(&part).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size);
+                let mut left = 0;
+                let mut chunks: Vec<&Chunk> = f.chunks.iter().collect();
+                chunks.sort_by_key(|c| c.offset);
+                for c in chunks {
+                    if progress_plan.cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    if begun && read_range(&part, c.offset, c.size as usize).is_some_and(|d| chunk::verify(&d, &c.sha)) {
+                        progress_plan.disk_done.fetch_add(c.size as u64, Ordering::Relaxed);
+                        progress_plan.fetched_before.fetch_add(fetched(c), Ordering::Relaxed);
+                        continue;
+                    }
+                    left += 1;
                     let reuse_from = if c.sha.len() == 20 {
                         old_chunks.get(c.sha.as_slice()).cloned()
                     } else {
@@ -367,13 +496,13 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     }
                     work.push(Work { file: idx, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
                 }
-                files.push((path, f.name.clone(), f.clone()));
+                files.push((path, f.name.clone(), f.clone(), left));
             }
         }
         progress_plan.files_total.store(files.len(), Ordering::Relaxed);
 
         // Pre-allocate partial files.
-        for (path, rel, f) in &files {
+        for (path, rel, f, _) in &files {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -383,15 +512,15 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             let file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
             file.set_len(f.size)?;
         }
-        // Empty files are complete immediately.
-        for (path, rel, f) in &files {
-            if f.chunks.is_empty() {
+        // Files that need no chunk (empty, or all of it was there) are complete immediately.
+        for (path, rel, _, left) in &files {
+            if *left == 0 {
                 resolve_inside(dir, rel)?;
                 finish_file(path)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok((jobs, report, files, work))
+        Ok((jobs, owner, report, files, work))
     })
     .await
     .map_err(|e| Error::Format(format!("install plan task failed: {e}")))??;
@@ -399,7 +528,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     let remaining: Arc<Vec<AtomicUsize>> = Arc::new(
         files
             .iter()
-            .map(|(_, _, f)| AtomicUsize::new(if f.chunks.is_empty() { usize::MAX } else { f.chunks.len() }))
+            .map(|(_, _, _, left)| AtomicUsize::new(if *left == 0 { usize::MAX } else { *left }))
             .collect(),
     );
 
@@ -412,9 +541,10 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     let started = Instant::now();
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
-    let writes = Arc::new(Semaphore::new(concurrency));
-    let chunk_stream = futures_util::stream::iter(work.into_iter().map(|w| {
-        let (cdn, files, remaining, open_handles, progress, reused, dir_buf) = (
+    // Closed once the download fails or stops.
+    let ended = Arc::new(Semaphore::new(0));
+    let mut chunks = futures_util::stream::iter(work.into_iter().map(|w| {
+        let (cdn, files, remaining, open_handles, progress, reused, dir_buf, ended) = (
             cdn.clone(),
             files.clone(),
             remaining.clone(),
@@ -422,53 +552,57 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             progress.clone(),
             reused.clone(),
             dir_buf.clone(),
+            ended.clone(),
         );
-        let writes = writes.clone();
         async move {
-            loop {
-                if progress.cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                if !progress.paused.load(Ordering::Relaxed) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            if ended.is_closed() {
+                return Err(Error::Cancelled);
             }
-            let data = match &w.reuse_from {
+            until_ended(&ended, wait_while_paused(&progress)).await?;
+            let reusable = match w.reuse_from.clone() {
                 Some((src, off)) => {
-                    let src = src.clone();
-                    let off = *off;
                     let size = w.chunk.size as usize;
                     let sha = w.chunk.sha.clone();
-                    let reused_data = tokio::task::spawn_blocking(move || {
-                        read_range(&src, off, size).filter(|d| chunk::verify(d, &sha))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    match reused_data {
-                        Some(d) => {
-                            reused.fetch_add(d.len() as u64, Ordering::Relaxed);
-                            d
-                        }
-                        None => {
-                            progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
-                            download(&cdn, &w, &progress, started).await?
+                    tokio::task::spawn_blocking(move || read_range(&src, off, size).filter(|d| chunk::verify(d, &sha))).await.ok().flatten()
+                }
+                None => None,
+            };
+            let data = match reusable {
+                Some(d) => {
+                    reused.fetch_add(d.len() as u64, Ordering::Relaxed);
+                    d
+                }
+                None => {
+                    if w.reuse_from.is_some() {
+                        progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
+                    }
+                    let mut cut: Option<Instant> = None;
+                    loop {
+                        match download(&cdn, &w, &progress, started, &ended).await {
+                            Ok(d) => break d,
+                            Err(e) if !unanswered(&e) => return Err(e),
+                            // The connection dropped, say: go on once it's back.
+                            Err(_) if progress.paused.load(Ordering::Relaxed) => {
+                                cut = None;
+                                until_ended(&ended, wait_while_paused(&progress)).await?;
+                            }
+                            Err(e) if progress.waited_for.load(Ordering::Relaxed) => return Err(e),
+                            Err(e) if cut.get_or_insert_with(Instant::now).elapsed() >= CUT_LIMIT => return Err(e),
+                            Err(_) => {}
                         }
                     }
                 }
-                None => download(&cdn, &w, &progress, started).await?,
             };
             let data_len = data.len() as u64;
             let file_idx = w.file;
             let chunk_offset = w.chunk.offset;
-            let permit = writes.acquire_owned().await.expect("write semaphore is never closed");
             tokio::task::spawn_blocking(move || -> Result<()> {
-                let _permit = permit;
-                if progress.cancel.load(Ordering::Relaxed) {
+                // The files of a cancelled download go, those of one that
+                // makes room stay.
+                if progress.cancel.load(Ordering::Relaxed) && !progress.set_aside.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                let (path, rel, _) = &files[file_idx];
+                let (path, rel, ..) = &files[file_idx];
                 let handle = {
                     let existing = open_handles.lock().unwrap().get(&file_idx).cloned();
                     match existing {
@@ -505,39 +639,57 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     }))
     .buffer_unordered(concurrency);
 
-    let mut stream = chunk_stream;
-    let mut failure = None;
-    while let Some(result) = stream.next().await {
-        if let Err(error) = result {
-            failure = Some(error);
-            break;
+    // The first failure ends the download, and so does the player: the chunks
+    // still waiting are never started, those that have arrived are written.
+    // All of them are waited for, so nothing touches the files afterwards.
+    let mut result: Result<()> = Ok(());
+    let mut look = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        let stopped = tokio::select! {
+            done = chunks.next() => match done {
+                Some(done) => done,
+                None => break,
+            },
+            _ = look.tick(), if result.is_ok() => if progress.cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) },
+        };
+        if result.is_ok() && stopped.is_err() {
+            result = stopped;
+            ended.close();
         }
     }
-    drop(stream);
-    // A dropped spawn_blocking handle does not stop its writes. Wait before
-    // returning so cancellation cleanup or a retry cannot race a part-file write.
-    if let Some(error) = failure {
-        let _drained = writes.acquire_many(concurrency as u32).await.expect("write semaphore is never closed");
-        return Err(error);
+    drop(chunks);
+    // A failure that came before the look at `cancel` doesn't count.
+    if result.is_err() && progress.cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
     }
+    result?;
     open_handles.lock().unwrap().clear();
 
-    // Remove files the new version no longer has and apply executable bits on blocking thread.
+    // Remove files the new version no longer has, make its links and apply
+    // executable bits on blocking thread.
     progress.set_phase(Phase::Finishing);
     let dir_finish = dir.to_path_buf();
-    let removed = tokio::task::spawn_blocking(move || -> usize {
+    let (removed, unlinked) = tokio::task::spawn_blocking(move || -> (usize, usize) {
         let dir = dir_finish.as_path();
         let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
         let mut removed = 0usize;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut unlinked = 0usize;
         for job in &jobs {
             if let Some(old) = &job.old {
-                let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
-                for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
-                    if let Ok(path) = resolve_inside(dir, &f.name)
-                        && fs::remove_file(path).is_ok()
-                    {
-                        removed += 1;
-                    }
+                // Another depot may have the file now.
+                for f in old.files.iter().filter(|f| !f.directory && !owner.contains_key(&key_of(&f.name))) {
+                    removed += usize::from(remove_entry(dir, f));
+                }
+            }
+        }
+        #[cfg(unix)]
+        for (i, job) in jobs.iter().enumerate() {
+            // The copy of a later depot counts here too, a link or a file.
+            for f in job.manifest.files.iter().filter(|f| owner.get(&key_of(&f.name)) == Some(&i)) {
+                if let Some(Err(e)) = f.link.as_ref().map(|to| make_link(dir, &f.name, to)) {
+                    tracing::warn!("couldn't link {} to {:?}: {e}", f.name, f.link);
+                    unlinked += 1;
                 }
             }
         }
@@ -555,21 +707,51 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 }
             }
         }
-        removed
+        (removed, unlinked)
     })
     .await
     .map_err(|e| Error::Format(format!("install finishing task failed: {e}")))?;
     report.removed = removed;
+    report.unlinked = unlinked;
     report.reused_bytes = reused.load(Ordering::Relaxed);
     report.downloaded_bytes = progress.downloaded.load(Ordering::Relaxed);
     progress.set_phase(Phase::Done);
     Ok(report)
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) -> Result<Vec<u8>> {
+/// Is this an error of the connection? A refusal is an answer, and so is wrong
+/// data.
+fn unanswered(e: &Error) -> bool {
+    matches!(e, Error::Http(e) if e.status().is_none() && !e.is_builder() && !e.is_redirect())
+}
+
+/// Wait for `work`, or an error once the download has ended. What is ready at
+/// that very moment still counts: a chunk that arrived isn't thrown away.
+async fn until_ended<T>(ended: &Semaphore, work: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        biased;
+        done = work => Ok(done),
+        _ = ended.acquire() => Err(Error::Cancelled),
+    }
+}
+
+/// Hold here while the download is paused.
+async fn wait_while_paused(progress: &Progress) {
+    while progress.paused.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant, ended: &Semaphore) -> Result<Vec<u8>> {
     let mut last = None;
-    for _ in 0..3 {
-        let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
+    // The cache on the home network has one attempt, then the content servers
+    // have three.
+    let mut cached = until_ended(ended, cdn.cached_chunk(w.depot, &w.chunk.sha)).await?;
+    for _ in 0..3 + usize::from(cached.is_some()) {
+        let (raw, asked) = match cached.take() {
+            Some((raw, asked)) => (raw, Some(asked)),
+            None => (until_ended(ended, cdn.chunk(w.depot, &w.chunk.sha)).await??, None),
+        };
         let len = raw.len() as u64;
         let key = w.key.clone();
         let sha = w.chunk.sha.clone();
@@ -584,10 +766,15 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
         })
         .await
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
+        if let Some(asked) = asked {
+            cdn.judge_cache(asked, matches!(decoded, Ok(Some(_))));
+        }
         match decoded {
             Ok(Some(data)) => {
+                progress.from_cache.store(cdn.uses_cache(), Ordering::Relaxed);
                 let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                throttle(progress, total, started).await;
+                // Once the download has ended there is no rate to keep.
+                let _ = until_ended(ended, throttle(progress, total, started)).await;
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -598,7 +785,7 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
 }
 
 /// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
+pub async fn throttle(progress: &Progress, total: u64, started: Instant) {
     let limit = progress.limit_kbps.load(Ordering::Relaxed);
     if limit == 0 {
         return;
@@ -793,9 +980,7 @@ mod exec_tests {
             size: bytes.len() as u64,
             sha: Sha1::digest(bytes).to_vec(),
             chunks: vec![],
-            directory: false,
-            executable: false,
-            link: None,
+            ..Default::default()
         };
         let m = Manifest {
             depot: 1,
@@ -828,9 +1013,8 @@ mod security_tests {
             size: 0,
             sha: Sha1::digest(b"").to_vec(),
             chunks: vec![],
-            directory: false,
             executable: true,
-            link: None,
+            ..Default::default()
         }
     }
 
@@ -850,12 +1034,9 @@ mod security_tests {
             "sub/./dot.txt",
             "/abs_escaped.txt",
             r"\abs_escaped.txt",
-            r"C:\evil.dll",
-            "C:evil.dll",
             "bad\0name.txt",
-            "CON",
-            "sub/NUL.txt",
-            "com1.bin",
+            "bad\nname.txt",
+            "sub//twice.txt",
             "game.exe.sirpart",
             "GAME.EXE.SIRPART",
         ] {
@@ -865,6 +1046,20 @@ mod security_tests {
             assert!(res.is_err(), "expected {bad:?} to be rejected");
         }
         assert!(!root.join("escaped.txt").exists());
+
+        // Only Windows has a problem with these. Elsewhere they are files like
+        // any other, inside the folder.
+        let names = [r"C:\evil.dll", "C:evil.dll", "CON", "sub/NUL.txt", "com1.bin", "lua/aux.lua", "etc.", "a /b ", "shot 12:30.png"];
+        for name in names {
+            let m = Manifest { depot: 1, gid: 1, files: vec![empty_file(name)], ..Default::default() };
+            let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+            let res = install(cdn.clone(), &dir, vec![job], Arc::new(Progress::default())).await;
+            assert_eq!(res.is_ok(), !cfg!(windows), "{name:?}: {res:?}");
+            assert_eq!(dir.join(name.replace('\\', "/")).is_file(), !cfg!(windows), "{name:?}");
+        }
+        // The same goes for a game's own folder.
+        assert!(["CON", "etc.", "a:b"].iter().all(|name| validate_folder_name(name).is_err() == cfg!(windows)));
+        assert!(["..", ".", "", "a/b", r"a\b"].iter().all(|name| validate_folder_name(name).is_err()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -915,6 +1110,131 @@ mod security_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn makes_the_links_of_a_depot_and_changes_them_on_an_update() {
+        let root = std::env::temp_dir().join(format!("sir-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tool");
+        let link = |name: &str, to: &str| FileEntry { link: Some(to.into()), ..empty_file(name) };
+        let manifest = |gid, files| Manifest { depot: 1, gid, files, ..Default::default() };
+        let run = async |new: &Manifest, old: Option<&Manifest>| {
+            let job = DepotJob { depot: 1, manifest: new.clone(), key: vec![0; 32], old: old.cloned() };
+            install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await
+        };
+        let to = |name: &str| fs::read_link(dir.join(name)).ok().map(|p| p.to_string_lossy().into_owned());
+
+        let first = manifest(1, vec![
+            empty_file("lib/libfoo.so.1.2"),
+            link("lib/libfoo.so.1", "libfoo.so.1.2"),
+            link("bin/foo", "../lib/libfoo.so.1"),
+            link("bin/old", "foo"),
+            link("bin/tool", "foo"),
+            link("top", "lib"),
+        ]);
+        run(&first, None).await.unwrap();
+        assert_eq!(to("lib/libfoo.so.1").as_deref(), Some("libfoo.so.1.2"));
+        assert_eq!(to("bin/foo").as_deref(), Some("../lib/libfoo.so.1"));
+        assert!(dir.join("bin/foo").is_file(), "both links lead to the file");
+        // The same version again: the links on the disk aren't an error.
+        run(&first, Some(&first)).await.unwrap();
+
+        // Another target, one gone, one a file now, and a file that is a link now.
+        let second = manifest(2, vec![
+            empty_file("lib/libfoo.so.2"),
+            link("lib/libfoo.so.1", "libfoo.so.2"),
+            link("lib/libfoo.so.1.2", "libfoo.so.2"),
+            link("bin/foo", "../lib/libfoo.so.1"),
+            empty_file("bin/tool"),
+            link("top", "lib"),
+        ]);
+        run(&second, Some(&first)).await.unwrap();
+        assert_eq!(to("lib/libfoo.so.1").as_deref(), Some("libfoo.so.2"));
+        assert_eq!(to("lib/libfoo.so.1.2").as_deref(), Some("libfoo.so.2"));
+        assert!(fs::symlink_metadata(dir.join("bin/old")).is_err());
+        assert!(fs::symlink_metadata(dir.join("bin/tool")).unwrap().is_file());
+
+        // Links that would lead outside are left out, and counted.
+        let bad = ["/etc/passwd", "../../outside", "..", "lib/../../../outside", "", "a//b", "./a"];
+        let third = manifest(3, bad.iter().enumerate().map(|(i, to)| link(&format!("bad{i}"), to)).collect());
+        assert_eq!(run(&third, None).await.unwrap().unlinked, bad.len());
+        for i in 0..bad.len() {
+            assert!(fs::symlink_metadata(dir.join(format!("bad{i}"))).is_err(), "{:?}", bad[i]);
+        }
+        // Nor is one made through a folder that is itself a link.
+        run(&manifest(4, vec![link("top/evil", "libfoo.so.2")]), None).await.unwrap();
+        assert!(fs::symlink_metadata(dir.join("lib/evil")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_of_the_older_version_makes_room_for_a_link() {
+        let root = std::env::temp_dir().join(format!("sir-folder-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tool");
+        let manifest = |gid, files| Manifest { depot: 1, gid, files, ..Default::default() };
+        let run = async |new: &Manifest, old: Option<&Manifest>| {
+            let job = DepotJob { depot: 1, manifest: new.clone(), key: vec![0; 32], old: old.cloned() };
+            install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await.unwrap().unlinked
+        };
+        let first = manifest(1, vec![empty_file("lib/liba.so"), empty_file("lib64/liba.so"), empty_file("lib64/gst/libb.so")]);
+        let second = manifest(2, vec![empty_file("lib/liba.so"), FileEntry { link: Some("lib".into()), ..empty_file("lib64") }]);
+        assert_eq!(run(&first, None).await, 0);
+        // The player's own file in the old folder stays, and so does the folder.
+        fs::write(dir.join("lib64/gst/mine.txt"), b"mine").unwrap();
+        assert_eq!(run(&second, Some(&first)).await, 1);
+        assert_eq!(fs::read(dir.join("lib64/gst/mine.txt")).unwrap(), b"mine");
+        // Without it, installing the version again is enough.
+        fs::remove_file(dir.join("lib64/gst/mine.txt")).unwrap();
+        assert_eq!(run(&second, Some(&second)).await, 0);
+        assert!(fs::symlink_metadata(dir.join("lib64")).unwrap().file_type().is_symlink() && dir.join("lib64/liba.so").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_later_depot_wins_for_links_too() {
+        let root = std::env::temp_dir().join(format!("sir-link-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let link = |to: &str| FileEntry { link: Some(to.into()), ..empty_file("lib/x") };
+        for (name, first, second, target) in [("file", link("a"), empty_file("lib/x"), None), ("link", empty_file("lib/x"), link("b"), Some("b")), ("links", link("a"), link("b"), Some("b"))] {
+            let dir = root.join(name);
+            // The second time finds what the first has installed.
+            for again in [false, true] {
+                let job = |depot, f: &FileEntry| {
+                    let manifest = Manifest { depot, gid: 1, files: vec![f.clone()], ..Default::default() };
+                    DepotJob { depot, old: again.then(|| manifest.clone()), manifest, key: vec![0; 32] }
+                };
+                install(Arc::new(Cdn::new(vec![])), &dir, vec![job(1, &first), job(2, &second)], Arc::new(Progress::default())).await.unwrap();
+                assert_eq!(fs::read_link(dir.join("lib/x")).ok().as_deref(), target.map(Path::new), "{name}");
+                assert!(fs::symlink_metadata(dir.join("lib/x")).is_ok(), "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_an_update_moves_to_another_depot_stays() {
+        let root = std::env::temp_dir().join(format!("sir-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = |depot, gid, names: &[&str]| Manifest { depot, gid, files: names.iter().map(|n| empty_file(n)).collect(), ..Default::default() };
+        let old = [manifest(1, 1, &["a.pak", "gone.pak"]), manifest(2, 1, &["b.pak"])];
+        // The depot that gets the file comes before the one that had it, and after it.
+        for (name, new) in [("after", [manifest(1, 2, &[]), manifest(2, 2, &["a.pak", "b.pak"])]), ("before", [manifest(1, 2, &["b.pak", "a.pak"]), manifest(2, 2, &[])])] {
+            let dir = root.join(name);
+            let run = async |new: &[Manifest; 2], old: Option<&[Manifest; 2]>| {
+                let jobs = (0..2).map(|i| DepotJob { depot: new[i].depot, manifest: new[i].clone(), key: vec![0; 32], old: old.map(|o| o[i].clone()) });
+                install(Arc::new(Cdn::new(vec![])), &dir, jobs.collect(), Arc::new(Progress::default())).await.unwrap().removed
+            };
+            run(&old, None).await;
+            assert_eq!(run(&new, Some(&old)).await, 1, "{name}");
+            let there: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase()).collect();
+            assert!(there.contains(&"a.pak".into()) && there.contains(&"b.pak".into()) && !there.contains(&"gone.pak".into()), "{name}: {there:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn does_not_skip_existing_file_when_manifest_sha_is_empty() {
         let root = std::env::temp_dir().join(format!("sir-aur02-sha-{}", std::process::id()));
@@ -927,15 +1247,456 @@ mod security_tests {
             name: "tampered.bin".into(),
             size: 4,
             sha: vec![],
-            chunks: vec![Chunk { sha: vec![], offset: 0, size: 4, compressed: 4 }],
-            directory: false,
-            executable: false,
-            link: None,
+            chunks: vec![Chunk { size: 4, compressed: 4, ..Default::default() }],
+            ..Default::default()
         };
         let m = Manifest { depot: 1, gid: 2, files: vec![f], ..Default::default() };
         let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A beta was given up halfway: one of its files has the size of the
+    /// installed one, which nothing on the disk tells apart.
+    #[tokio::test]
+    async fn files_of_another_version_are_found_when_asked_for() {
+        let root = std::env::temp_dir().join(format!("sir-recheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.pak"), b"beta").unwrap();
+        let chunk = Chunk { sha: Sha1::digest(b"main").to_vec(), offset: 0, size: 4, compressed: 3, crc: None };
+        let file = FileEntry { size: 4, sha: Sha1::digest(b"main").to_vec(), chunks: vec![chunk], ..empty_file("a.pak") };
+        let manifest = Manifest { depot: 1, gid: 1, files: vec![file], ..Default::default() };
+        let to_fetch_with = async |recheck: bool, suspects: &[&str]| {
+            let suspects = Mutex::new(suspects.iter().map(|s| s.to_string()).collect());
+            let progress = Arc::new(Progress { recheck: AtomicBool::new(recheck), suspects, ..Default::default() });
+            let job = DepotJob { depot: 1, manifest: manifest.clone(), key: vec![0; 32], old: Some(manifest.clone()) };
+            let _ = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], progress.clone()).await;
+            progress.download_total.load(Ordering::Relaxed)
+        };
+        let to_fetch = async |recheck| to_fetch_with(recheck, &[]).await;
+        assert_eq!(to_fetch(false).await, 0, "the size is trusted");
+        assert_eq!((to_fetch_with(false, &["b.pak"]).await, to_fetch_with(false, &["a.pak"]).await), (0, 3), "but not of this file");
+        let _ = fs::remove_file(dir.join("a.pak.sirpart"));
+        assert_eq!(to_fetch(true).await, 3);
+        fs::write(dir.join("a.pak"), b"main").unwrap();
+        assert_eq!(to_fetch(true).await, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_file_goes_on_from_the_chunks_that_are_there() {
+        let root = std::env::temp_dir().join(format!("sir-parts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| FileEntry {
+            size: 8,
+            sha: Sha1::digest(b"aaaabbbb").to_vec(),
+            chunks: [(&b"aaaa"[..], 0), (b"bbbb", 4)].map(|(d, offset)| Chunk { sha: Sha1::digest(d).to_vec(), offset, size: 4, compressed: 3, crc: None }).to_vec(),
+            ..empty_file(name)
+        };
+        // No server: only what is on the disk can be used.
+        let run_as = async |name: &str, fresh: bool, old: Option<Manifest>| {
+            let manifest = Manifest { depot: 1, gid: 2, files: vec![entry(name)], ..Default::default() };
+            let progress = Arc::new(Progress { fresh: AtomicBool::new(fresh), ..Default::default() });
+            let done = install(Arc::new(Cdn::new(vec![])), &dir, vec![DepotJob { depot: 1, manifest, key: vec![0; 32], old }], progress.clone()).await;
+            let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            (done.is_ok(), of(&progress.download_total), of(&progress.disk_done), of(&progress.fetched_before))
+        };
+        let run = async |name: &str| run_as(name, true, None).await;
+        fs::write(dir.join("whole.pak.sirpart"), b"aaaabbbb").unwrap();
+        assert_eq!(run("whole.pak").await, (true, 0, 8, 6));
+        assert_eq!(fs::read(dir.join("whole.pak")).unwrap(), b"aaaabbbb");
+        fs::write(dir.join("half.pak.sirpart"), b"aaaa\0\0\0\0").unwrap();
+        assert_eq!(run("half.pak").await, (false, 3, 4, 3), "one chunk is left to fetch");
+        // Left over from a version of another size.
+        fs::write(dir.join("other.pak.sirpart"), b"aaaa").unwrap();
+        assert_eq!(run("other.pak").await, (false, 6, 0, 0));
+
+        // A file that got to its end counts too, but not one that may have been there all the time.
+        assert_eq!(run("whole.pak").await, (true, 0, 8, 6));
+        assert_eq!(run_as("whole.pak", false, None).await, (true, 0, 8, 0));
+        // Nor what an update had from the installed version.
+        let before = FileEntry { sha: Sha1::digest(b"bbbb").to_vec(), size: 4, chunks: vec![Chunk { offset: 0, ..entry("").chunks[1].clone() }], ..empty_file("whole.pak") };
+        let old = |file| Some(Manifest { depot: 1, gid: 1, files: vec![file], ..Default::default() });
+        assert_eq!(run_as("whole.pak", false, old(before)).await, (true, 0, 8, 3));
+        assert_eq!(run_as("whole.pak", false, old(entry("whole.pak"))).await, (true, 0, 8, 0), "it didn't change");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::cdn::local::{Answer, Local};
+
+    const KEY: [u8; 32] = [5; 32];
+    const SIZE: usize = 100_000;
+
+    fn data(i: u8) -> Vec<u8> {
+        vec![i + 1; SIZE]
+    }
+
+    fn sha(i: u8) -> Vec<u8> {
+        Sha1::digest(data(i)).to_vec()
+    }
+
+    /// A game of one file on a server of its own.
+    struct Game {
+        dir: PathBuf,
+        server: Local,
+        /// More content servers.
+        others: Vec<Local>,
+        /// The player picked the last of them.
+        picked: bool,
+        cache: Option<Local>,
+        chunks: u8,
+    }
+
+    /// A chunk as the servers have it.
+    fn packed(i: u8) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("z", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        zip.write_all(&data(i)).unwrap();
+        crypto::symmetric_encrypt_for_tests(&zip.finish().unwrap().into_inner(), &KEY, [i; 16])
+    }
+
+    impl Game {
+        fn new(name: &str, chunks: u8) -> Game {
+            let dir = std::env::temp_dir().join(format!("sir-stop-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let server = Local::start();
+            for i in 0..chunks {
+                server.serve(&sha(i), packed(i));
+            }
+            Game { dir, server, others: Vec::new(), picked: false, cache: None, chunks }
+        }
+
+        fn whole(&self) -> Vec<u8> {
+            (0..self.chunks).flat_map(data).collect()
+        }
+
+        /// Which chunks are in the unfinished file.
+        fn written(&self) -> Vec<bool> {
+            let part = fs::read(self.dir.join("game.bin.sirpart")).unwrap();
+            (0..self.chunks).map(|i| part[i as usize * SIZE..][..SIZE] == data(i)).collect()
+        }
+
+        fn start(&self, progress: &Arc<Progress>) -> tokio::task::JoinHandle<Result<Report>> {
+            let chunk = |i: u8| Chunk { sha: sha(i), offset: i as u64 * SIZE as u64, size: SIZE as u32, compressed: SIZE as u32, crc: None };
+            let file = FileEntry {
+                name: "game.bin".into(),
+                size: self.chunks as u64 * SIZE as u64,
+                sha: Sha1::digest(self.whole()).to_vec(),
+                chunks: (0..self.chunks).map(chunk).collect(),
+                ..Default::default()
+            };
+            let job = DepotJob { depot: 1, manifest: Manifest { files: vec![file], ..Default::default() }, key: KEY.to_vec(), old: None };
+            let cache: Vec<_> = self.cache.iter().map(Local::addr).collect();
+            let hosts: Vec<&str> = std::iter::once(&self.server).chain(&self.others).map(|s| s.host.as_str()).collect();
+            let mut cdn = Cdn::plain(&hosts);
+            if self.picked {
+                cdn = cdn.prefer(hosts.last().unwrap());
+            }
+            let (cdn, dir, progress) = (Arc::new(cdn.with_cache(&cache)), self.dir.clone(), progress.clone());
+            tokio::spawn(async move { install(cdn, &dir, vec![job], progress).await })
+        }
+    }
+
+    impl Drop for Game {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn progress(limit_kbps: u64) -> Arc<Progress> {
+        Arc::new(Progress { concurrency: AtomicU32::new(4), limit_kbps: AtomicU64::new(limit_kbps), ..Default::default() })
+    }
+
+    async fn after(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_is_waited_out() {
+        let game = Game::new("cut", 8);
+        game.server.set(Answer::Half);
+        let task = game.start(&progress(0));
+        after(600).await;
+        game.server.set(Answer::HangUp);
+        // By then every chunk has failed at all five attempts.
+        after(4000).await;
+        assert!(!task.is_finished());
+        game.server.set(Answer::Chunk);
+        task.await.unwrap().unwrap();
+        assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+    }
+
+    #[tokio::test]
+    async fn a_cut_that_lasts_ends_the_download() {
+        let game = Game::new("long-cut", 40);
+        game.server.set(Answer::HangUp);
+        let begun = Instant::now();
+        let result = game.start(&progress(0)).await.unwrap();
+        assert!(matches!(result, Err(Error::Http(_))), "{result:?}");
+        assert!(begun.elapsed() > CUT_LIMIT);
+        // Two or three rounds of five attempts for four chunks. The others are never started.
+        assert!(game.server.asked() <= 60, "{}", game.server.asked());
+    }
+
+    #[tokio::test]
+    async fn a_cut_ends_a_download_that_somebody_waits_for() {
+        let game = Game::new("waited-for", 40);
+        game.server.set(Answer::HangUp);
+        let progress = progress(0);
+        progress.waited_for.store(true, Ordering::Relaxed);
+        let result = game.start(&progress).await.unwrap();
+        assert!(matches!(result, Err(Error::Http(_))), "{result:?}");
+        // One round of five attempts for four chunks.
+        assert!(game.server.asked() <= 20, "{}", game.server.asked());
+    }
+
+    #[tokio::test]
+    async fn a_pause_in_a_cut_may_last() {
+        let game = Game::new("pause", 8);
+        game.server.set(Answer::HangUp);
+        let progress = progress(0);
+        let task = game.start(&progress);
+        // In the second round of attempts, which end 7.5 seconds after the start.
+        after(4500).await;
+        progress.paused.store(true, Ordering::Relaxed);
+        after(4000).await;
+        // Nobody is asked in the meantime.
+        let asked = game.server.asked();
+        after(1000).await;
+        assert_eq!(game.server.asked(), asked);
+        // The time starts again: one more round may fail.
+        progress.paused.store(false, Ordering::Relaxed);
+        after(4500).await;
+        assert!(!task.is_finished());
+        game.server.set(Answer::Chunk);
+        task.await.unwrap().unwrap();
+        assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_wrong_data_ends_it_at_once() {
+        let game = Game::new("refusal", 40);
+        game.server.set(Answer::Status(403));
+        let result = game.start(&progress(0)).await.unwrap();
+        assert!(matches!(&result, Err(Error::Http(e)) if e.status().is_some()), "{result:?}");
+        assert!(game.server.asked() <= 4, "{}", game.server.asked());
+
+        let game = Game::new("wrong", 40);
+        game.server.set(Answer::WrongData);
+        let result = game.start(&progress(0)).await.unwrap();
+        assert!(matches!(result, Err(Error::Crypto(_) | Error::Format(_))), "{result:?}");
+        assert!(game.server.asked() <= 12, "{}", game.server.asked());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_doesnt_wait_for_the_network() {
+        let game = Game::new("cancel", 8);
+        game.server.set(Answer::HangUp);
+        let progress = progress(0);
+        let task = game.start(&progress);
+        after(300).await;
+        progress.cancel.store(true, Ordering::Relaxed);
+        let begun = Instant::now();
+        assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+        assert!(begun.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_counts_also_when_a_failure_comes_right_after() {
+        let game = Game::new("cancel-refusal", 8);
+        game.server.set(Answer::LateRefusal);
+        let progress = progress(0);
+        let task = game.start(&progress);
+        while game.server.asked() == 0 {
+            after(2).await;
+        }
+        progress.cancel.store(true, Ordering::Relaxed);
+        let result = task.await.unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn what_has_arrived_stays_when_another_download_goes_first() {
+        let game = Game::new("aside", 8);
+        // At 1 KB/s the first four chunks are held for minutes once they are here.
+        let first = progress(1);
+        let task = game.start(&first);
+        while first.downloaded.load(Ordering::Relaxed) < 4 * SIZE as u64 {
+            after(20).await;
+        }
+        assert_eq!(first.written.load(Ordering::Relaxed), 0);
+        first.set_aside.store(true, Ordering::Relaxed);
+        first.cancel.store(true, Ordering::Relaxed);
+        let begun = Instant::now();
+        assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert_eq!(game.written(), [true, true, true, true, false, false, false, false]);
+        // It goes on from there.
+        let second = progress(0);
+        game.start(&second).await.unwrap().unwrap();
+        assert_eq!(second.fetched_before.load(Ordering::Relaxed), 4 * SIZE as u64);
+        assert!((0..8).all(|i| game.server.asked_for(&sha(i)) == 1));
+        assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+    }
+
+    #[tokio::test]
+    async fn chunks_come_from_the_cache_at_home() {
+        let mut game = Game::new("cache", 8);
+        let cache = game.server.twin();
+        game.cache = Some(cache.clone());
+        let progress = progress(0);
+        let report = game.start(&progress).await.unwrap().unwrap();
+        assert_eq!((cache.asked(), game.server.asked()), (8, 0));
+        assert!(progress.from_cache.load(Ordering::Relaxed));
+        assert_eq!(report.downloaded_bytes, (0..8).map(|i| packed(i).len() as u64).sum::<u64>());
+        assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+    }
+
+    #[tokio::test]
+    async fn wrong_chunks_of_the_cache_are_fetched_from_a_content_server() {
+        // Not a chunk at all, or a good one that belongs elsewhere.
+        for (name, shift) in [("cache-junk", None), ("cache-mixed", Some(1))] {
+            let mut game = Game::new(name, 40);
+            let cache = Local::start();
+            for i in 0..40 {
+                cache.serve(&sha(i), shift.map_or(b"not this chunk".to_vec(), |s| packed((i + s) % 40)));
+            }
+            game.cache = Some(cache.clone());
+            let progress = progress(0);
+            game.start(&progress).await.unwrap().unwrap();
+            assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+            assert!((0..40).all(|i| game.server.asked_for(&sha(i)) == 1));
+            // Four failures, and the three requests that were under way then.
+            assert!((4..=7).contains(&cache.asked()), "{}", cache.asked());
+            assert!(!progress.from_cache.load(Ordering::Relaxed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_goes_on_when_the_cache_goes_away() {
+        for (name, end) in [("cache-off", Answer::HangUp), ("cache-hangs", Answer::Silent)] {
+            let mut game = Game::new(name, 40);
+            let cache = game.server.twin();
+            // Neither is faster, so only the failures count.
+            cache.set(Answer::Slow);
+            game.server.set(Answer::Slow);
+            game.cache = Some(cache.clone());
+            let progress = progress(0);
+            let task = game.start(&progress);
+            while cache.asked() < 12 {
+                after(5).await;
+            }
+            assert!(progress.from_cache.load(Ordering::Relaxed));
+            cache.set(end);
+            let begun = Instant::now();
+            task.await.unwrap().unwrap();
+            assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+            assert!(cache.asked() + game.server.asked() > 40 && cache.asked() < 24, "{} and {}", cache.asked(), game.server.asked());
+            assert!(!progress.from_cache.load(Ordering::Relaxed));
+            // One wait for all that were under way.
+            assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        }
+    }
+
+    /// Downloads it with this many connections. How often the cache was asked
+    /// and whether it was in use at the end.
+    async fn run(game: &Game, connections: u32) -> (usize, bool, Duration) {
+        let progress = progress(0);
+        progress.concurrency.store(connections, Ordering::Relaxed);
+        let begun = Instant::now();
+        game.start(&progress).await.unwrap().unwrap();
+        assert!(fs::read(game.dir.join("game.bin")).unwrap() == game.whole());
+        (game.cache.as_ref().unwrap().asked(), progress.from_cache.load(Ordering::Relaxed), begun.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_content_server_without_the_game_doesnt_cost_the_cache() {
+        for (name, refusal, picked) in [("lacks", 404, false), ("lacks-picked", 404, true), ("refuses-picked", 403, true)] {
+            let mut game = Game::new(name, 200);
+            game.others = (0..3).map(|_| game.server.twin()).collect();
+            game.server.set(Answer::Slow);
+            game.others.iter().for_each(|s| s.set(Answer::Slow));
+            game.others[2].set(Answer::Status(refusal));
+            game.picked = picked;
+            // It has nothing of the game yet.
+            let cache = Local::start();
+            cache.set(Answer::Miss);
+            game.cache = Some(cache);
+            let (asked, in_use, _) = run(&game, 16).await;
+            let refused = game.others[2].asked();
+            assert!(in_use && refused <= 20, "{name}: {refused}");
+            // All chunks but the few that compare the content servers with it.
+            assert!((195..=200).contains(&(asked - refused)), "{name}: {asked}, {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_cache_is_left_for_the_content_servers() {
+        // The first is slower than a single connection to the content server. The
+        // second is faster than that, but not than 16 of them.
+        for (name, chunks, cache, server, most) in
+            [("slow-cache", 64, Answer::After(1900), Answer::Chunk, 20), ("slower-cache", 240, Answer::After(600), Answer::Slow, 80)]
+        {
+            let mut game = Game::new(name, chunks);
+            game.cache = Some(game.server.twin());
+            game.cache.as_ref().unwrap().set(cache);
+            game.server.set(server);
+            let (asked, in_use, took) = run(&game, 16).await;
+            assert!(!in_use && asked <= most, "{name}: {asked} in {took:?}");
+        }
+    }
+
+    // Windows takes 2 s to say that a port is closed, so a cut is never short there.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_cache_is_used_again_after_a_short_cut() {
+        let mut game = Game::new("short-cut", 240);
+        let cache = game.server.twin();
+        game.cache = Some(cache.clone());
+        let both = |answer| {
+            game.server.set(answer);
+            cache.set(answer);
+        };
+        both(Answer::After(200));
+        let cut = async {
+            after(700).await;
+            both(Answer::HangUp);
+            after(500).await;
+            both(Answer::After(200));
+        };
+        let ((_, in_use, _), ()) = tokio::join!(run(&game, 16), cut);
+        assert!(in_use);
+        assert!(cache.asked() > game.server.asked(), "{} and {}", cache.asked(), game.server.asked());
+    }
+
+    #[tokio::test]
+    async fn a_silent_cache_holds_a_single_connection_once() {
+        let mut game = Game::new("silent-cache", 8);
+        let cache = Local::start();
+        cache.set(Answer::Silent);
+        game.cache = Some(cache);
+        let (asked, in_use, took) = run(&game, 1).await;
+        // Two seconds of waiting, and sixteen if every chunk asked.
+        assert!(asked == 1 && !in_use && took < Duration::from_secs(12), "{asked} in {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_keeps_the_chunks_under_way() {
+        let mut game = Game::new("under-way", 3);
+        // The server doesn't have the fourth, and the others are held by the limit until then.
+        game.chunks = 4;
+        let result = game.start(&progress(1)).await.unwrap();
+        assert!(matches!(result, Err(Error::Http(_))), "{result:?}");
+        assert_eq!(game.written(), [true, true, true, false]);
     }
 }

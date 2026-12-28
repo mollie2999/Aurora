@@ -48,11 +48,17 @@ pub fn set_surface(kind: SurfaceKind) {
     }
 }
 
-/// Start the background input capture thread once.
+/// Start the background input capture thread, unless it runs already (it ends
+/// when the game drops its last Vulkan instance).
 pub fn ensure_started() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("aurora-vk-overlay-input".into()).spawn(input_loop);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("aurora-vk-overlay-input".into()).spawn(|| {
+        if input_loop() {
+            STARTED.store(false, Ordering::SeqCst);
+        }
     });
 }
 
@@ -771,6 +777,15 @@ pub fn vk_to_keysym(vk: u32) -> Option<u64> {
     }
 }
 
+/// The same key on the numpad: the app names a digit and Enter without saying where.
+fn numpad_keysym(vk: u32) -> Option<u64> {
+    match vk {
+        0x0D => Some(0xff8d),
+        0x30..=0x39 => Some(0xffb0 + (vk - 0x30) as u64),
+        _ => None,
+    }
+}
+
 fn push_event(events: &mut Vec<Input>, held: &mut HeldInputs, e: Input) {
     held.record(&e);
     if let (Input::Move { .. }, Some(Input::Move { .. })) = (&e, events.last()) {
@@ -792,8 +807,8 @@ fn scale_point(x: i32, y: i32, win_w: u32, win_h: u32) -> (f32, f32) {
     scale_point_f32(x as f32, y as f32, win_w, win_h)
 }
 
-fn combo_matches(keymap: &[u8; 32], req_mods: u8, kc_key: u8, mods_kc: (u8, u8, u8, u8, u8, u8)) -> bool {
-    if kc_key == 0 || !key_down(keymap, kc_key) {
+fn combo_matches(keymap: &[u8; 32], req_mods: u8, kc_key: [u8; 2], mods_kc: (u8, u8, u8, u8, u8, u8)) -> bool {
+    if !kc_key.iter().any(|kc| key_down(keymap, *kc)) {
         return false;
     }
     let shift = key_down(keymap, mods_kc.0) || key_down(keymap, mods_kc.1);
@@ -938,8 +953,8 @@ unsafe fn handle_xkey_event(
     x11: &X11,
     mut k: XKeyEvent,
     down: bool,
-    cur_ov: (u8, u32, u8),
-    cur_sh: (u8, u32, u8),
+    cur_ov: (u8, u32, [u8; 2]),
+    cur_sh: (u8, u32, [u8; 2]),
     mods: &mut u8,
     latch: &mut HotkeyLatch,
     held: &mut HeldInputs,
@@ -1018,7 +1033,8 @@ fn wait_native_wayland(logged_once: &mut bool) {
     }
 }
 
-fn input_loop() {
+/// Returns whether it may run again later (false: no X11 to read from).
+fn input_loop() -> bool {
     let mut wayland_logged = false;
     let x11_opt = unsafe { X11::load() };
     let dpy = x11_opt
@@ -1027,7 +1043,7 @@ fn input_loop() {
         .unwrap_or(std::ptr::null_mut());
     if dpy.is_null() {
         wait_native_wayland(&mut wayland_logged);
-        return;
+        return shared().is_shutdown();
     }
     let x11 = x11_opt.unwrap();
     OUR_DISPLAY.store(dpy as usize, Ordering::Release);
@@ -1049,12 +1065,12 @@ fn input_loop() {
     let mods_kc = (kc_shift_l, kc_shift_r, kc_ctrl_l, kc_ctrl_r, kc_alt_l, kc_alt_r);
     let kc_esc = unsafe { (x11.XKeysymToKeycode)(dpy, 0xff1b) };
 
-    let resolve_kc = |vk: u32| -> u8 {
-        vk_to_keysym(vk).map(|s| unsafe { (x11.XKeysymToKeycode)(dpy, s) }).unwrap_or(0)
+    let resolve_kc = |vk: u32| -> [u8; 2] {
+        [vk_to_keysym(vk), numpad_keysym(vk)].map(|s| s.map(|s| unsafe { (x11.XKeysymToKeycode)(dpy, s) }).unwrap_or(0))
     };
-    let mut cur_ov = (0u8, 0u32, 0u8);
-    let mut cur_sh = (0u8, 0u32, 0u8);
-    let refresh_keys = |ov: &mut (u8, u32, u8), sh: &mut (u8, u32, u8)| {
+    let mut cur_ov = (0u8, 0u32, [0u8; 2]);
+    let mut cur_sh = (0u8, 0u32, [0u8; 2]);
+    let refresh_keys = |ov: &mut (u8, u32, [u8; 2]), sh: &mut (u8, u32, [u8; 2])| {
         let (om, ovk) = shared().overlay_hotkey();
         if (om, ovk) != (ov.0, ov.1) {
             *ov = (om, ovk, resolve_kc(ovk));
@@ -1526,6 +1542,7 @@ fn input_loop() {
     }
 
     unsafe { (x11.XCloseDisplay)(dpy) };
+    true
 }
 
 #[cfg(test)]
@@ -1567,6 +1584,22 @@ mod tests {
             (i < 2).then(|| unsafe { std::ptr::read_unaligned(ptr.add(i)) })
         });
         assert_eq!(res, (-3.5, 8.25));
+    }
+
+    #[test]
+    fn a_digit_counts_from_both_places_and_only_with_its_modifiers() {
+        assert_eq!((numpad_keysym(0x31), numpad_keysym(0x0D), numpad_keysym(0x41)), (Some(0xffb1), Some(0xff8d), None));
+        // Codes of a usual keyboard: 1 is 10, numpad 1 is 87, Ctrl is 37 and 105.
+        let mods = (50, 62, 37, 105, 64, 108);
+        let held = |codes: &[u8]| {
+            let mut keymap = [0u8; 32];
+            codes.iter().for_each(|kc| keymap[(kc / 8) as usize] |= 1 << (kc % 8));
+            combo_matches(&keymap, MOD_CTRL, [10, 87], mods)
+        };
+        assert!(held(&[37, 10]) && held(&[105, 87]));
+        assert!(!held(&[10]) && !held(&[37]) && !held(&[37, 50, 87]) && !held(&[37, 11]));
+        // A key without a code is never held.
+        assert!(!combo_matches(&[0xff; 32], 0, [0, 0], (0, 0, 0, 0, 0, 0)));
     }
 
     #[test]

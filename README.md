@@ -31,7 +31,8 @@ Store, Library, Downloads, Friends & Chat, Workshop, Steam Families, Inventory,
 Steam Cloud, Shift+Tab overlay, and Big Picture / Steam Deck UI natively on the
 GPU with [egui](https://github.com/emilk/egui) in **one process**—idling at
 **~150 MB of RAM** instead of **1.6 GB** and opening its first window in
-**0.18 s**.
+**0.18 s**. On Linux, a page of Steam's website that Aurora has no page for can
+open in a WebKitGTK process of its own, which ends with the page.
 
 - **Built for Linux & Windows:** native Wayland and X11 on Linux, per-game
   Proton selection, Vulkan Shift+Tab overlay, windowless Steam host, system tray
@@ -89,12 +90,10 @@ optionally IsThereAnyDeal if you supply your own API key. You can also test
 everything safely first with `aurora --demo` without signing in.
 
 ### Will Aurora get me banned in VAC, Easy Anti-Cheat, or BattlEye games?
-Aurora does not modify games or inject into anti-cheat. By default on Linux,
-Aurora launches games through the windowless Steam host using Valve's own
-installed Steam engine; the first time you try an anti-cheat title on the
-headless host, Aurora shows an explicit warning about potential launch
-failures, kicks, or bans. Valve's official Steam client remains available
-whenever you prefer to run anti-cheat titles through the standard Steam UI.
+Aurora does not modify games or inject into anti-cheat. Games with anti-cheat
+start through Valve's official Steam client by default. You can pick the
+windowless Steam host for a single game under **Manage › Launch route**; Aurora
+then warns you once about launch failures, kicks and bans before it starts.
 
 ### Why do I still need Steam installed on Linux?
 Aurora reuses your existing Steam installation on disk for **Proton**, shader
@@ -127,10 +126,18 @@ On Linux, games with both builds installed use the native build by default.
 **Manage › Compatibility** switches a game to Proton or to a specific Proton
 version. On Windows, games run natively.
 
-The first time you try an anti-cheat game on the headless host, Aurora asks
-you to acknowledge the risk of launch failures, kicks or bans. The official
-Steam client is still available for games that need it. Compatible games can
-also start when the host is unavailable.
+Aurora installs, updates and removes Proton, the Steam Linux Runtimes and the
+common redistributables (Visual C++, DirectX) itself: see **Settings ›
+Library**. Proton and the runtimes can be moved to another library folder in
+**Settings › Storage**. The files go into your Steam folder with the same
+records, so the official client uses them too. When a game needs one that isn't
+there, Aurora asks before its first start and names the size. While the
+official client is open, Aurora leaves the installed ones to it.
+
+Games with anti-cheat start through the official Steam client. **Manage ›
+Launch route** changes that for one game; the first launch on the windowless
+host then asks you to acknowledge the risk of launch failures, kicks or bans.
+Compatible games can also start when the host is unavailable.
 
 ## Benchmarks
 
@@ -180,7 +187,20 @@ Get the latest build from
 > Steam engine for the headless launch path. Use a native package or AppImage
 > for the smoothest host Steam, Proton, and in-game overlay integration.
 
-Store trailers on Linux need `ffmpeg`, and `libpulse` for sound.
+Store trailers and game recordings on Linux need `ffmpeg`, and `libpulse` for
+sound. `ffmpeg` also reads the AVIF pictures in the descriptions of games.
+Making a video file of a clip needs `ffmpeg` on Windows too.
+
+Pages that only Steam's website has open in Aurora, signed in, when WebKitGTK
+4.1 is installed (`webkit2gtk-4.1` on Arch, `libwebkit2gtk-4.1-0` on Debian and
+Ubuntu), otherwise in your browser. The Steam Desktop theme shows them in the
+main window, the others in a second one. In that theme Settings > Interface can
+also put Steam's own pages in place of Aurora's store, community and profiles;
+one open page takes about 0.7 GB of memory. The cart and adding funds use the
+second window: a payment goes on to PayPal or a bank there, and the window stays
+open if you exit Aurora meanwhile. A link in the cart opens the browser instead.
+After an update from 1.0.0-rc8 or older, all of these pages stay in your browser
+until you change that in Settings > Interface.
 
 ## Status
 
@@ -196,26 +216,28 @@ and package.
 | Steam desktop feature | Aurora / 1 | Coverage and limits |
 | --- | ---: | --- |
 | Sign-in and accounts | 1 | Password, Steam Guard, QR sign-in, and saved accounts. Sensitive account changes open Steam's website. |
-| Steam Families | 0.75 | Shared library, family creation, invites, and member management. Parental controls and purchase requests open Steam's website. |
+| Steam Families | 0.75 | Shared library, family creation, invites, and member management. The family's playtime and requests can be read; answering a request opens Steam's website. |
+| Family View and parental controls | 0.75 | Closed games, parts of Steam, and playtime limits apply to every way of opening or starting something, also without a connection. The PIN ends Family View until Aurora closes. The limits are changed on Steam's website. Not yet tried with a real family. |
 | Offline mode and reconnecting | 0.75 | Cached library, offline launches for supported games, and automatic reconnect. Steam's handling of reported offline playtime is unconfirmed. |
-| Library and collections | 0.75 | Search, filters, non-Steam shortcuts, synced static collections, and optional hiding of the What's new shelf. Steam's dynamic collections are read-only. |
+| Library and collections | 0.75 | Search, filters, non-Steam shortcuts, synced collections, and optional hiding of the What's new shelf. Steam's dynamic collections are filled by their filters; the Steam Desktop theme can make them and change their filters. |
 | Downloads, installs, and storage | 1 | Queued and resumable downloads, drag reordering, scheduled updates, file verification, library moves, and backup and restore. Local network game transfers are outside Aurora's scope. |
-| Store and purchases | 1 | Search, trailers, wishlist, Discovery Queue, Points Shop, and review writing. Payment is handled on Steam's website. |
-| Friends and chat | 0.75 | Friends list, presence, invites, direct messages, and group text chats. Voice channels are visible in group chat, with no support for voice calls. |
-| Community | 0.75 | Activity feed, profile editing, game hubs, guides, and discussion browsing. Some community actions still open Steam's website. |
+| Store and purchases | 1 | Search, trailers, wishlist, Discovery Queue, Points Shop, and review writing. The Steam Desktop theme has Steam's charts. Payment is handled on Steam's website, on Linux in Aurora's own window. |
+| Friends and chat | 0.75 | Friends list, presence, invites, direct messages, and group text chats. Aurora has no connection to Steam's voice servers yet: its buttons for voice chat open Steam's web chat in Chrome, Chromium or Edge. |
+| Community | 0.75 | Activity feed, profile editing, game hubs, guides, discussions, and Steam groups. Posting and joining have not been tried with a real account. Some community actions still open Steam's website. |
 | Workshop | 0.75 | Browse, subscribe, and download mods. Publishing support covers single-file uploads through the in-game API. |
 | Inventory, trading, and Market | 0.5 | View inventory, check prices, list items, and send basic trade offers. The trade inbox and Market browsing open Steam's website. |
 | Steam Cloud | 1 | Per-game sync, conflict resolution with local backups, and viewing and deleting remote saves. |
-| Game launch and Proton | 1 | Native Linux launches and per-game Proton selection. The windowless Steam host is the default when available. Anti-cheat games show a first-launch warning. |
+| Game launch and Proton | 1 | Native Linux launches, per-game Proton selection, and installing Proton and the Steam Linux Runtimes. The windowless Steam host is the default when available. Anti-cheat games use the official client unless you choose the host for a game. |
 | In-game Steam features | 0.75 | Achievements, stats, lobbies, and other Steamworks features on supported routes. Aurora's own implementation lacks Steam Datagram Relay for modern multiplayer. |
-| Steam Input | 0.5 | Controller testing, calibration, per-game overrides, community layouts, and binding editing. In-game support depends on the game and launch route. |
+| Steam Input | 0.75 | Controller testing, calibration, per-game overrides, community layouts, and in the Steam Desktop theme an editor for layouts with activators, action sets, layers, and mode shifts. What works in a game depends on the launch route. |
 | Shift+Tab overlay | 1 | In-game rendering on supported Windows games and via a Vulkan layer on Linux, with a window fallback on some launch paths. Includes notes, screenshots, and an FPS counter. An in-game browser is outside Aurora's scope. |
-| Desktop integration | 0.75 | Desktop notifications and tray menus on Windows and supported Linux desktops. Registering Aurora as the `steam://` link handler is Windows-only. |
+| Desktop integration | 0.75 | Tray menus and a `steam://` link handler on Windows and Linux. On Linux also notifications through the desktop while the window is hidden, and starting with the session, in the tray if you like. The Flatpak has no link handler or autostart switch. |
 | Settings, languages, and updates | 0.75 | English, French, Spanish, Russian, and Simplified Chinese UI. Windows installer updates automatically; Linux AppImage supports Gear Lever / `.zsync` updates. |
-| Steam Broadcast | 0.25 | Aurora can watch live broadcasts on Linux. Hosting broadcasts is unavailable. |
+| Soundtracks | 0.75 | The Steam Desktop theme shows the tracks of an album and plays them, on Linux and with FFmpeg installed. The other themes only install albums. |
+| Steam Broadcast | 0.25 | Aurora can watch live broadcasts and the games of friends on Linux. Hosting broadcasts is unavailable. |
 | Big Picture | 0.75 | Fullscreen Library, Store, Downloads, Friends, text chat, and settings with controller and keyboard navigation. |
-| Remote Play | 0 | No game streaming or Remote Play Together. |
-| Game Recording | 0 | No gameplay clip recording. |
+| Remote Play | 0.25 | Invitations to Remote Play Together and Steam Link open in Valve's own programs. Aurora streams no games. |
+| Game Recording | 0.25 | In the Steam Desktop theme: plays what Steam recorded on this computer, cuts clips and exports them to MP4. Recording itself is Steam's, for games started through the official client. Not tried yet with a recording of Steam's own. |
 
 Open Big Picture with the monitor button, the app menu, the controller's
 Guide button while Aurora is focused, or `aurora --bigpicture`. Use
@@ -238,7 +260,7 @@ Needs [Rust](https://rustup.rs). On Linux, install the libudev development packa
 ```sh
 git clone https://github.com/mollie2999/Aurora.git
 cd Aurora
-cargo build --release -p aurora -p steamhost
+cargo build --release -p aurora -p steamhost -p html_helper
 target/release/aurora            # sign in with your account
 target/release/aurora --demo     # sample data, no sign-in
 ```

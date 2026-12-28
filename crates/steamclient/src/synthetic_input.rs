@@ -1,8 +1,10 @@
-//! Translate legacy controller bindings into keyboard and mouse input for the
-//! foreground game. Keep track of injected presses so they can be released.
-use crate::{legacy::Sample, overlay, pads};
+//! Send the keys and the mouse of the controller layout to the game that has
+//! the keyboard. What was pressed is remembered so that it can be released.
+use crate::{layout, overlay, pads};
 use std::{collections::BTreeSet, mem::size_of, thread, time::Duration};
-use vdf::controller::{Control, LegacyMap, Output};
+use vdf::controller::engine::{Key, Menu};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -11,53 +13,8 @@ use windows::Win32::UI::{
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
     },
-    WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos},
 };
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Button {
-    Key(u16),
-    Mouse(u8),
-}
-
-#[derive(Default)]
-struct Frame {
-    buttons: BTreeSet<Button>,
-    wheel: BTreeSet<(Control, i8)>,
-    motion: [f32; 2],
-}
-
-impl Frame {
-    fn from_sample(sample: Sample, layout: &LegacyMap) -> Self {
-        let mut frame = Self::default();
-        for (&control, outputs) in &layout.0 {
-            let pressed = sample.pressed(control);
-            for output in outputs {
-                match *output {
-                    Output::Key(key) if pressed => {
-                        frame.buttons.insert(Button::Key(key));
-                    }
-                    Output::MouseButton(button) if pressed => {
-                        frame.buttons.insert(Button::Mouse(button));
-                    }
-                    Output::Wheel(direction) if pressed => {
-                        frame.wheel.insert((control, direction));
-                    }
-                    Output::MouseMove if control.vector() => {
-                        let [x, y] = sample.value(control);
-                        let deadzone = if control == Control::Gyro { 0.02 } else { 0.15 };
-                        if x.abs().max(y.abs()) > deadzone {
-                            frame.motion[0] += x;
-                            frame.motion[1] -= y;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        frame
-    }
-}
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32, dx: i32, dy: i32) -> INPUT {
     INPUT {
@@ -74,39 +31,39 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32, dx: i32, dy: i32) -> INPUT {
     }
 }
 
-impl Button {
-    fn event(self, down: bool) -> Option<INPUT> {
-        match self {
-            Button::Key(key) => {
-                let scan = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX) };
-                let mut flags = KEYBD_EVENT_FLAGS::default();
-                if scan >> 8 == 0xe0 {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
-                }
-                if !down {
-                    flags |= KEYEVENTF_KEYUP;
-                }
-                Some(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(key),
-                            dwFlags: flags,
-                            ..Default::default()
-                        },
+fn event(key: Key, down: bool) -> Option<INPUT> {
+    match key {
+        Key::Key(key) => {
+            let scan = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX) };
+            let mut flags = KEYBD_EVENT_FLAGS::default();
+            if matches!(scan >> 8, 0xe0 | 0xe1) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            Some(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(key),
+                        // Games that read raw input or DirectInput go by the scan code.
+                        wScan: (scan & 0xff) as u16,
+                        dwFlags: flags,
+                        ..Default::default()
                     },
-                })
-            }
-            Button::Mouse(button) => {
-                let (press, release, data) = match button {
-                    1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
-                    2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
-                    3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
-                    4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(button - 3)),
-                    _ => return None,
-                };
-                Some(mouse(if down { press } else { release }, data, 0, 0))
-            }
+                },
+            })
+        }
+        Key::Mouse(button) => {
+            let (press, release, data) = match button {
+                1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(button - 3)),
+                _ => return None,
+            };
+            Some(mouse(if down { press } else { release }, data, 0, 0))
         }
     }
 }
@@ -121,68 +78,68 @@ fn game_has_focus() -> bool {
     foreground_pid == std::process::id() && !overlay::is_open()
 }
 
-fn bindings() -> (u64, LegacyMap) {
-    let (revision, mut layout) = pads::synthetic_layout();
-    for outputs in layout.0.values_mut() {
-        outputs.retain(|output| {
-            matches!(
-                output,
-                Output::Key(_) | Output::MouseButton(_) | Output::Wheel(_) | Output::MouseMove
-            )
-        });
+/// Put the pointer on a place of the game's window, 0 to 1.
+fn point_at([x, y]: [f32; 2]) {
+    let window = unsafe { GetForegroundWindow() };
+    let mut area = RECT::default();
+    if unsafe { GetClientRect(window, &mut area) }.is_err() {
+        return;
     }
-    layout.0.retain(|_, outputs| !outputs.is_empty());
-    (revision, layout)
+    let mut at = POINT { x: (x * (area.right - 1) as f32) as i32, y: (y * (area.bottom - 1) as f32) as i32 };
+    if unsafe { ClientToScreen(window, &mut at) }.as_bool() {
+        let _ = unsafe { SetCursorPos(at.x, at.y) };
+    }
+}
+
+fn on_screen(menu: &Menu) -> overlay::wire::Menu {
+    overlay::wire::Menu {
+        radial: menu.radial,
+        labels: menu.labels,
+        selected: menu.selected.map(|n| n as u32),
+        at: menu.at,
+        place: menu.place,
+        scale: menu.scale,
+        opacity: menu.opacity,
+        items: menu.items.clone(),
+    }
 }
 
 fn run() {
-    let (mut revision, mut layout) = bindings();
-    let mut held = BTreeSet::<Button>::new();
-    let mut wheel = BTreeSet::new();
-    let mut motion_remainder = [0.0; 2];
+    let mut held = BTreeSet::<Key>::new();
+    let mut rest = [0.0f32; 2];
+    let mut had_focus = false;
+    let mut menus = Vec::new();
     loop {
-        if pads::synthetic_revision() != revision {
-            (revision, layout) = bindings();
-        }
-        let active = !layout.0.is_empty() && game_has_focus();
-        let frame = if active {
-            pads::synthetic_pad().map(|sample| Frame::from_sample(sample, &layout))
-        } else {
-            None
-        };
-        if frame.is_none() {
-            motion_remainder = [0.0; 2];
-        }
-        let frame = frame.unwrap_or_default();
-        held.retain(|button| {
-            frame.buttons.contains(button) || !button.event(false).is_some_and(send)
-        });
-        for button in frame.buttons {
-            if !held.contains(&button) && game_has_focus() && button.event(true).is_some_and(send) {
-                held.insert(button);
+        let active = layout::runs() && game_has_focus();
+        let out = layout::outbox(active, &mut had_focus, pads::steam_input_pads);
+        held.retain(|key| out.held.contains(key) || !event(*key, false).is_some_and(send));
+        for key in out.held {
+            if !held.contains(&key) && game_has_focus() && event(key, true).is_some_and(send) {
+                held.insert(key);
             }
         }
-        for (_, direction) in frame.wheel.difference(&wheel) {
-            if game_has_focus() {
-                send(mouse(
-                    MOUSEEVENTF_WHEEL,
-                    (i32::from(*direction) * 120) as u32,
-                    0,
-                    0,
-                ));
-            }
+        if let Some(place) = out.cursor {
+            point_at(place);
         }
-        wheel = frame.wheel;
-
+        if out.wheel != 0 {
+            send(mouse(MOUSEEVENTF_WHEEL, (out.wheel * 120) as u32, 0, 0));
+        }
         let [dx, dy] = std::array::from_fn(|axis| {
-            let pixels = frame.motion[axis].clamp(-1.0, 1.0) * 12.0 + motion_remainder[axis];
-            motion_remainder[axis] = pixels.fract();
+            let pixels = out.mouse[axis] + rest[axis];
+            rest[axis] = if active { pixels.fract() } else { 0.0 };
             pixels as i32
         });
         if (dx != 0 || dy != 0) && game_has_focus() {
             send(mouse(MOUSEEVENTF_MOVE, 0, dx, dy));
         }
-        thread::sleep(Duration::from_millis(if active { 8 } else { 50 }));
+        if out.screenshot {
+            overlay::screenshot_key();
+        }
+        if out.menus != menus {
+            menus = out.menus;
+            overlay::tell_app(overlay::wire::FromGame::Menus(menus.iter().map(on_screen).collect()));
+        }
+        thread::sleep(Duration::from_millis(if active { 4 } else { 50 }));
     }
 }
 
@@ -192,47 +149,5 @@ pub(crate) fn start() {
         .spawn(run)
     {
         crate::log!("input: could not start controller keyboard and mouse worker: {error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pads::Pad;
-
-    #[test]
-    fn keeps_shared_outputs_held_until_the_last_source_is_released() {
-        let layout = LegacyMap(
-            [
-                (Control::A, vec![Output::Key(b'W'.into())]),
-                (
-                    Control::B,
-                    vec![Output::Key(b'W'.into()), Output::Wheel(-1)],
-                ),
-                (Control::RightStick, vec![Output::MouseMove]),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let frame = |buttons| {
-            Frame::from_sample(
-                Sample {
-                    pad: Pad {
-                        buttons,
-                        ry: i16::MAX,
-                        ..Pad::default()
-                    },
-                    ..Sample::default()
-                },
-                &layout,
-            )
-        };
-        let both = frame(Control::A.button() | Control::B.button());
-        let only_b = frame(Control::B.button());
-        assert!(both.buttons == BTreeSet::from([Button::Key(b'W'.into())]));
-        assert!(both.buttons == only_b.buttons);
-        assert_eq!(only_b.wheel, BTreeSet::from([(Control::B, -1)]));
-        assert_eq!(both.motion, [0.0, -1.0]);
-        assert!(frame(0).buttons.is_empty());
     }
 }

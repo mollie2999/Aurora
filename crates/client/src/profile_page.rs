@@ -22,6 +22,10 @@ pub async fn load(web: Option<&Web>, steam_id: SteamId, language: &str) -> Resul
         .await
         .map_err(|e| e.to_string())?;
     let mut page = parse(&body);
+    // Signed out, nobody gets the field, and comments for friends look closed.
+    if web.is_some_and(|w| w.me != 0) {
+        page.wall = crate::social::wall_permission(&body, steam_id);
+    }
     if !page.groups_in_common.is_empty() {
         page.common_groups = Some(async {
             let body = http.get(format!("{COMMUNITY}/profiles/{steam_id}/groupscommon/"))

@@ -3,13 +3,18 @@
 use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
+use crate::app::SteamApp;
+use crate::power::{self, Power};
 use client::Command;
 use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, DownloadPhase, DownloadStatus, Persona, PersonaState, SteamId};
+use std::sync::mpsc;
 use ui::{Theme, icons, widgets as w};
 
 const OPEN_SECS: f32 = 0.28;
+/// How long a question doesn't take a click for its answer.
+const DOUBLE_CLICK_SECS: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -18,6 +23,7 @@ enum View {
     ConfirmQuit,
     ConfirmStop(AppId),
     ConfirmSignOut,
+    ConfirmPower(Power),
 }
 
 impl View {
@@ -25,7 +31,7 @@ impl View {
         match self {
             Self::Main => None,
             Self::Power | Self::ConfirmStop(_) => Some(Self::Main),
-            Self::ConfirmQuit | Self::ConfirmSignOut => Some(Self::Power),
+            Self::ConfirmQuit | Self::ConfirmSignOut | Self::ConfirmPower(_) => Some(Self::Power),
         }
     }
 
@@ -33,6 +39,8 @@ impl View {
         menu_id(match self {
             Self::Main => "home",
             Self::Power => "leave",
+            // A second press confirms.
+            Self::ConfirmPower(_) => "confirm",
             _ => "cancel",
         })
     }
@@ -47,6 +55,11 @@ pub struct Menu {
     dir: Option<Dir>,
     press: bool,
     stick: f32,
+    /// When the view was first drawn.
+    view_since: Option<f64>,
+    /// What the computer lets us do, asked each time the menu opens.
+    possible: Vec<Power>,
+    asked: Option<mpsc::Receiver<Vec<Power>>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -68,6 +81,9 @@ impl Menu {
             dir: None,
             press: false,
             stick: 0.0,
+            view_since: None,
+            possible: Vec::new(),
+            asked: None,
         }
     }
 
@@ -79,6 +95,13 @@ impl Menu {
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
+        self.view_since = None;
+    }
+
+    /// Whether a click can answer the question yet: the second one of a double
+    /// click on the entry that asks falls on the question too.
+    fn takes_clicks(&mut self, now: f64) -> bool {
+        now - *self.view_since.get_or_insert(now) >= DOUBLE_CLICK_SECS
     }
 
     pub(super) fn back_label(&self) -> &'static str {
@@ -129,6 +152,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if menu.closing.is_some() || now - menu.opened < f64::from(OPEN_SECS) {
         ui.ctx().request_repaint();
     }
+    if f.app.demo {
+        menu.possible = Power::ALL.to_vec();
+    } else if let Ok(possible) = menu.asked.get_or_insert_with(|| power::possible(ui.ctx())).try_recv() {
+        menu.possible = possible;
+    }
     let width = (560.0 * s).min(screen.width() * 0.92);
     let (panel, outside) = drawer_panel(ui, &t, screen, width, s, e, "bp-menu");
 
@@ -156,6 +184,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
     let span = Rangef::new(panel.left() + pad, panel.right() - pad);
     let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active);
+    let clicks = menu.takes_clicks(now);
     let mut rows = DrawerRows {
         ui: &body_ui,
         theme: &t,
@@ -170,11 +199,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     let mut action = match menu.view {
         View::Main => main_rows(&mut rows, f),
-        View::Power => power_rows(&mut rows, bp.is_windowed()),
-        view => confirm_rows(&mut rows, f, view),
+        View::Power => power_rows(&mut rows, bp.is_windowed(), &menu.possible),
+        view => {
+            let (title, notes) = question(f.app, view);
+            confirm_rows(&mut rows, view, title, &notes, clicks)
+        }
     };
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
         action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
+    }
+    if active && action.is_none() && menu.view == View::ConfirmQuit && !f.app.exit_still_asks(ui.ctx()) {
+        action = Some(MenuAction::Quit);
     }
     let height = rows.y - top + 10.0 * s;
     if menu.view == View::Main && footer.is_positive() {
@@ -215,6 +250,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             bp.open(page, now);
             menu.closing = Some(now);
         }
+        Some(MenuAction::FamilyView) => {
+            crate::parental::button_clicked(f.app);
+            menu.closing = Some(now);
+        }
         Some(MenuAction::QuickAccess) => {
             bp.open_quick_access(ui.ctx(), quick_access::Section::System, now);
             return;
@@ -240,15 +279,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ui.ctx().request_repaint();
             return;
         }
+        Some(MenuAction::Power(what)) => {
+            f.app.after_saves(ui.ctx(), Some(what));
+            menu.closing = Some(now);
+        }
         Some(MenuAction::Quit) => {
-            if menu.view == View::ConfirmQuit {
-                f.app.exiting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if f.app.downloading() {
+            if menu.view != View::ConfirmQuit && f.app.exit_asks(ui.ctx()) {
                 menu.set_view(View::ConfirmQuit);
                 ui.ctx().request_repaint();
             } else {
-                f.app.request_exit(ui.ctx());
+                f.app.answer_exit(ui.ctx(), crate::app::ExitAnswer::Exit);
                 menu.closing = Some(now);
             }
         }
@@ -265,10 +305,13 @@ enum MenuAction {
     Tab(Tab),
     Page(Page),
     QuickAccess,
+    /// Out of Family View, or back into it.
+    FamilyView,
     Fullscreen,
     Leave,
     Stop(AppId),
     SignOut,
+    Power(Power),
     Quit,
 }
 
@@ -300,7 +343,7 @@ fn main_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<MenuAction> {
         })
         .count();
     let downloads = (downloads > 0).then(|| downloads.to_string()).unwrap_or_default();
-    let online = t!("{n} online", n = online);
+    let online = if state.closed(model::parental::Feature::Friends) { String::new() } else { t!("{n} online", n = online) };
     for (key, icon, tab, value) in [
         ("home", icons::HOUSE, Tab::Home, ""),
         ("library", icons::BOOKS, Tab::Library, ""),
@@ -323,6 +366,9 @@ fn main_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>) -> Option<MenuAction> {
     if rows.button(menu_id("settings"), icons::GEAR, t!("Settings"), "", false) {
         action = Some(MenuAction::Page(Page::Settings));
     }
+    if f.app.state.parental.enabled() && rows.button(menu_id("family-view"), icons::USERS_THREE, crate::parental::button_label(&f.app.state.parental), "", false) {
+        action = Some(MenuAction::FamilyView);
+    }
     rows.separator();
     if rows.button(menu_id("power"), icons::POWER, t!("Power"), icons::CARET_RIGHT, false) {
         action = Some(MenuAction::View(View::Power));
@@ -339,9 +385,25 @@ fn footer_exit(rows: &mut DrawerRows<'_>) -> bool {
     rows.button(menu_id("leave"), icons::DESKTOP, t!("Exit Big Picture"), "", false)
 }
 
-fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool) -> Option<MenuAction> {
+fn power_icon(what: Power) -> &'static str {
+    match what {
+        Power::Suspend => icons::MOON,
+        Power::TurnOff => icons::POWER,
+        Power::Restart => icons::REFRESH,
+    }
+}
+
+fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, possible: &[Power]) -> Option<MenuAction> {
     rows.heading(t!("Power"));
     let mut action = None;
+    for &what in possible {
+        if rows.button(Id::unique(("bp-menu-power", what)), power_icon(what), what.label(), "", what != Power::Suspend) {
+            action = Some(MenuAction::View(View::ConfirmPower(what)));
+        }
+    }
+    if !possible.is_empty() {
+        rows.separator();
+    }
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
     for (key, icon, label, danger, result) in [
         ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::Leave),
@@ -358,32 +420,39 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool) -> Option<MenuAction> {
     action
 }
 
-fn confirm_rows(rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View) -> Option<MenuAction> {
-    let (title, label, icon, action) = match view {
-        View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
-        View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
-        View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
-        _ => unreachable!(),
+/// The title of a question, and a text for each thing it is about.
+fn question(app: &SteamApp, view: View) -> (&'static str, Vec<String>) {
+    match view {
+        View::ConfirmQuit => (app.exit_title(), app.exit_reasons()),
+        View::ConfirmStop(id) => (t!("Stop game"), vec![game_name(&app.state, id)]),
+        View::ConfirmSignOut => (t!("Sign out of account"), Vec::new()),
+        View::ConfirmPower(what) => (what.label(), vec![power_note(&app.state, what)]),
+        View::Main | View::Power => unreachable!(),
+    }
+}
+
+/// What the question says. Steam's own doesn't name the game that runs.
+fn power_note(state: &client::State, what: Power) -> String {
+    match (state.playing.map(|id| game_name(state, id)), what) {
+        (None, _) => t!("Are you sure?").into(),
+        (Some(game), Power::Suspend) => t!("{game} is still running.", game = game),
+        (Some(game), _) => t!("This will shut down {game}.", game = game),
+    }
+}
+
+/// `clicks`: a click can confirm, not only a key or a controller.
+fn confirm_rows(rows: &mut DrawerRows<'_>, view: View, title: &str, notes: &[String], clicks: bool) -> Option<MenuAction> {
+    let (label, icon, action) = match view {
+        View::ConfirmQuit => (t!("Exit anyway"), icons::POWER, MenuAction::Quit),
+        View::ConfirmStop(id) => (t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
+        View::ConfirmSignOut => (t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
+        View::ConfirmPower(what) => (what.label(), power_icon(what), MenuAction::Power(what)),
+        View::Main | View::Power => unreachable!(),
     };
     rows.heading(title);
-    match view {
-        View::ConfirmQuit => {
-            let game = active_downloads(&f.app.state)
-                .min_by_key(|d| d.app_id)
-                .map(|d| d.app_id)
-                .or_else(|| f.app.state.download_queue.first().copied())
-                .map(|id| game_name(&f.app.state, id))
-                .unwrap_or_default();
-            rows.note(&t!(
-                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                game = game
-            ));
-        }
-        View::ConfirmStop(id) => rows.note(&game_name(&f.app.state, id)),
-        _ => {}
-    }
+    notes.iter().for_each(|note| rows.note(note));
     let cancel = rows.button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
-    let confirm = rows.button(menu_id("confirm"), icon, label, "", true);
+    let confirm = rows.button(menu_id("confirm"), icon, label, "", true) && (clicks || !rows.ui.input(|i| i.pointer.primary_clicked()));
     if cancel { view.parent().map(MenuAction::View) } else { confirm.then_some(action) }
 }
 
@@ -719,9 +788,12 @@ mod tests {
 
     #[test]
     fn guide_cancels_each_confirmation_without_exiting() {
-        for (view, parent) in
-            [(View::ConfirmQuit, View::Power), (View::ConfirmSignOut, View::Power), (View::ConfirmStop(42), View::Main)]
-        {
+        for (view, parent) in [
+            (View::ConfirmQuit, View::Power),
+            (View::ConfirmSignOut, View::Power),
+            (View::ConfirmPower(Power::TurnOff), View::Power),
+            (View::ConfirmStop(42), View::Main),
+        ] {
             let mut menu = Menu::new(0.0);
             menu.set_view(view);
             assert!(menu.input(&[(Press::Guide, false), (Press::A, false)], 1.0) == Outcome::None);
@@ -729,6 +801,132 @@ mod tests {
             assert!(!menu.press);
             assert!(menu.closing.is_none());
         }
+    }
+
+    /// Frames of the power menu and its questions. Returns the texts of the last
+    /// one and what the menu was told to have the computer do.
+    fn press(menu: &mut Menu, ctx: &egui::Context, notes: &[String], presses: &[Press]) -> (Vec<String>, Option<Power>) {
+        // A frame without a press before the first one and after each: a move
+        // goes by where the rows were drawn.
+        let presses = [None].into_iter().chain(presses.iter().flat_map(|press| [Some(*press), None]));
+        frames(menu, ctx, notes, presses.map(|press| (press, egui::RawInput::default())))
+    }
+
+    fn frames(menu: &mut Menu, ctx: &egui::Context, notes: &[String], input: impl IntoIterator<Item = (Option<Press>, egui::RawInput)>) -> (Vec<String>, Option<Power>) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 800.0));
+        let (theme, mut chosen, mut texts) = (Theme::default(), None, Vec::new());
+        for (press, input) in input {
+            if let Some(press) = press {
+                assert!(menu.input(&[(press, true)], 1.0) == Outcome::None);
+            }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..input }, |ui| {
+                menu.focus.begin_drawer(ui, menu.dir.take(), std::mem::take(&mut menu.press), |_| false, false);
+                let clicks = menu.takes_clicks(ui.input(|i| i.time));
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut menu.focus, clip: screen, span: screen.x_range().shrink(28.0),
+                    y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: false,
+                };
+                let action = match menu.view {
+                    View::Power => power_rows(&mut rows, true, &menu.possible),
+                    view => confirm_rows(&mut rows, view, "title", notes, clicks),
+                };
+                let default = menu.view.default_item();
+                menu.focus.end(&[default], default);
+                match action {
+                    Some(MenuAction::View(view)) => menu.set_view(view),
+                    Some(MenuAction::Power(what)) => assert_eq!(chosen.replace(what), None, "it was chosen twice"),
+                    Some(_) => panic!("another entry"),
+                    None => {}
+                }
+            });
+            out.textures_delta.clear();
+            texts = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+        }
+        (texts, chosen)
+    }
+
+    #[test]
+    fn a_second_press_turns_the_computer_off() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let (up, down) = (Press::Move(Dir::Up), Press::Move(Dir::Down));
+        let mut menu = Menu::new(0.0);
+        menu.possible = Power::ALL.to_vec();
+        menu.set_view(View::Power);
+        // The three stand above "Exit Big Picture", which has the focus first.
+        let notes = ["This will shut down Portal 2.".to_owned()];
+        let (texts, chosen) = press(&mut menu, &ctx, &notes, &[up, up, Press::A]);
+        assert_eq!((menu.view, chosen), (View::ConfirmPower(Power::TurnOff), None), "one press only asks");
+        assert!(texts.contains(&notes[0]), "{texts:?}");
+        // Going back leaves the computer on, in both ways.
+        assert_eq!(press(&mut menu, &ctx, &notes, &[Press::B]).1, None);
+        assert_eq!(menu.view, View::Power);
+        assert_eq!(press(&mut menu, &ctx, &notes, &[up, up, Press::A, up, Press::A]).1, None);
+        assert_eq!(menu.view, View::Power);
+        for (moves, what) in [(vec![up, up, up], Power::Suspend), (vec![up, up], Power::TurnOff), (vec![up, down, up], Power::Restart)] {
+            menu.set_view(View::Power);
+            assert_eq!(press(&mut menu, &ctx, &notes, &[&moves[..], &[Press::A, Press::A]].concat()).1, Some(what));
+        }
+    }
+
+    #[test]
+    fn a_double_click_asks_but_does_not_confirm() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut time = 0.0;
+        // Two clicks at the same height of the menu, `pause` seconds apart.
+        let mut click_twice = |y: f32, pause: f64| {
+            let mut menu = Menu::new(0.0);
+            menu.possible = Power::ALL.to_vec();
+            menu.set_view(View::Power);
+            let pos = pos2(280.0, y);
+            let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }];
+            let steps = [(1.0, vec![egui::Event::PointerMoved(pos)]), (0.03, button(true)), (0.03, button(false)), (0.03, vec![]), (pause, button(true)), (0.03, button(false)), (0.03, vec![])];
+            let input = steps.map(|(wait, events)| {
+                time += wait;
+                (None, egui::RawInput { events, time: Some(time), ..Default::default() })
+            });
+            let chosen = frames(&mut menu, &ctx, &["Are you sure?".into()], input).1;
+            (menu.view, chosen)
+        };
+        let mut both = 0;
+        for y in (0..210).step_by(4).map(|y| y as f32 + 0.5) {
+            let (_, chosen) = click_twice(y, 0.1);
+            assert_eq!(chosen, None, "at {y}");
+            let (view, chosen) = click_twice(y, 1.0);
+            if let Some(what) = chosen {
+                assert_eq!(view, View::ConfirmPower(what), "at {y}");
+                both += 1;
+            }
+        }
+        assert!(both > 0, "the question has its button where the menu had one");
+    }
+
+    #[test]
+    fn what_the_computer_cannot_do_is_not_shown() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut menu = Menu::new(0.0);
+        let mut shown = |possible: &[Power]| {
+            menu.possible = possible.to_vec();
+            menu.set_view(View::Power);
+            let texts = press(&mut menu, &ctx, &[], &[]).0;
+            assert!(texts.iter().any(|t| t == "Exit Big Picture"));
+            Power::ALL.into_iter().filter(|what| texts.iter().any(|t| t == what.label())).collect::<Vec<_>>()
+        };
+        for possible in [&[][..], &[Power::TurnOff], &[Power::Suspend, Power::Restart], &Power::ALL] {
+            assert_eq!(shown(possible), possible);
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_game_that_runs() {
+        let mut state = client::State::default();
+        assert_eq!(power_note(&state, Power::TurnOff), "Are you sure?");
+        crate::demo::events(&local::LocalState::default()).iter().for_each(|e| state.apply(e));
+        state.apply(&client::Event::GameStarted { app_id: 620 });
+        assert_eq!(power_note(&state, Power::Suspend), "Portal 2 is still running.");
+        assert_eq!(power_note(&state, Power::Restart), "This will shut down Portal 2.");
     }
 
     #[test]

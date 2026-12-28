@@ -286,7 +286,9 @@ impl OverrideBundle {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontsConfig {
+    pub light: Option<String>,
     pub regular: Option<String>,
+    pub medium: Option<String>,
     pub bold: Option<String>,
     pub mono: Option<String>,
 }

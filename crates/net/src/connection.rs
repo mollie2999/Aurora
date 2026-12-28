@@ -119,6 +119,30 @@ impl Connection {
         }
     }
 
+    /// In-memory connection that returns every encoded wire packet on the
+    /// receiver, for unit tests in downstream crates.
+    #[doc(hidden)]
+    pub fn loopback() -> (Connection, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (out, rx) = mpsc::unbounded_channel();
+        let conn = Connection {
+            inner: Arc::new(Inner {
+                endpoint: "loopback".into(),
+                out,
+                jobs: Mutex::new(HashMap::new()),
+                next_job: AtomicU64::new(1),
+                steam_id: AtomicU64::new(0),
+                session_id: AtomicI32::new(0),
+            }),
+        };
+        (conn, rx)
+    }
+
+    /// Hand a [`loopback`](Self::loopback) connection the reply to a request.
+    #[doc(hidden)]
+    pub fn receive(&self, p: Packet) {
+        self.inner.route(p, &mpsc::unbounded_channel().0);
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
     }
@@ -150,6 +174,13 @@ impl Connection {
     /// Send a message without waiting for a reply.
     pub fn send(&self, emsg: u32, body: &impl Message) -> Result<()> {
         self.send_with(emsg, self.header(), body)
+    }
+
+    /// [`send`](Self::send) for a body that is a struct.
+    pub fn send_struct(&self, emsg: u32, body: &[u8]) -> Result<()> {
+        tracing::debug!("-> {}", emsg::name(emsg));
+        let session = self.inner.session_id.load(Ordering::Relaxed);
+        self.inner.out.send(Packet::encode_struct(emsg, self.steam_id(), session, body)).map_err(|_| Error::Disconnected)
     }
 
     /// Send with a custom header (fields left at defaults are filled in).

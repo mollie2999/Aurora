@@ -8,6 +8,7 @@ Built-in theme packages are bundled with Aurora and automatically installed on l
 - [Adwaita](examples/adwaita/README.md): compact AdwSteamGtk-inspired chrome around Aurora's default library, with optional native GTK4/libadwaita styling on Linux.
 - [Metro](examples/metro/README.md): port of the MetroSteam skin, with a single flat black title bar, square corners and solid-accent selection, plus Variation and Accent Color options.
 - [Aurora Square](examples/square/README.md): Aurora's default interface with sharp `0px` square corners and selectable built-in palettes, suited for compositors that apply native window rounding (e.g. KDE Plasma / KWin).
+- [Steam Desktop](examples/steam-desktop/README.md): the colors, sizes and controls of the Steam desktop client, drawn by views of its own and without a layout file.
 
 Open **Settings → Appearance** to activate either theme right away. If you uninstall a bundled theme and later want it back, click **Restore Built-in Themes** in **Settings → Appearance**.
 
@@ -156,7 +157,7 @@ font_scale = 0.96
 | `play`, `online`, `in_game`, `away`, `danger`, `discount` | `color` | Semantic status and action colors. |
 | `radius` | `u8` | Default widget corner radius in logical pixels (`0`–`255`). |
 | `weight_preset` | `"heavy"` \| `"balanced"` | `"heavy"` uses Aurora's bold Geist styling; `"balanced"` loads crisp **Inter Regular / Medium / SemiBold / Bold**. |
-| `widget_style` | `"aurora"` \| `"adwaita"` | Control geometry and interaction styling, independently of palette; native Adwaita selects `"adwaita"` automatically. |
+| `widget_style` | `"aurora"` \| `"adwaita"` \| `"steam"` | Control geometry and interaction styling, independently of palette; native Adwaita selects `"adwaita"` automatically. `"steam"` also replaces the pages that have a Steam version. |
 | `font_scale` | `f32` (`0.75`–`1.5`) | Global UI font size multiplier. |
 
 ### `[fonts]`, `[background]`, `[logo]`, and `layout_file`
@@ -166,7 +167,9 @@ font_scale = 0.96
 layout_file = "layout.toml"
 
 [fonts]
+light = "assets/fonts/Inter-Light.ttf"     # optional, falls back to regular
 regular = "assets/fonts/Inter-Regular.ttf"
+medium = "assets/fonts/Inter-Medium.ttf"   # optional, falls back to regular
 bold = "assets/fonts/Inter-Bold.ttf"
 mono = "assets/fonts/JetBrainsMono-Regular.ttf"
 

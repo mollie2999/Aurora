@@ -7,6 +7,7 @@
 //! heartbeat; a game writes the rumble it wants on a slot.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use vdf::controller::engine::{Pad as Reading, Virtual, button};
 
 /// Environment variable naming the file mapping (set only on Windows, for
 /// games started with our steamclient while the app reads pads).
@@ -32,7 +33,7 @@ pub const SLOT_FAMILY_SWITCH_PRO: u8 = 3;
 pub const SLOT_FAMILY_GENERIC: u8 = 4;
 
 pub const SHM_PREFIX: &str = "Local\\sir-pads-";
-pub const MAGIC: u32 = 0x3244_4150; // "PAD2"
+pub const MAGIC: u32 = 0x3344_4150; // "PAD3"
 pub const SLOTS: usize = 4;
 /// A heartbeat older than this means the app stopped reading pads.
 pub const STALE_MS: u64 = 3000;
@@ -108,8 +109,11 @@ pub struct Slot {
     /// X | Y << 16, XInput's sign (Y up is positive).
     left: AtomicU32,
     right: AtomicU32,
-    /// Bit 0: motion available. Bits 16–19: R4, L4, R5, L5.
+    /// Bit 0: motion available. Bits 16–19: R4, L4, R5, L5. Bits 20–23: capture,
+    /// clicks of the left, right and only trackpad. Bits 24–26: a finger on each of the three.
     motion_flags: AtomicU32,
+    /// X | Y << 16 of the finger on the left, right and only trackpad, Y up is positive.
+    touch: [AtomicU32; 3],
     /// Accelerometer (m/s^2) as f32 bit patterns.
     accel: [AtomicU32; 3],
     /// Gyroscope (rad/s) as f32 bit patterns.
@@ -134,6 +138,11 @@ pub struct State {
     pub ry: i16,
     pub has_motion: bool,
     pub paddles: u8,
+    /// Bit 0: capture. Bits 1–3: clicks of the left, right and only trackpad.
+    pub extra: u8,
+    /// Bits 0–2: a finger lies on the left, right or only trackpad, at `fingers`.
+    pub touched: u8,
+    pub fingers: [(i16, i16); 3],
     /// Calibration (deadzones, trigger threshold, Nintendo swap, gyro scale) was already applied.
     pub calibrated: bool,
     /// Controller family code (`SLOT_FAMILY_*`).
@@ -145,6 +154,39 @@ pub struct State {
 }
 
 impl State {
+    /// Where the fingers are, -1 to 1.
+    pub fn touch(&self) -> [Option<[f32; 2]>; 3] {
+        std::array::from_fn(|i| {
+            let (x, y) = self.fingers[i];
+            (self.touched >> i & 1 == 1).then(|| [x, y].map(|v| (f32::from(v) / 32767.0).max(-1.0)))
+        })
+    }
+
+    pub fn set_touch(&mut self, touch: [Option<[f32; 2]>; 3]) {
+        for (i, finger) in touch.into_iter().enumerate() {
+            let [x, y] = finger.unwrap_or_default().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
+            self.fingers[i] = (x, y);
+            self.touched = self.touched & !(1 << i) | u8::from(finger.is_some()) << i;
+        }
+    }
+
+    /// The pad as the controller layouts read it.
+    pub fn reading(&self) -> Reading {
+        let axis = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        // The four back buttons in SDL's order, then the middle button and the clicks of the trackpads.
+        let back = [button::R4, button::L4, button::R5, button::L5].into_iter().enumerate().filter(|(n, _)| self.paddles >> n & 1 == 1);
+        let extra = [button::CAPTURE, button::LEFT_PAD, button::RIGHT_PAD, button::CENTER_PAD].into_iter().enumerate().filter(|(n, _)| self.extra >> n & 1 == 1);
+        Reading {
+            buttons: back.chain(extra).fold(u32::from(self.buttons), |sum, (_, b)| sum | b),
+            left: [axis(self.lx), axis(self.ly)],
+            right: [axis(self.rx), axis(self.ry)],
+            triggers: [f32::from(self.lt) / 255.0, f32::from(self.rt) / 255.0],
+            pads: self.touch(),
+            gyro: self.has_motion.then(|| self.gyro().map(f32::to_degrees)),
+            accel: self.has_motion.then(|| self.accel()),
+        }
+    }
+
     pub fn accel(&self) -> [f32; 3] {
         [f32::from_bits(self.accel_bits[0]), f32::from_bits(self.accel_bits[1]), f32::from_bits(self.accel_bits[2])]
     }
@@ -259,6 +301,12 @@ impl PadCalibration {
     }
 }
 
+/// What a layout made of a pad, in XInput's terms: buttons, triggers, left stick, right stick.
+pub fn xinput(v: &Virtual) -> (u16, [u8; 2], [i16; 2], [i16; 2]) {
+    let stick = |v: [f32; 2]| v.map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
+    (v.buttons, v.triggers.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8), stick(v.left), stick(v.right))
+}
+
 pub fn apply_stick_f32(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
     let dz = deadzone.clamp(0.0, 0.95);
     let mag = (x * x + y * y).sqrt();
@@ -358,11 +406,13 @@ impl Slot {
         self.triggers.store(s0.lt as u32 | (s0.rt as u32) << 8, Ordering::Relaxed);
         self.left.store(pair(s0.lx, s0.ly), Ordering::Relaxed);
         self.right.store(pair(s0.rx, s0.ry), Ordering::Relaxed);
-        let flags = (s0.has_motion as u32) | ((s0.calibrated as u32) << 1) | ((s0.family as u32) << 8) | ((u32::from(s0.paddles) & 15) << 16);
+        let flags = (s0.has_motion as u32) | ((s0.calibrated as u32) << 1) | ((s0.family as u32) << 8) | ((u32::from(s0.paddles) & 15) << 16)
+            | ((u32::from(s0.extra) & 15) << 20) | ((u32::from(s0.touched) & 7) << 24);
         self.motion_flags.store(flags, Ordering::Relaxed);
         for i in 0..3 {
             self.accel[i].store(s0.accel_bits[i], Ordering::Relaxed);
             self.gyro[i].store(s0.gyro_bits[i], Ordering::Relaxed);
+            self.touch[i].store(pair(s0.fingers[i].0, s0.fingers[i].1), Ordering::Relaxed);
         }
         self.seq.store((seq | 1).wrapping_add(1), Ordering::Release);
     }
@@ -378,6 +428,10 @@ impl Slot {
             let connected = self.connected.load(Ordering::Relaxed) != 0;
             let (t, l, r) = (self.triggers.load(Ordering::Relaxed), self.left.load(Ordering::Relaxed), self.right.load(Ordering::Relaxed));
             let flags = self.motion_flags.load(Ordering::Relaxed);
+            let finger = |i: usize| {
+                let v = self.touch[i].load(Ordering::Relaxed);
+                (v as u16 as i16, (v >> 16) as u16 as i16)
+            };
             let s = State {
                 device_id: self.device_id.load(Ordering::Relaxed),
                 packet: self.packet.load(Ordering::Relaxed),
@@ -390,6 +444,9 @@ impl Slot {
                 ry: (r >> 16) as u16 as i16,
                 has_motion: flags & 1 != 0,
                 paddles: ((flags >> 16) & 15) as u8,
+                extra: ((flags >> 20) & 15) as u8,
+                touched: ((flags >> 24) & 7) as u8,
+                fingers: [finger(0), finger(1), finger(2)],
                 calibrated: flags & 2 != 0,
                 family: ((flags >> 8) & 0xFF) as u8,
                 accel_bits: [
@@ -417,7 +474,7 @@ impl Slot {
 
     pub fn set_rumble_for(&self, generation: u32, low: u16, high: u16) {
         let motors = u64::from(low) | (u64::from(high) << 16);
-        let _ = self.rumble.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let _ = self.rumble.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             ((current >> 32) as u32 == generation).then_some((u64::from(generation) << 32) | motors)
         });
     }
@@ -719,6 +776,31 @@ mod tests {
         assert!(got.has_motion);
         assert_eq!(got.accel(), [0.0, 9.80665, 0.5]);
         assert_eq!(got.gyro(), [0.25, -0.5, 1.0]);
+    }
+
+    #[test]
+    fn slot_trackpads_round_trip() {
+        let slot: Slot = unsafe { std::mem::zeroed() };
+        let mut s = State { paddles: 15, extra: 0b1010, ..Default::default() };
+        s.set_touch([None, Some([-1.0, 1.0]), None]);
+        slot.write(Some(s));
+        let got = slot.read().expect("slot should be connected");
+        assert_eq!((got.paddles, got.extra, got.touch()), (15, 0b1010, [None, Some([-1.0, 1.0]), None]));
+        s.set_touch([Some([0.0, 0.0]), None, None]);
+        assert_eq!(s.touch(), [Some([0.0, 0.0]), None, None], "a finger in the middle is a finger");
+    }
+
+    #[test]
+    fn a_reading_keeps_back_buttons_fingers_and_degrees() {
+        let mut s = State { buttons: 0x1000, paddles: 0b1010, extra: 0b0101, rt: 255, ly: i16::MIN, ..Default::default() };
+        s.set_touch([None, Some([0.5, -0.5]), None]);
+        s.set_motion([0.0, 9.8, 0.0], [std::f32::consts::PI, 0.0, 0.0]);
+        let pad = s.reading();
+        assert_eq!(pad.buttons, 0x1000 | button::L4 | button::L5 | button::CAPTURE | button::RIGHT_PAD);
+        assert_eq!((pad.triggers, pad.left), ([0.0, 1.0], [0.0, -1.0]));
+        assert!(pad.pads[1].is_some_and(|[x, y]| (x - 0.5).abs() < 0.001 && (y + 0.5).abs() < 0.001));
+        assert_eq!((pad.gyro, State::default().reading().gyro), (Some([180.0, 0.0, 0.0]), None));
+        assert_eq!(xinput(&Virtual { buttons: 1, left: [1.0, -1.0], right: [0.0, 0.5], triggers: [1.0, 0.0] }), (1, [255, 0], [32767, -32767], [0, 16383]));
     }
 
     #[test]

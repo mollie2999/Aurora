@@ -1,4 +1,5 @@
 use super::VirtualPadState;
+use vdf::controller::{all_keys, engine::Key, key_linux};
 use libc::{_IO, _IOW, _IOWR, input_event, uinput_ff_erase, uinput_ff_upload, uinput_user_dev};
 use std::{
     fs::{File, OpenOptions},
@@ -8,6 +9,7 @@ use std::{
 
 const U: u32 = b'U' as u32;
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 const EV_FF: u16 = 21;
 const FF_RUMBLE: u16 = 0x50;
@@ -208,6 +210,76 @@ impl VirtualXboxPad {
     }
 }
 
+/// Left, right, middle, back, forward.
+const MOUSE_BUTTONS: [u16; 5] = [0x110, 0x111, 0x112, 0x113, 0x114];
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+const REL_WHEEL: u16 = 8;
+
+fn key_event(key: Key) -> Option<u16> {
+    match key {
+        Key::Key(vk) => key_linux(vk),
+        Key::Mouse(n) => MOUSE_BUTTONS.get(usize::from(n.checked_sub(1)?)).copied(),
+    }
+}
+
+/// A keyboard and mouse for the layouts of controllers.
+pub struct VirtualKeys {
+    file: File,
+}
+
+impl VirtualKeys {
+    pub fn create() -> Result<Self, String> {
+        Self::open_device().map_err(|e| format!("create uinput keyboard: {e}"))
+    }
+
+    fn open_device() -> io::Result<Self> {
+        let file = open()?;
+        let fd = file.as_raw_fd();
+        checked(unsafe { libc::ioctl(fd, _IOW::<*const libc::c_char>(U, 108), c"aurora-vpad/keys".as_ptr()) })?;
+        let enable = |nr, bit: u16| checked(unsafe { libc::ioctl(fd, _IOW::<i32>(U, nr), libc::c_int::from(bit)) });
+        for kind in [EV_KEY, EV_REL] {
+            enable(100, kind)?;
+        }
+        for code in all_keys().filter_map(key_linux).chain(MOUSE_BUTTONS) {
+            enable(101, code)?;
+        }
+        for axis in [REL_X, REL_Y, REL_WHEEL] {
+            enable(102, axis)?;
+        }
+        let mut dev: uinput_user_dev = unsafe { std::mem::zeroed() };
+        dev.id = libc::input_id { bustype: 6, vendor: 0, product: 0, version: 1 }; // BUS_VIRTUAL
+        for (dst, src) in dev.name.iter_mut().zip(b"Aurora controller keys") {
+            *dst = *src as _;
+        }
+        write_records(&file, std::slice::from_ref(&dev))?;
+        checked(unsafe { libc::ioctl(fd, _IO(U, 1)) })?;
+        Ok(Self { file })
+    }
+
+    fn send(&self, list: &[(u16, u16, i32)]) -> Result<(), String> {
+        let mut events = [unsafe { std::mem::zeroed::<input_event>() }; 5];
+        let list = list.iter().chain(&[(0, 0, 0)]);
+        let n = events.iter_mut().zip(list).map(|(event, (kind, code, value))| (event.type_, event.code, event.value) = (*kind, *code, *value)).count();
+        write_records(&self.file, &events[..n]).map_err(|e| e.to_string())
+    }
+
+    pub fn key(&mut self, key: Key, down: bool) -> Result<(), String> {
+        key_event(key).map_or(Ok(()), |code| self.send(&[(EV_KEY, code, i32::from(down))]))
+    }
+
+    pub fn mouse(&mut self, x: i32, y: i32, wheel: i32) -> Result<(), String> {
+        let moves: Vec<_> = [(EV_REL, REL_X, x), (EV_REL, REL_Y, y), (EV_REL, REL_WHEEL, wheel)].into_iter().filter(|m| m.2 != 0).collect();
+        self.send(&moves)
+    }
+}
+
+impl Drop for VirtualKeys {
+    fn drop(&mut self) {
+        unsafe { libc::ioctl(self.file.as_raw_fd(), _IO(U, 2)) };
+    }
+}
+
 fn write_records<T>(file: &File, records: &[T]) -> io::Result<()> {
     let bytes = std::mem::size_of_val(records);
     let rc = unsafe { libc::write(file.as_raw_fd(), records.as_ptr().cast(), bytes) };
@@ -269,6 +341,12 @@ mod tests {
             by_bit.map(|(_, key)| key),
             [315, 314, 317, 318, 310, 311, 316, 304, 305, 307, 308]
         );
+    }
+    #[test]
+    fn layout_keys_have_codes() {
+        assert_eq!([Key::Key(0x57), Key::Key(0xa0), Key::Mouse(1), Key::Mouse(5)].map(key_event), [Some(17), Some(42), Some(0x110), Some(0x114)]);
+        assert_eq!([Key::Mouse(0), Key::Mouse(6), Key::Key(0xffff)].map(key_event), [None; 3]);
+        assert!(all_keys().all(|vk| key_event(Key::Key(vk)).is_some()));
     }
     #[cfg(target_arch = "x86_64")]
     #[test]

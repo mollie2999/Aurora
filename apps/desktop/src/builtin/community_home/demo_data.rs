@@ -170,7 +170,8 @@ pub fn events() -> Vec<Event> {
                 Section::Videos => p.kind == PostKind::Video,
                 Section::Workshop => p.kind == PostKind::Workshop,
                 Section::Guides => p.kind == PostKind::Guide,
-                Section::Reviews => p.kind == PostKind::Review,
+                Section::Reviews | Section::Praise | Section::Blame => p.kind == PostKind::Review,
+                Section::News | Section::Announcements => p.kind == PostKind::Announcement,
             })
             .cloned()
             .collect();

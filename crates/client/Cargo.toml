@@ -25,6 +25,9 @@ tracing.workspace = true
 depot.workspace = true
 futures-util.workspace = true
 sha1 = "0.10"
+# The PIN of Family View.
+sha2 = "0.10"
+hmac = "0.12"
 zip.workspace = true
 fs4 = "1"
 # Saved sign-ins: the refresh token and Steam Guard data live in the OS
@@ -33,8 +36,13 @@ fs4 = "1"
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "windows-native", "apple-native"] }
 # Finding where a game is installed (Workshop downloads).
 local.workspace = true
+# The DLC of a game, for its page.
+store.workspace = true
+# The audio of voice chat.
+voice.workspace = true
 
 [dev-dependencies]
+image = { workspace = true, features = ["gif"] }
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]

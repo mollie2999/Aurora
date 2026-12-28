@@ -8,6 +8,10 @@ use model::{AppId, WorkshopEntry, art};
 use std::collections::HashSet;
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/workshop.rs"]
+mod steam;
+pub use steam::arg_of_query;
+
 /// Sort orders, as Steam's Workshop offers them (EPublishedFileQueryType).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -54,6 +58,7 @@ pub struct Workshop {
     hide_subscribed: bool,
     /// Search text inside the open tag dropdown (dropdown index, text).
     tag_search: (usize, String),
+    steam: steam::State,
 }
 
 impl Workshop {
@@ -78,7 +83,9 @@ impl Extension for Workshop {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
-        let app = arg.and_then(|a| a.parse().ok());
+        let (app, rest) = arg.map(|a| a.split_once('/').unwrap_or((a, ""))).unwrap_or_default();
+        let app = app.parse().ok();
+        self.steam.open(app.unwrap_or(0), rest);
         if app != self.app {
             self.app = app;
             self.page = 1;
@@ -130,6 +137,9 @@ impl Extension for Workshop {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        if self.steam_page(ui, &t, ctx) {
+            return;
+        }
         let Some(app) = self.app else {
             w::empty(ui, &t, icons::CUBE, t!("Workshop"), t!("Open a game's Workshop from its library page."));
             return;
@@ -149,7 +159,7 @@ impl Extension for Workshop {
         }
         let name = ctx.state.app_name(app).map(String::from).unwrap_or_default();
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        w::page_scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false])).show(ui, |ui| {
             let full = ui.available_width();
             let (banner, _) = ui.allocate_exact_size(vec2(full, 180.0), Sense::hover());
             if !w::paint_cover(ui, banner, &art::hero(app), CornerRadius::ZERO) {

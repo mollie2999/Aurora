@@ -1,7 +1,7 @@
-//! Discussions: a game's forums with their topics, and threads with pages.
-//! Reading only; replying and starting topics are left to Steam for now.
+//! Discussions: the forums of a game or a group with their topics, and threads
+//! with pages. `compose` has what is written in them.
 
-use super::{HubView, Io, View, columns, error, pager, rich};
+use super::{GroupTab, HubView, Io, View, columns, compose, error, pager, rich};
 use client::hub::{self, Request};
 use egui::{Align, Align2, CornerRadius, Layout, Sense, Ui, vec2};
 use i18n::t;
@@ -9,6 +9,8 @@ use model::AppId;
 use ui::{Theme, icons, widgets as w};
 
 pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, forum: &str) {
+    let to = format!("{app}/{forum}");
+    hv.topic_posted(ui.ctx(), io, &to);
     let page_key = format!("forum{app}/{forum}");
     let page = hv.pages.get(&page_key).copied().unwrap_or(1);
     let key = hub::topics_key(app, forum, page);
@@ -26,6 +28,8 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
         }
         Some(Ok(d)) => d.clone(),
     };
+    data.new_topic.iter().for_each(|form| hv.gather(&to, form));
+    way_to_group(ui, t, io, &View::Forum { app, forum: forum.to_string() });
     let side = if io.overlay { 220.0 } else { 280.0 };
     columns(
         ui,
@@ -44,6 +48,9 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 });
             });
             ui.add_space(6.0);
+            if let Some(form) = data.new_topic.as_ref().filter(|_| hv.drafts.get(&to).is_some_and(|d| d.open)) {
+                compose::topic(hv, ui, t, io, &to, form);
+            }
             if data.topics.is_empty() {
                 w::empty(ui, t, icons::CHATS, t!("No discussions yet"), t!("Nobody has started a topic here."));
                 return;
@@ -59,7 +66,20 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 hv.pages.insert(page_key.clone(), p);
             }
         },
-        |ui, _hv, io| {
+        |ui, hv, io| {
+            if let Some(form) = &data.new_topic {
+                let open = hv.drafts.get(&to).is_some_and(|d| d.open);
+                match compose::topic_barred(io, form) {
+                    Some(why) => _ = ui.label(w::text(why, 12.5, t.text_faint)),
+                    None if open => {}
+                    None => {
+                        if w::button(ui, t, Some(icons::PLUS), t!("Start a New Discussion"), w::Kind::Primary, w::Size::Md).clicked() {
+                            hv.drafts.entry(to.clone()).or_default().open = true;
+                        }
+                    }
+                }
+                ui.add_space(10.0);
+            }
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -69,7 +89,7 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                     });
                 });
                 ui.add_space(4.0);
-                for f in &data.forums {
+                for f in data.forums.iter().filter(|f| !f.path.starts_with("https:")) {
                     let current = f.name == data.forum || (forum.is_empty() && f.path == "discussions/0/") || f.path == forum;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                     if current || resp.hovered() {
@@ -83,14 +103,22 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                     }
                 }
             });
-            ui.add_space(10.0);
-            ui.label(w::text(t!("Reading only for now: replying and starting topics happen on Steam."), 11.5, t.text_faint));
         },
     );
 }
 
+/// The way back to the group of a forum or of a thread.
+fn way_to_group(ui: &mut Ui, t: &Theme, io: &mut Io, view: &View) {
+    let Some(key) = view.group() else { return };
+    let name = io.state.hub.groups.get(&key).and_then(|g| g.as_ref().ok()).map_or(key.clone(), |g| g.name.clone());
+    if ui.link(w::text(format!("{}  {name}", icons::CARET_LEFT), 13.0, t.accent)).clicked() {
+        io.go(View::Group { key, tab: GroupTab::Overview });
+    }
+    ui.add_space(6.0);
+}
+
 /// One topic in the list. True when clicked.
-fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
+pub(super) fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
     let width = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(width, 54.0), Sense::click());
     let hover = resp.hovered();
@@ -120,6 +148,7 @@ fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
 }
 
 pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url: &str) {
+    hv.reply_posted(ui.ctx(), io, url);
     let page = hv.pages.get(url).copied().unwrap_or(1);
     let key = hub::thread_key(url, page);
     let lang = io.lang();
@@ -136,6 +165,7 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         }
         Some(Ok(d)) => d.clone(),
     };
+    way_to_group(ui, t, io, &View::Thread(url.to_string()));
     // Breadcrumb back to the forum.
     ui.horizontal(|ui| {
         if !data.forum.is_empty() && ui.link(w::text(format!("{}  {}", icons::CARET_LEFT, data.forum), 13.0, t.accent)).clicked() {
@@ -155,8 +185,9 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     ui.add_space(4.0);
     ui.add(egui::Label::new(w::text_bold(&data.title, if io.overlay { 19.0 } else { 24.0 }, t.text)).wrap());
     ui.add_space(10.0);
+    let answers = data.reply.is_some() && io.state.steam_id != 0;
     if page == 1 {
-        post(hv, ui, t, io, &data.op, None, true);
+        post(hv, ui, t, io, &data.op, None, answers.then_some(url));
         ui.add_space(14.0);
     }
     let pages = data.total.div_ceil(data.page_size.max(1)).max(1);
@@ -171,11 +202,20 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     ui.add_space(6.0);
     let first = (page - 1) * data.page_size;
     for (i, p) in data.posts.iter().enumerate() {
-        post(hv, ui, t, io, p, Some(first + i as u32 + 1), false);
+        post(hv, ui, t, io, p, Some(first + i as u32 + 1), answers.then_some(url));
         ui.add_space(8.0);
     }
     if let Some(p) = pager(ui, t, page, pages) {
         hv.pages.insert(url.to_string(), p);
+    }
+    if let Some(target) = data.reply.as_ref().filter(|_| answers) {
+        ui.add_space(14.0);
+        ui.label(w::text_bold(t!("Post a reply"), 15.0, t.text));
+        ui.add_space(6.0);
+        if compose::answer(hv, ui, t, url, t!("Say something…"), t!("Post a reply")) {
+            // The answer will stand at the end.
+            hv.send_reply(io, url, target, (data.total + 1).div_ceil(data.page_size.max(1)));
+        }
     }
 }
 
@@ -198,8 +238,10 @@ fn pager_compact(ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
     to
 }
 
-/// One post: author, time, number and the text.
-fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u32>, op: bool) {
+/// One post: author, time, number and the text. The first one of a discussion
+/// has no number. `answer` is the discussion that a quote can go into.
+fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u32>, answer: Option<&str>) {
+    let op = number.is_none();
     let fill = if op { t.surface } else { t.surface.gamma_multiply(0.6) };
     egui::Frame::new().fill(fill).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -213,11 +255,16 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
             if p.time > 0 {
                 ui.label(w::text(ui::ago(p.time), 12.0, t.text_faint)).on_hover_text(ui::date(p.time));
             }
-            if let Some(n) = number {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(n) = number {
                     ui.label(w::text(format!("#{n}"), 12.0, t.text_faint));
-                });
-            }
+                }
+                if let Some(url) = answer.filter(|_| !p.raw.is_empty())
+                    && w::button(ui, t, None, t!("Quote"), w::Kind::Ghost, w::Size::Sm).clicked()
+                {
+                    hv.quote(ui.ctx(), url, p, op);
+                }
+            });
         });
         ui.add_space(6.0);
         let doc = rich::parse(&p.html);

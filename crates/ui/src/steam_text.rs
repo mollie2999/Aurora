@@ -55,7 +55,6 @@ pub enum Piece {
 const EMOTICON: &str = "https://community.fastly.steamstatic.com/economy/emoticon/";
 const EMOTICON_LARGE: &str = "https://community.fastly.steamstatic.com/economy/emoticonlarge/";
 const STICKER: &str = "https://community.fastly.steamstatic.com/economy/sticker/";
-const TWEMOJI: &str = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/";
 
 pub fn emoticon_url(name: &str, large: bool) -> String {
     format!("{}{name}", if large { EMOTICON_LARGE } else { EMOTICON })
@@ -63,10 +62,6 @@ pub fn emoticon_url(name: &str, large: bool) -> String {
 
 pub fn sticker_url(kind: &str) -> String {
     format!("{STICKER}{kind}")
-}
-
-pub fn emoji_url(file: &str) -> String {
-    format!("{TWEMOJI}{file}.png")
 }
 
 // ---------- parsing ----------
@@ -970,7 +965,9 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
                     row_empty = false;
                 }
                 Piece::Emoji(file, fallback, _) => {
-                    picture(ui, &emoji_url(file), if only_pictures { pic } else { (size * 1.2).round() }, fallback, size, color);
+                    // Without an address the letters stand there.
+                    let url = crate::emoji::address(ui.ctx(), file).unwrap_or_default();
+                    picture(ui, &url, if only_pictures { pic } else { (size * 1.2).round() }, fallback, size, color);
                     row_empty = false;
                 }
                 Piece::Sticker(kind) => {

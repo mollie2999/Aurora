@@ -3,6 +3,7 @@
 
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use image::{ImageFormat, ImageReader};
@@ -11,89 +12,85 @@ use proto::{CEconGetTradeOfferAccessTokenRequest, CEconGetTradeOfferAccessTokenR
 use reqwest::{Response, StatusCode, header, multipart::Form};
 use serde::{Deserialize, Deserializer};
 
-use crate::{ChatAttachment, ChatRecipient, market::Web};
+use crate::{ChatRecipient, market::Web};
 
 pub(crate) const HOST: &str = "steam-chat.com";
 const ORIGIN: &str = "https://steam-chat.com";
 const CHAT_REFERER: &str = "https://steam-chat.com/chat/";
 const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
-pub(crate) struct ChatImage {
-    bytes: Vec<u8>,
-    name: String,
-    mime: &'static str,
-    width: u32,
-    height: u32,
+/// A picture for a chat, as it goes to Steam.
+#[derive(Clone)]
+pub struct ChatPicture {
+    pub bytes: Arc<[u8]>,
+    /// The name of its file.
+    pub name: String,
+    pub size: (u32, u32),
+    pub(crate) mime: &'static str,
+}
+
+impl std::fmt::Debug for ChatPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ChatPicture({:?}, {} bytes)", self.name, self.bytes.len())
+    }
+}
+
+impl ChatPicture {
+    /// One sentence for every way in which a file is no good picture. The cause is
+    /// for the log: it comes from the system or a decoder, in English.
+    pub fn unreadable(cause: impl std::fmt::Display) -> String {
+        tracing::warn!("picture for a chat: {cause}");
+        "This picture can't be read.".into()
+    }
+
+    /// A picture file. Steam's chat takes four formats, up to 30 MiB.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        let file = std::fs::File::open(path).map_err(Self::unreadable)?;
+        file.take((MAX_IMAGE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(Self::unreadable)?;
+        Self::new(bytes, path.file_name().and_then(|name| name.to_str()).unwrap_or("image"))
+    }
+
+    /// The newest screenshot on this computer, of Steam or of Aurora.
+    pub fn last_screenshot(steam_root: Option<&Path>, me: SteamId) -> Result<Self, String> {
+        let last = crate::ingame::last_screenshot(steam_root, steam_id_to_account(me)).ok_or("No local screenshots found.")?;
+        Self::open(&last.path)
+    }
+
+    pub fn new(bytes: Vec<u8>, name: &str) -> Result<Self, String> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("Steam Chat images can be up to 30 MiB.".into());
+        }
+        let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(Self::unreadable)?;
+        let mime = match reader.format() {
+            Some(ImageFormat::Png) => "image/png",
+            Some(ImageFormat::Jpeg) => "image/jpeg",
+            Some(ImageFormat::Gif) => "image/gif",
+            Some(ImageFormat::WebP) => "image/webp",
+            _ => return Err("Choose a PNG, JPEG, GIF, or WebP image.".into()),
+        };
+        let size = reader.into_dimensions().map_err(Self::unreadable)?;
+        let name = name.chars().filter(|c| !c.is_control()).take(160).collect();
+        Ok(Self { bytes: bytes.into(), name, size, mime })
+    }
+}
+
+/// What stands in both forms of an upload.
+struct Upload<'a> {
+    picture: &'a ChatPicture,
     file_id: String,
 }
 
-pub(crate) fn read_image(
-    attachment: ChatAttachment,
-    steam_root: Option<&Path>,
-    me: SteamId,
-) -> Result<ChatImage, String> {
-    let path = match attachment {
-        ChatAttachment::Image(path) => path,
-        ChatAttachment::LastScreenshot => {
-            crate::ingame::last_screenshot(steam_root, steam_id_to_account(me))
-                .ok_or("No local screenshots found.")?
-                .path
-        }
-        ChatAttachment::TradeOfferUrl => return Err("Expected an image attachment.".into()),
-    };
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    file.take((MAX_IMAGE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image");
-    prepare_image(bytes, file_name)
-}
-
-fn prepare_image(bytes: Vec<u8>, file_name: &str) -> Result<ChatImage, String> {
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("Steam Chat images can be up to 30 MiB.".into());
-    }
-    let reader = ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mime = match reader.format() {
-        Some(ImageFormat::Png) => "image/png",
-        Some(ImageFormat::Jpeg) => "image/jpeg",
-        Some(ImageFormat::Gif) => "image/gif",
-        Some(ImageFormat::WebP) => "image/webp",
-        _ => return Err("Choose a PNG, JPEG, GIF, or WebP image.".into()),
-    };
-    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
-    let file_id = auth::random_hex(20);
-    let file_name: String = file_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(160)
-        .collect();
-    Ok(ChatImage {
-        bytes,
-        name: format!("{file_id}_{file_name}"),
-        mime,
-        width,
-        height,
-        file_id,
-    })
-}
-
-impl ChatImage {
+impl Upload<'_> {
     fn form(&self, web: &Web, language: &str) -> Form {
         Form::new()
             .text("sessionid", web.session_id.clone())
             .text("l", language.to_owned())
-            .text("file_name", self.name.clone())
+            .text("file_name", format!("{}_{}", self.file_id, self.picture.name))
             .text("file_sha", self.file_id.clone())
-            .text("file_type", self.mime)
-            .text("file_image_width", self.width.to_string())
-            .text("file_image_height", self.height.to_string())
+            .text("file_type", self.picture.mime)
+            .text("file_image_width", self.picture.size.0.to_string())
+            .text("file_image_height", self.picture.size.1.to_string())
     }
 }
 
@@ -147,12 +144,15 @@ fn decimal(value: &serde_json::Value) -> Result<String, String> {
         .ok_or("Invalid upload metadata from Steam.".into())
 }
 
+/// `spoiler`: it stays hidden until the pointer is over it.
 pub(crate) async fn upload(
     web: &Web,
     recipient: ChatRecipient,
-    mut image: ChatImage,
+    picture: &ChatPicture,
+    spoiler: bool,
 ) -> Result<(), String> {
-    let size = image.bytes.len();
+    let image = Upload { picture, file_id: auth::random_hex(20) };
+    let size = picture.bytes.len();
     let response = web
         .http
         .post(format!("{ORIGIN}/chat/beginfileupload/"))
@@ -171,14 +171,14 @@ pub(crate) async fn upload(
 
     let ugcid = decimal(&begin.result.ugcid)?;
     let timestamp = decimal(&begin.timestamp)?;
-    let sent = put_image(&begin.result, std::mem::take(&mut image.bytes)).await;
+    let sent = put_image(&begin.result, picture.bytes.to_vec()).await;
     let commit = image
         .form(web, "english")
         .text("success", if sent.is_ok() { "1" } else { "0" })
         .text("ugcid", ugcid)
         .text("timestamp", timestamp)
         .text("hmac", begin.hmac)
-        .text("spoiler", "0");
+        .text("spoiler", if spoiler { "1" } else { "0" });
     let commit = match recipient {
         ChatRecipient::Friend(to) => commit.text("friend_steamid", to.to_string()),
         ChatRecipient::Group { group_id, chat_id } => commit
@@ -194,10 +194,10 @@ pub(crate) async fn upload(
         .send()
         .await;
     sent?;
-    let response = response
-        .map_err(|_| "Couldn't confirm the attachment with Steam Chat.")?
-        .error_for_status()
-        .map_err(|e| format!("Steam Chat couldn't deliver the attachment ({e})."))?;
+    let response = response.map_err(|_| "Couldn't confirm the attachment with Steam Chat.")?;
+    if !response.status().is_success() {
+        return Err(format!("Steam Chat couldn't deliver the attachment ({}).", response.status()));
+    }
     if let Ok(body) = response.json::<serde_json::Value>().await {
         if matches!(body.get("success"), Some(result) if result == false || result == 0) {
             return Err("Steam Chat rejected the attachment.".into());
@@ -236,7 +236,7 @@ async fn put_image(target: &UploadTarget, bytes: Vec<u8>) -> Result<(), String> 
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "Couldn't upload the image to Steam storage.")?;
     let mut request = storage.put(url).body(bytes);
     for h in &target.request_headers {
         if !h.name.eq_ignore_ascii_case("host") && !h.name.eq_ignore_ascii_case("content-length") {
@@ -319,10 +319,14 @@ mod tests {
         image::codecs::gif::GifEncoder::new(&mut encoded)
             .encode(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
-        let image = prepare_image(encoded.clone(), "test.png").unwrap();
-        assert_eq!(image.mime, "image/gif");
-        assert_eq!((image.width, image.height), (1, 1));
-        assert_eq!(image.bytes, encoded);
-        assert!(prepare_image(b"not an image".to_vec(), "test.png").is_err());
+        let image = ChatPicture::new(encoded.clone(), "te\nst.png").unwrap();
+        assert_eq!((image.mime, image.size, &image.name[..]), ("image/gif", (1, 1), "test.png"));
+        assert_eq!(image.bytes[..], encoded);
+        assert!(ChatPicture::new(b"not an image".to_vec(), "test.png").is_err());
+        assert!(ChatPicture::new(vec![0; MAX_IMAGE_BYTES + 1], "test.png").is_err());
+        // What the system or a decoder says is not shown.
+        let error = |picture: Result<ChatPicture, String>| picture.unwrap_err();
+        assert_eq!(error(ChatPicture::open(Path::new("/nonexistent/a.png"))), "This picture can't be read.");
+        assert_eq!(error(ChatPicture::new(b"\x89PNG\r\n\x1a\n\0\0".to_vec(), "cut.png")), "This picture can't be read.");
     }
 }

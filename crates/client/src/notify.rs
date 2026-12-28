@@ -12,8 +12,9 @@ pub fn convert(n: &proto::webui::SteamNotificationData) -> model::Notification {
         kind: n.notification_type(),
         time: n.timestamp() as u64,
         read: n.read(),
+        targets: n.notification_targets(),
         app_id: find_num(&v, &["appid", "app_id"]).map(|a| a as model::AppId),
-        from: find_num(&v, &["steamid", "steam_id", "requestor_id", "sender", "steamid_sender", "owner_steam_id", "accountid", "account_id"]).map(to_steamid),
+        from: find_num(&v, &FROM).map(to_steamid),
         text: find_str(&v, &["title", "text", "item_name", "name", "game_name", "subject"]),
         context_id: find_num(&v, &["context_id", "contextid"]),
         asset_id: find_num(&v, &["asset_id", "assetid"]),
@@ -22,6 +23,13 @@ pub fn convert(n: &proto::webui::SteamNotificationData) -> model::Notification {
         data,
     }
 }
+
+/// The names under which the types give a person: who asks, sends or answers.
+/// For a comment it is the owner of what was commented on.
+const FROM: [&str; 13] = [
+    "steamid", "steam_id", "requestor_id", "sender", "steamid_sender", "owner_steam_id", "gifter_account", "inviter", "requestor_steamid", "responder_steamid",
+    "steamid_approver", "accountid", "account_id",
+];
 
 /// Account ids (32-bit) become full SteamIDs.
 fn to_steamid(id: u64) -> u64 {
@@ -38,4 +46,26 @@ fn find_num(v: &Value, keys: &[&str]) -> Option<u64> {
 
 fn find_str(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| v.get(*k)?.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notification_names_who_it_is_from() {
+        let from = |kind: i32, data: &str| {
+            let n = proto::webui::SteamNotificationData { notification_type: Some(kind), body_data: Some(data.into()), ..Default::default() };
+            convert(&n).from
+        };
+        let friend = Some(76561197960265728 + 101);
+        assert_eq!(from(2, r#"{"gifter_account":101}"#), friend);
+        assert_eq!(from(5, r#"{"requestor_id":"101","state":1}"#), friend);
+        assert_eq!(from(16, r#"{"inviter":"76561197960265829","familyid":"7"}"#), friend);
+        assert_eq!(from(17, r#"{"requestor_steamid":"76561197960265829","familyid":"7","request_id":"3"}"#), friend);
+        assert_eq!(from(21, r#"{"steamid_approver":"76561197960265829","approved":true}"#), friend);
+        // The owner of the page, not the one who wrote.
+        assert_eq!(from(3, r#"{"owner_steam_id":"76561197960265829","account_id":7}"#), friend);
+        assert_eq!(from(6, r#"{"title":"Sale"}"#), None);
+    }
 }

@@ -25,18 +25,40 @@ impl LaunchPopup {
     pub fn new(app_id: AppId, name: String, now: f64) -> Self {
         Self { app_id, name, since: now, stage: Stage::Launching }
     }
+
+    /// Closes a moment after the game is up, or if nothing happened for a while.
+    pub fn is_over(&self, now: f64) -> bool {
+        match &self.stage {
+            Stage::Running(at) => now - at > 2.5,
+            Stage::Launching => now - self.since > 45.0,
+            Stage::Failed(_) => false,
+        }
+    }
+}
+
+pub fn window_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("launch-popup")
+}
+
+/// A question that held the start back is over. The window goes on, or closes
+/// if the game doesn't start.
+pub fn answered(window: &mut Option<LaunchPopup>, now: f64, app_id: AppId, starts: bool) {
+    if let Some(popup) = window.as_mut().filter(|p| p.app_id == app_id) {
+        if starts {
+            popup.since = now;
+        } else {
+            *window = None;
+        }
+    }
 }
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
+    if ui::steam(&app.prefs.theme) && crate::steam::launch::popup(app, ctx) {
+        return;
+    }
     let Some(p) = &app.launch_popup else { return };
     let now = ctx.input(|i| i.time);
-    // Close a moment after the game is up, or if nothing happened for a while.
-    let done = match &p.stage {
-        Stage::Running(at) => now - at > 2.5,
-        Stage::Launching => now - p.since > 45.0,
-        Stage::Failed(_) => false,
-    };
-    if done {
+    if p.is_over(now) {
         app.launch_popup = None;
         return;
     }
@@ -50,7 +72,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         .with_always_on_top();
     let mut close = false;
     let mut stop = false;
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("launch-popup"), builder, |ui, _| {
+    ctx.show_viewport_immediate(window_id(), builder, |ui, _| {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).inner_margin(Margin::same(18)))
             .show(ui, |ui| {
@@ -98,5 +120,24 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if close {
         app.launch_popup = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_join_leaves_no_window_behind() {
+        let mut window = Some(LaunchPopup::new(730, "Game".into(), 0.0));
+        // About another game.
+        answered(&mut window, 1.0, 440, false);
+        assert!(window.is_some());
+        // The question before the start was answered with yes.
+        answered(&mut window, 40.0, 730, true);
+        assert!(window.as_ref().is_some_and(|w| !w.is_over(80.0)));
+        // The game runs already and has got the join: no Cancel stays that would end it.
+        answered(&mut window, 41.0, 730, false);
+        assert!(window.is_none());
     }
 }

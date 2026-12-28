@@ -146,6 +146,39 @@ pub const BUNDLED_THEMES: &[BundledTheme] = &[
             },
         ],
     },
+    BundledTheme {
+        id: "steam-desktop",
+        files: &[
+            BundledFile {
+                path: "README.md",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/README.md"),
+            },
+            BundledFile {
+                path: "theme.toml",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/theme.toml"),
+            },
+            BundledFile {
+                path: "assets/fonts/NotoSans-Light.ttf",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/assets/fonts/NotoSans-Light.ttf"),
+            },
+            BundledFile {
+                path: "assets/fonts/NotoSans-Regular.ttf",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/assets/fonts/NotoSans-Regular.ttf"),
+            },
+            BundledFile {
+                path: "assets/fonts/NotoSans-Medium.ttf",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/assets/fonts/NotoSans-Medium.ttf"),
+            },
+            BundledFile {
+                path: "assets/fonts/NotoSans-Bold.ttf",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/assets/fonts/NotoSans-Bold.ttf"),
+            },
+            BundledFile {
+                path: "assets/fonts/OFL.txt",
+                bytes: include_bytes!("../../../docs/examples/steam-desktop/assets/fonts/OFL.txt"),
+            },
+        ],
+    },
 ];
 
 /// Returns `true` if `id` is one of Aurora's bundled themes.
@@ -530,7 +563,7 @@ mod tests {
 
         let mut mgr = crate::ThemeManager::new(themes_dir.clone(), data_dir.clone());
         let report = mgr.sync_bundled_themes().unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "steam-desktop"]);
         assert!(report.updated.is_empty());
 
         mgr.scan();
@@ -607,7 +640,7 @@ mod tests {
         fs::write(data_dir.join("adwaita.json"), saved_opts).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["steam-replica", "metro", "square", "steam-desktop"]);
         assert_eq!(report.updated, vec!["adwaita"]);
 
         let updated_manifest = ThemeManifest::parse(
@@ -634,7 +667,7 @@ mod tests {
         fs::write(custom_dir.join("theme.toml"), custom_toml).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "metro", "square", "steam-desktop"]);
         assert!(report.updated.is_empty());
         assert_eq!(
             fs::read_to_string(custom_dir.join("theme.toml")).unwrap(),

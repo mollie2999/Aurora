@@ -404,7 +404,7 @@ impl Servers {
         ) {
             self.local_lists = Some((root, acct, lists));
         }
-        ctx.act(Action::JoinGame { app_id, connect });
+        ctx.act(Action::JoinGame { app_id, friend: 0, connect });
     }
 }
 

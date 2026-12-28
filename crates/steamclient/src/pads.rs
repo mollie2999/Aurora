@@ -11,10 +11,8 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::legacy::{self, Sample};
 use crate::pads_shm::{self, GUIDE, MappedShm, Shared, State};
 use std::collections::VecDeque;
-use vdf::controller::LegacyMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -68,18 +66,6 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
 }
-#[cfg(not(windows))]
-mod non_windows {
-    #![allow(non_snake_case)]
-    use std::ffi::c_void;
-
-    pub unsafe fn LoadLibraryW(_: *const u16) -> *mut c_void { std::ptr::null_mut() }
-    pub unsafe fn GetModuleHandleW(_: *const u16) -> *mut c_void { std::ptr::null_mut() }
-    pub unsafe fn GetModuleFileNameW(_: *mut c_void, _: *mut u16, _: u32) -> u32 { 0 }
-    pub unsafe fn GetProcAddress(_: *mut c_void, _: *const u8) -> *mut c_void { std::ptr::null_mut() }
-}
-#[cfg(not(windows))]
-use non_windows::*;
 
 const ERROR_SUCCESS: u32 = 0;
 const NOT_CONNECTED: u32 = 1167;
@@ -395,7 +381,22 @@ pub struct SteamInputPad {
     pub pad: Pad,
     pub calibrated: bool,
     pub family: u8,
-    pub paddles: u8,
+    /// All of it, with what XInput has no place for.
+    pub state: State,
+}
+
+impl From<State> for SteamInputPad {
+    fn from(state: State) -> Self {
+        Self { device_id: state.device_id, pad: Pad::from(state), calibrated: state.calibrated, family: state.family, state }
+    }
+}
+
+/// A real pad of XInput.
+impl From<Pad> for SteamInputPad {
+    fn from(p: Pad) -> Self {
+        let state = State { packet: p.packet, buttons: p.buttons, lt: p.lt, rt: p.rt, lx: p.lx, ly: p.ly, rx: p.rx, ry: p.ry, family: pads_shm::SLOT_FAMILY_XBOX, ..State::default() };
+        Self::from(state)
+    }
 }
 
 impl SteamInputPad {
@@ -446,7 +447,7 @@ fn steam_input_pads_with(
     let xbox_on = mask & pads_shm::FAMILY_XBOX != 0;
     let mut out: [Option<SteamInputPad>; 4] = real.map(|p| {
         p.filter(|_| xbox_on)
-            .map(|pad| SteamInputPad { device_id: 0, pad, calibrated: false, family: pads_shm::SLOT_FAMILY_XBOX, paddles: 0 })
+            .map(SteamInputPad::from)
     });
     if let Some(s) = shm {
         let active_shared: Vec<usize> = (0..pads_shm::SLOTS)
@@ -457,7 +458,7 @@ fn steam_input_pads_with(
             if let Some(k) = k
                 && let Some(st) = s.slots[*k].read()
             {
-                out[i] = Some(SteamInputPad { device_id: st.device_id, pad: Pad::from(st), calibrated: st.calibrated, family: st.family, paddles: st.paddles });
+                out[i] = Some(SteamInputPad::from(st));
             }
         }
     }
@@ -606,61 +607,13 @@ static KEYSTROKES: LazyLock<Mutex<KeystrokeTracker>> = LazyLock::new(|| Mutex::n
 
 // ------------------------------------------------------- the game's XInput
 
-#[derive(Default)]
-struct LegacyState {
-    map: LegacyMap,
-    packets: [Option<Pad>; 4],
-    revision: u64,
-}
-
-static LEGACY: LazyLock<Mutex<LegacyState>> = LazyLock::new(|| Mutex::new(LegacyState::default()));
-
-pub(crate) fn set_legacy_map(map: LegacyMap) {
-    let mut legacy = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    legacy.map = map;
-    legacy.revision = legacy.revision.wrapping_add(1);
-}
-
-#[cfg(windows)]
-pub(crate) fn synthetic_layout() -> (u64, LegacyMap) {
-    let state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    (state.revision, state.map.clone())
-}
-
-#[cfg(windows)]
-pub(crate) fn synthetic_revision() -> u64 {
-    LEGACY.lock().unwrap_or_else(|e| e.into_inner()).revision
-}
-
-#[cfg(windows)]
-pub(crate) fn synthetic_pad() -> Option<Sample> {
-    steam_input_pads().iter().enumerate().find_map(|(index, entry)| {
-        let entry = (*entry)?;
-        Some(Sample {
-            pad: entry.pad, paddles: entry.paddles,
-            gyro: motion(index).map(|(_, gyro)| gyro).unwrap_or_default(),
-        })
-    })
-}
-
-fn translated(i: usize, sample: Sample, family: u8) -> Pad {
-    if !steam_input_enabled() || !pads_shm::family_allowed(family_mask(), family) {
-        return sample.pad;
+/// The controller that the game gets in slot `i`: what the layout makes of it.
+fn translated(i: usize, entry: SteamInputPad) -> Pad {
+    let pad = entry.pad;
+    if !steam_input_enabled() || !pads_shm::family_allowed(family_mask(), entry.family) {
+        return pad;
     }
-    let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(previous) = state.packets.get(i).copied() else { return sample.pad };
-    if state.map.0.is_empty() && previous.is_none() {
-        return sample.pad;
-    }
-    let mut mapped = legacy::remap(sample, &state.map);
-    if let Some(previous) = previous {
-        mapped.packet = previous.packet;
-        if mapped != previous {
-            mapped.packet = mapped.packet.wrapping_add(1);
-        }
-    }
-    state.packets[i] = Some(mapped);
-    mapped
+    crate::layout::pad(i, &entry, motion(i)).unwrap_or(pad)
 }
 
 /// True when the immediate caller lives inside a loaded `sdl*.dll` module.
@@ -722,7 +675,7 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
     if r == ERROR_SUCCESS {
         if !out.is_null() {
             let raw = unsafe { out.read_unaligned() };
-            let mut p = translated(i as usize, Sample { pad: raw, ..Default::default() }, pads_shm::SLOT_FAMILY_XBOX);
+            let mut p = translated(i as usize, SteamInputPad::from(raw));
             if !ex {
                 p.buttons &= !GUIDE;
             }
@@ -739,12 +692,7 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
             if !LOGGED_SERVED[i as usize].swap(true, Ordering::Relaxed) {
                 crate::log!("pads: serving shared controller on XInput slot {i} (family {})", st.family);
             }
-            let sample = Sample {
-                pad: Pad::from(st),
-                paddles: st.paddles,
-                gyro: motion(i as usize).map(|(_, gyro)| gyro).unwrap_or_default(),
-            };
-            let mut p = translated(i as usize, sample, st.family);
+            let mut p = translated(i as usize, SteamInputPad::from(st));
             if !ex {
                 p.buttons &= !GUIDE;
             }
@@ -1373,6 +1321,7 @@ mod tests {
             eprintln!("no XInput DLL on this system: skipped");
             return;
         }
+        let _alone = crate::layout::alone();
         let name = format!("Local\\sir-pads-test-{}", std::process::id());
         let h = unsafe { CreateFileMappingW(-1, std::ptr::null(), 0x4, 0, std::mem::size_of::<Shared>() as u32, wide(&name).as_ptr()) };
         assert!(!h.is_null());

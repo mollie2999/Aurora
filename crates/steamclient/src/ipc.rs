@@ -48,6 +48,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::Http { .. } => "Http",
         Request::UgcQuery(..) => "UgcQuery",
         Request::UgcSubscribed => "UgcSubscribed",
+        Request::UgcSaveSubscriptions { .. } => "UgcSaveSubscriptions",
         Request::UgcSubscribe { .. } => "UgcSubscribe",
         Request::UgcVote { .. } => "UgcVote",
         Request::UgcGetVote { .. } => "UgcGetVote",

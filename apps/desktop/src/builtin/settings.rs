@@ -6,6 +6,9 @@ use egui::{Align, Layout, Margin, Sense, Ui, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/settings_pages.rs"]
+mod steam;
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Section {
     #[default]
@@ -22,10 +25,33 @@ enum Section {
     Folders,
     Cloud,
     Overlay,
+    /// In the Steam interface only; the others have it under Library.
+    Compatibility,
     Controller,
+    /// In the Steam interface only.
+    Voice,
+    /// In the Steam interface only.
+    RemotePlay,
+    /// In the Steam interface only, as the player is.
+    Music,
     Accessibility,
     Plugins,
     About,
+}
+
+impl Section {
+    /// The part of Steam that has to be open for the controls of this page.
+    /// `inner`: a page behind "Account".
+    fn part(self, inner: bool) -> Option<model::parental::Feature> {
+        use model::parental::Feature;
+        match self {
+            Section::Account if inner => Some(Feature::Always),
+            Section::Friends => Some(Feature::Friends),
+            // Where Family View itself is managed, and what is only Aurora's.
+            Section::Family | Section::Music | Section::Appearance | Section::About => None,
+            _ => Some(Feature::Settings),
+        }
+    }
 }
 
 /// Steam's settings list, in Steam's order; `None` draws a divider.
@@ -82,7 +108,11 @@ pub struct AppFlags {
     pub close_to_tray: bool,
     /// The system's title bar and borders instead of our own.
     pub system_title_bar: bool,
+    /// Where the pages of Steam's website open.
+    pub web_pages: crate::links::WebPages,
     pub ask_account: bool,
+    /// Big Picture opens by itself after the sign-in.
+    pub bigpicture_start: bool,
     /// Master switch: keep games updated automatically (like Steam's).
     pub auto_updates: bool,
     /// Steam Cloud for every game that supports it.
@@ -90,16 +120,26 @@ pub struct AppFlags {
     /// Pop-ups for new chat messages / Steam notifications.
     pub toast_messages: bool,
     pub toast_notifications: bool,
+    /// Desktop notifications while the window is hidden.
+    pub notify_friend_game: bool,
+    pub notify_friend_online: bool,
+    pub notify_download: bool,
     /// Multiple of egui's scroll distance per wheel notch / touchpad move.
     pub scroll_speed: f32,
     /// Glide each mouse-wheel notch over a few frames (off: jump at once).
     pub smooth_scroll: bool,
     /// Draw the main window at most 60 times a second.
     pub cap_fps: bool,
+    /// Room effects of the chats are told, but do not fly.
+    pub still_room_effects: bool,
+    /// The status to sign in with (`None`: the one used last).
+    pub startup_status: Option<model::PersonaState>,
     /// The one-time Steam-DRM launch notice has been shown and accepted.
     pub drm_host_ack: bool,
     /// Enable the in-game overlay.
     pub overlay_enabled: bool,
+    /// What opens it in a game and what takes a screenshot there.
+    pub overlay_keys: crate::overlay_keys::OverlayKeys,
     /// Where to draw the in-game FPS counter.
     pub fps_counter: FpsCorner,
     /// High-contrast green color for the in-game FPS counter.
@@ -123,6 +163,10 @@ pub struct Settings {
     /// Cached "are we the steam:// handler?" (registry lookups are slow).
     handler: Option<bool>,
     restore: Option<super::storage_ui::StorageDialog>,
+    /// The dialog that waits for a key of the overlay.
+    ask_keys: Option<crate::overlay_keys::Ask>,
+    /// What the Steam view of the pages remembers.
+    steam: steam::State,
 }
 
 impl Settings {
@@ -137,6 +181,8 @@ impl Settings {
             option_hex_bufs: Default::default(),
             handler: None,
             restore: None,
+            ask_keys: None,
+            steam: Default::default(),
         }
     }
 }
@@ -153,9 +199,21 @@ impl Extension for Settings {
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         use super::settings_account::AccountView;
         match arg {
+            Some("account") => {
+                self.section = Section::Account;
+                self.acct.open(AccountView::Home);
+            }
+            Some("friends") => self.section = Section::Friends,
+            Some("cloud") => self.section = Section::Cloud,
+            Some("overlay") => self.section = Section::Overlay,
             Some("plugins") => self.section = Section::Plugins,
             Some("family") => self.section = Section::Family,
             Some("security") => self.section = Section::Security,
+            Some("about") => self.section = Section::About,
+            Some("store") => self.section = Section::Store,
+            Some("voice") => self.section = Section::Voice,
+            Some("remoteplay") => self.section = Section::RemotePlay,
+            Some("music") => self.section = Section::Music,
             Some(a) if a == "controller" || a.starts_with("controller:") => {
                 self.section = Section::Controller;
                 self.controller.open_arg(a);
@@ -172,12 +230,17 @@ impl Extension for Settings {
         }
     }
 
-    fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+    fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.controller.on_event(event);
+        self.acct.on_event(event);
+        self.steam.on_event(event, ctx);
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        if ui::steam(&t) && self.steam_page(ui, &t, ctx) {
+            return;
+        }
         let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
         egui::Panel::left("settings-nav")
             .exact_size(240.0)
@@ -214,14 +277,15 @@ impl Extension for Settings {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).corner_radius(round)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(28.0);
-                w::centered(ui, 820.0, 32.0, |ui| match self.section {
+                let part = self.section.part(self.acct.view != Default::default());
+                w::centered(ui, 820.0, 32.0, |ui| crate::parental::settings(ui, part, |ui| match self.section {
                     Section::Account if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
                     Section::Account => account(ui, &t, ctx, &mut self.acct),
-                    Section::Friends => friends_chat(ui, &t, ctx),
+                    Section::Friends | Section::Voice | Section::RemotePlay => friends_chat(ui, &t, ctx, &self.flags),
                     Section::Family => self.acct.family(ui, &t, ctx),
                     Section::Security => security(ui, &t, ctx, &mut self.acct),
                     Section::Notifications => notifications(ui, &t, &self.flags),
-                    Section::Library => library(ui, &t, ctx, &self.flags),
+                    Section::Library | Section::Compatibility | Section::Music => library(ui, &t, ctx, &self.flags),
                     Section::Downloads => downloads(ui, &t, ctx, &self.flags),
                     Section::Cloud => cloud(ui, &t, &self.flags),
                     Section::Accessibility => accessibility(ui, &t, ctx, &self.flags),
@@ -238,11 +302,11 @@ impl Extension for Settings {
                             ctx.settings_for("store", ui);
                         });
                     }
-                    Section::Overlay => overlay(ui, &t, ctx, &self.flags),
+                    Section::Overlay => overlay(ui, &t, ctx, &self.flags, &mut self.ask_keys),
                     Section::Controller => self.controller.show(ui, &t, ctx),
                     Section::Folders => folders(ui, &t, ctx, &mut self.restore),
-                    Section::About => about(ui, &t),
-                });
+                    Section::About => about(ui, &t, ctx),
+                }));
                 ui.add_space(40.0);
             });
         });
@@ -251,6 +315,9 @@ impl Extension for Settings {
 
 /// A row like Steam's settings: label, value, and a button on the right.
 pub(super) fn info_row(ui: &mut Ui, t: &Theme, label: &str, value: &str, button: Option<&str>) -> bool {
+    if ui::steam(t) {
+        return ui::steam_style::setting(ui, label, value, |ui| button.is_some_and(|b| ui::steam_style::card_button(ui, b).clicked()));
+    }
     let mut clicked = false;
     egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -353,8 +420,31 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
     });
 }
 
-fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+/// The name of a "Status when Aurora starts" choice.
+pub(crate) fn startup_status_label(s: Option<model::PersonaState>) -> String {
+    s.map_or_else(|| t!("Same as last time").to_string(), |s| i18n::tr_dyn(s.label()).to_string())
+}
+
+fn startup_status(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
+    let mut status = flags.lock().unwrap().startup_status;
+    egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::text_medium(t!("Status when Aurora starts"), 14.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("With Invisible, friends see you as offline, and you can still chat."), 12.5, t.text_dim)).wrap());
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("startup-status").selected_text(startup_status_label(status)).width(220.0).show_ui(ui, |ui| {
+            for s in std::iter::once(None).chain(model::PersonaState::SELECTABLE.map(Some)) {
+                ui.selectable_value(&mut status, s, startup_status_label(s));
+            }
+        });
+    });
+    ui.add_space(6.0);
+    flags.lock().unwrap().startup_status = status;
+}
+
+fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Friends & Chat"), None);
+    startup_status(ui, t, flags);
     let code = (ctx.state.steam_id & 0xFFFF_FFFF).to_string();
     if info_row(ui, t, t!("Your friend code"), &code, Some(t!("Copy"))) {
         ui.ctx().copy_text(code);
@@ -403,11 +493,21 @@ fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_a
     }
 }
 
+/// Leaves room for a [`toggle`] at the right of a text that wraps.
+fn beside_switch(ui: &mut Ui) {
+    ui.set_max_width(ui.available_width() - 40.0 - 2.0 * ui.spacing().item_spacing.x);
+}
+
 pub(crate) fn switch(ui: &mut Ui, t: &Theme, title: &str, body: &str, value: &mut bool) {
+    if ui::steam(t) {
+        ui::steam_style::setting_switch(ui, title, body, value);
+        return;
+    }
     egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                beside_switch(ui);
                 ui.label(w::text_medium(title, 14.0, t.text));
                 if !body.is_empty() {
                     ui.add(egui::Label::new(w::text(body, 12.5, t.text_dim)).wrap());
@@ -426,6 +526,18 @@ fn notifications(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     let mut f = *flags.lock().unwrap();
     switch(ui, t, t!("New chat messages"), t!("Show a pop-up when a friend messages you."), &mut f.toast_messages);
     switch(ui, t, t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), &mut f.toast_notifications);
+    if info_row(ui, t, t!("Kinds with a pop-up"), t!("Your Steam account decides which ones."), Some(t!("Open website|steam"))) {
+        crate::links::open_http(steam::NOTIFICATIONS_WEBSITE);
+    }
+    if cfg!(target_os = "linux") {
+        ui.add_space(12.0);
+        ui.label(w::text_semibold(t!("While the window is hidden"), 15.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("Your desktop shows these while Aurora is in the tray, and on X11 also while it is minimized. Chat messages and Steam notifications go there too, if they are on above."), 12.5, t.text_dim)).wrap());
+        ui.add_space(6.0);
+        switch(ui, t, t!("A friend starts a game"), "", &mut f.notify_friend_game);
+        switch(ui, t, t!("A friend comes online"), "", &mut f.notify_friend_online);
+        switch(ui, t, t!("A download finishes"), "", &mut f.notify_download);
+    }
     *flags.lock().unwrap() = f;
 }
 
@@ -450,6 +562,8 @@ fn library(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     }
     #[cfg(not(windows))]
     proton_version(ui, t);
+    #[cfg(target_os = "linux")]
+    super::tools::section(ui, t, ctx);
 }
 
 /// Linux: pick which Proton Aurora runs Windows games with.
@@ -592,10 +706,15 @@ fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     row(ui, t!("Limit to 60 fps"), t!("Draw the window at most 60 times a second, even on faster monitors. Uses less CPU and GPU while scrolling or animating."), &mut |ui| {
         ui.add(toggle(&mut f.cap_fps));
     });
+    ui.add_space(8.0);
+    row(ui, t!("Disable animated room effects"), "", &mut |ui| {
+        ui.add(toggle(&mut f.still_room_effects));
+    });
     let mut stored = flags.lock().unwrap();
     stored.scroll_speed = f.scroll_speed;
     stored.smooth_scroll = f.smooth_scroll;
     stored.cap_fps = f.cap_fps;
+    stored.still_room_effects = f.still_room_effects;
 }
 
 /// The interface size slider. Zooming rescales the slider itself, so a
@@ -1045,6 +1164,7 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         let row = |ui: &mut Ui, title: &str, body: &str, value: &mut bool| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    beside_switch(ui);
                     ui.label(w::text_semibold(title, 14.5, t.text));
                     ui.label(w::text(body, 12.5, t.text_dim));
                 });
@@ -1057,30 +1177,41 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         row(ui, t!("Close to tray"), t!("Keep Aurora running in the system tray when you close the window."), &mut f.close_to_tray);
         row(ui, t!("Ask which account to use"), t!("Show the account picker at startup instead of signing in automatically."), &mut f.ask_account);
         row(ui, t!("Use the system title bar"), t!("Show your system's title bar and window borders instead of Aurora's own."), &mut f.system_title_bar);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::links::WebPages;
+            // Without the Steam interface the main window has no place for them.
+            let mut inside = f.web_pages != WebPages::Browser;
+            row(ui, t!("Open Steam's web pages in Aurora"), t!("The Market, trade offers, support, your cart, your account and other pages that only Steam's website has open in a window that is signed in. A payment goes on to PayPal or your bank in the same window, which then names their site. Off, or without WebKitGTK on this computer, all of them open in your browser. What you answer on those pages, such as a question about cookies or your age, is forgotten when the window closes."), &mut inside);
+            if inside != (f.web_pages != WebPages::Browser) {
+                f.web_pages = if inside { WebPages::default() } else { WebPages::Browser };
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if crate::desktop_entry::supported() {
+            use crate::desktop_entry::{autostart, set_autostart};
+            let was = autostart();
+            let (mut on, mut tray) = (was.is_some(), was.unwrap_or_default());
+            row(ui, t!("Start Aurora with the computer"), t!("Your desktop starts it after you sign in. A window manager on its own, like Hyprland or Sway, may need its own setting."), &mut on);
+            if on {
+                row(ui, t!("Start in the tray"), t!("The window stays closed until you open it from the tray icon."), &mut tray);
+            }
+            let now = on.then_some(tray);
+            if now != was && let Err(e) = set_autostart(now) {
+                ctx.toast(i18n::tr_dyn(&e));
+            }
+        }
     });
     *flags.lock().unwrap() = f;
     ui.add_space(12.0);
-    let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
-    w::card(t).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(w::text_semibold(t!("Open steam:// links with Aurora"), 14.5, t.text));
-                ui.add(egui::Label::new(w::text(t!("Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), 12.5, t.text_dim)).wrap());
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(toggle(&mut on)).changed() {
-                    let r = if on { crate::links::register() } else { crate::links::unregister() };
-                    match r {
-                        Ok(()) => ctx.toast(if on { t!("steam:// links now open in Aurora") } else { t!("steam:// links handed back") }),
-                        Err(e) => ctx.toast(e),
-                    }
-                    *handler = None;
-                }
-            });
-        });
-    });
-    ui.add_space(12.0);
+    #[cfg(target_os = "linux")]
+    let can_handle = crate::desktop_entry::supported();
+    #[cfg(not(target_os = "linux"))]
+    let can_handle = true;
+    if can_handle {
+        steam_links(ui, t, ctx, handler);
+        ui.add_space(12.0);
+    }
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(w::text_semibold(t!("Language"), 15.0, t.text));
@@ -1095,14 +1226,40 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
     });
 }
 
-fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
-    w::page_title(ui, t, t!("In-game overlay"), None);
-    let mut f = flags.lock().unwrap();
+fn steam_links(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, handler: &mut Option<bool>) {
+    let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(w::text_semibold(t!("Shift+Tab"), 15.0, t.text));
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                beside_switch(ui);
+                ui.label(w::text_semibold(t!("Open steam:// links with Aurora"), 14.5, t.text));
+                ui.add(egui::Label::new(w::text(t!("Store buttons, desktop shortcuts and links on web pages will open here. A link like steam://rungameid/570 starts the game without asking again. Aurora can't follow some of Steam's links, such as game invites, and says so. Turning it off gives them all back to the official Steam client."), 12.5, t.text_dim)).wrap());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(toggle(&mut on)).changed() {
+                    let r = if on { crate::links::register() } else { crate::links::unregister() };
+                    match r {
+                        Ok(()) => ctx.toast(if on { t!("steam:// links now open in Aurora") } else { t!("steam:// links handed back") }),
+                        Err(e) => ctx.toast(i18n::tr_dyn(&e)),
+                    }
+                    *handler = None;
+                }
+            });
+        });
+    });
+}
+
+fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, ask: &mut Option<crate::overlay_keys::Ask>) {
+    use crate::overlay_keys::{Ask, OverlayKeys, Which};
+    w::page_title(ui, t, t!("In-game overlay"), None);
+    let mut f = flags.lock().unwrap();
+    let (keys, shot) = (f.overlay_keys.overlay.label(), f.overlay_keys.screenshot.label());
+    w::card(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::text_semibold(&keys, 15.0, t.text));
         ui.add(egui::Label::new(w::text(
-            t!("Press Shift+Tab (or the controller Guide button) while playing to open the overlay: friends, chat, achievements, guides, discussions, screenshots and per-game notes. Press F12 to take a screenshot."),
+            t!("Press {keys} (or the controller Guide button) while playing to open the overlay: friends, chat, achievements, guides, discussions, screenshots and per-game notes. Press {shot} to take a screenshot.", keys = keys, shot = shot),
             13.5,
             t.text_dim,
         )).wrap());
@@ -1114,6 +1271,18 @@ fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
         }
     });
     ui.add_space(14.0);
+    if info_row(ui, t, t!("Overlay shortcut key(s)"), &keys, Some(t!("Change"))) {
+        *ask = Some(Ask::new(Which::Overlay, f.overlay_keys));
+    }
+    if info_row(ui, t, t!("Take a screenshot"), &shot, Some(t!("Change"))) {
+        *ask = Some(Ask::new(Which::Screenshot, f.overlay_keys));
+    }
+    let usual = OverlayKeys::default();
+    if f.overlay_keys != usual && info_row(ui, t, t!("Usual shortcut keys"), &usual.names(), Some(t!("Reset"))) {
+        f.overlay_keys = usual;
+    }
+    crate::overlay_keys::ask(ui.ctx(), t, ask, &mut f.overlay_keys);
+    ui.add_space(8.0);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(w::text_semibold(t!("In-game FPS counter"), 15.0, t.text));
@@ -1213,7 +1382,7 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
     }
 }
 
-fn about(ui: &mut Ui, t: &Theme) {
+fn about(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
     w::page_title(ui, t, t!("About"), None);
     crate::updater::settings_ui(ui, t);
     ui.add_space(12.0);
@@ -1238,12 +1407,31 @@ fn about(ui: &mut Ui, t: &Theme) {
                 local::open_folder(&dir);
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let copy = |ui: &mut Ui, label: &str| w::button(ui, t, Some(icons::COPY), label, w::Kind::Secondary, w::Size::Sm).clicked();
+            let system = || crate::diagnostics::system_info(None, &ctx.local.libraries);
+            let mut text = None;
+            if copy(ui, t!("Copy the system information")) {
+                text = Some(system());
+            }
+            if copy(ui, t!("Copy the system report")) {
+                text = Some(crate::diagnostics::report(&system()));
+            }
+            if let Some(text) = text {
+                ui.ctx().copy_text(text);
+                ctx.toast(t!("Copied!"));
+            }
+        });
     });
 }
 
 /// iOS-style switch.
 pub fn toggle(on: &mut bool) -> impl egui::Widget + '_ {
     move |ui: &mut Ui| {
+        if ui::steam_in(ui.ctx()) {
+            return ui::steam_style::switch(ui, on);
+        }
         let size = vec2(40.0, 22.0);
         let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
         if resp.clicked() {

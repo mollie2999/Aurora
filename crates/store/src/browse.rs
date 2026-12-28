@@ -38,6 +38,30 @@ pub struct Reviews {
     pub score: u32,
 }
 
+impl Reviews {
+    /// The round-up of these votes with the class that Steam gives them. It
+    /// goes by the percentage, which Steam cuts to a whole number, and, at the
+    /// ends, by how many there are. Under ten Steam gives none.
+    pub fn of(up: u64, down: u64) -> Self {
+        let count = up + down;
+        let percent = (up * 100).checked_div(count).unwrap_or(0) as u32;
+        let (many, some) = (count >= 500, count >= 50);
+        let (score, label) = match percent {
+            _ if count < 10 => (0, ""),
+            95.. if many => (9, "Overwhelmingly Positive"),
+            80.. if some => (8, "Very Positive"),
+            80.. => (7, "Positive"),
+            70.. => (6, "Mostly Positive"),
+            40.. => (5, "Mixed"),
+            20.. => (4, "Mostly Negative"),
+            _ if many => (1, "Overwhelmingly Negative"),
+            _ if some => (2, "Very Negative"),
+            _ => (3, "Negative"),
+        };
+        Self { label: label.into(), percent_positive: percent, count, score }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Trailer {
     pub name: String,
@@ -78,7 +102,7 @@ impl StoreClient {
         let input = serde_json::json!({
             "ids": ids.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true, "include_extra_details": ai_notes }
+            "data_request": { "include_reviews": true, "include_tag_count": crate::query::ALL_TAGS, "include_trailers": true, "include_extra_details": ai_notes }
         });
         let req = self.http.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
         let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
@@ -166,6 +190,14 @@ impl StoreClient {
         Ok(resp.response.player_count.filter(|_| resp.response.result == 1))
     }
 
+    /// Up and down votes of the last 30 days, from the chart that the store
+    /// page of a game draws its reviews with.
+    pub async fn recent_votes(&self, id: AppId) -> Result<(u64, u64)> {
+        let q = [("l", self.language.as_str()), ("review_score_preference", "0")];
+        let chart: serde_json::Value = self.http.get(format!("{STORE}/appreviewhistogram/{id}")).query(&q).send().await?.error_for_status()?.json().await?;
+        Ok(sum_recent(&chart))
+    }
+
     /// Latest news and patch notes for a game.
     pub async fn news(&self, id: AppId, count: u32) -> Result<Vec<NewsItem>> {
         let resp: RawNewsEnvelope = self
@@ -191,6 +223,13 @@ impl StoreClient {
             })
             .collect())
     }
+}
+
+/// The days of the last month in a chart of reviews, added up.
+fn sum_recent(chart: &serde_json::Value) -> (u64, u64) {
+    let votes = |day: &serde_json::Value, kind: &str| day[kind].as_u64().unwrap_or(0);
+    let days = chart["results"]["recent"].as_array().into_iter().flatten();
+    days.fold((0, 0), |(up, down), day| (up + votes(day, "recommendations_up"), down + votes(day, "recommendations_down")))
 }
 
 /// Remove `[tags]` used in Steam announcements.
@@ -255,6 +294,8 @@ struct RawItem {
     reviews: Option<RawReviews>,
     #[serde(default)]
     tagids: Vec<u32>,
+    #[serde(default)]
+    is_early_access: bool,
     trailers: Option<RawTrailers>,
     #[serde(default)]
     content_descriptorids: Vec<u32>,
@@ -339,7 +380,7 @@ impl From<RawItem> for BrowseInfo {
                 count: s.review_count,
                 score: s.review_score,
             }),
-            tags: r.tagids,
+            tags: crate::query::tags(r.is_early_access, r.tagids),
             trailers,
             content_descriptors: r.content_descriptorids,
             ai_notes,
@@ -392,7 +433,27 @@ struct RawNewsItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{BrowseInfo, RawItem, RawTag, parse_curator_page, parse_tags};
+    use super::{BrowseInfo, RawItem, RawTag, Reviews, parse_curator_page, parse_tags, sum_recent};
+
+    #[test]
+    fn sums_the_last_30_days() {
+        let chart = serde_json::json!({"success": 1, "results": {"rollups": [{"recommendations_up": 9000}], "recent": [{"date": 1, "recommendations_up": 427, "recommendations_down": 219}, {"date": 2, "recommendations_up": 3, "recommendations_down": 1}]}});
+        assert_eq!(sum_recent(&chart), (430, 220));
+        assert_eq!(sum_recent(&serde_json::Value::Null), (0, 0));
+    }
+
+    #[test]
+    fn votes_have_the_class_that_steam_gives_them() {
+        // Pairs of votes, and the score that Steam gave to games with that percentage and number.
+        let score = |up, down| Reviews::of(up, down).score;
+        assert_eq!([(475, 25), (470, 30), (45, 5), (8, 2), (9, 0), (70, 30), (40, 60), (20, 80)].map(|(up, down)| score(up, down)), [9, 8, 8, 7, 0, 6, 5, 4]);
+        assert_eq!([(19, 481), (9, 41), (1, 9)].map(|(up, down)| score(up, down)), [1, 2, 3]);
+        let few = Reviews::of(0, 0);
+        assert_eq!((few.count, few.percent_positive, few.score), (0, 0, 0));
+        // 93.8 %, and 94.8 % of Palworld: not the best class yet.
+        assert_eq!(Reviews::of(923, 61).percent_positive, 93);
+        assert_eq!((score(411_001, 22_702), Reviews::of(411_001, 22_702).percent_positive), (8, 94));
+    }
 
     #[test]
     fn reads_ai_disclosure() {

@@ -50,6 +50,8 @@ pub struct Post {
     pub author: SteamId,
     pub author_name: String,
     pub avatar: Option<String>,
+    /// What stands under the author of a review ("827 products in account").
+    pub about_author: String,
     pub app_id: model::AppId,
     pub game: String,
     /// What they did, for your friends' activity ("posted a screenshot of
@@ -60,8 +62,16 @@ pub struct Post {
     pub title: String,
     /// Caption, review text or description.
     pub text: String,
+    /// The text of an announcement or a topic in Steam's HTML.
+    pub html: String,
     /// Pictures (a screenshot, artwork, achievement icons…).
     pub images: Vec<String>,
+    /// How wide and high the page says the picture is. 0: it does not say.
+    pub shape: (u32, u32),
+    /// How many letters of HTML the text has on a hub's page, and whether a
+    /// picture stands in it. Both decide where Steam puts the card.
+    pub markup: u32,
+    pub pictured: bool,
     /// Steam link to the post.
     pub url: String,
     /// When, as Steam wrote it ("12 Sep", "Posted: November 12").
@@ -73,6 +83,13 @@ pub struct Post {
     /// Hours on record, for reviews.
     pub hours: String,
     pub votes_up: u32,
+    /// Your vote: `Some(true)` up, `Some(false)` down.
+    pub my_vote: Option<bool>,
+    pub awards: u32,
+    /// Kept at the top by the developers.
+    pub pinned: bool,
+    /// Stars of a guide, 1 to 5 (0: too few have voted).
+    pub stars: u8,
     pub funny: u32,
     pub comments: u32,
     pub views: u32,
@@ -96,6 +113,11 @@ pub enum Section {
     Workshop,
     Guides,
     Reviews,
+    /// The announcements of a game, and its reviews of one kind: on a game's hub only.
+    News,
+    Announcements,
+    Praise,
+    Blame,
 }
 
 impl Section {
@@ -113,6 +135,10 @@ impl Section {
             Section::Workshop => 6,
             Section::Guides => 9,
             Section::Reviews => 10,
+            Section::News => 14,
+            Section::Announcements => 8,
+            Section::Praise => 16,
+            Section::Blame => 17,
         }
     }
 }
@@ -128,6 +154,10 @@ pub struct ExploreQuery {
     pub app: model::AppId,
     /// Search words (a game's hub only).
     pub search: String,
+    /// Steam's name for another order ("toprated", "trendyear"), over `recent`.
+    pub order: String,
+    /// Also what is written in other languages (a game's hub only).
+    pub all_languages: bool,
 }
 
 impl ExploreQuery {
@@ -158,13 +188,13 @@ pub async fn explore(web: &Web, q: &ExploreQuery) -> Result<Feed, String> {
     };
     url.query_pairs_mut()
         .append_pair("l", &q.language)
-        .append_pair("browsefilter", if q.recent { "mostrecent" } else { "trend" })
+        .append_pair("browsefilter", if !q.order.is_empty() { &q.order } else if q.recent { "mostrecent" } else { "trend" })
         .append_pair("appHubSubSection", &q.section.number(q.app != 0).to_string())
         .append_pair("forceanon", "1")
         .append_pair("p", &page);
     if q.app != 0 {
         // A game's hub pages each kind of content on its own counter.
-        url.query_pairs_mut().append_pair("numperpage", "10").append_pair("filterLanguage", "default").append_pair("searchText", q.search.trim());
+        url.query_pairs_mut().append_pair("numperpage", "10").append_pair("filterLanguage", if q.all_languages { "all" } else { "default" }).append_pair("searchText", q.search.trim());
         for counter in ["screenshotspage", "videospage", "artpage", "allguidepage", "webguidepage", "integratedguidepage", "discussionspage", "workshopitemspage", "readytouseitemspage", "mtxitemspage", "itemspage"] {
             url.query_pairs_mut().append_pair(counter, &page);
         }
@@ -172,6 +202,18 @@ pub async fn explore(web: &Web, q: &ExploreQuery) -> Result<Feed, String> {
     }
     let body = crate::market::page(web, url.as_str()).await?;
     Ok(Feed { posts: parse_explore(&body), next: 0 })
+}
+
+/// What Steam's `EWorkshopFileType` stands for.
+fn kind_of(file_type: u32) -> Option<PostKind> {
+    Some(match file_type {
+        0..=2 => PostKind::Workshop,
+        3 => PostKind::Artwork,
+        4 => PostKind::Video,
+        5 => PostKind::Screenshot,
+        9 | 10 => PostKind::Guide,
+        _ => return None,
+    })
 }
 
 /// Fill in a shared file's post from Steam's details of it: the author
@@ -188,14 +230,7 @@ pub fn fill_from_details(p: &mut Post, creator: SteamId, file_type: u32, title: 
     if p.time == 0 {
         p.time = created;
     }
-    let kind = match file_type {
-        3 => Some(PostKind::Artwork),
-        4 => Some(PostKind::Video),
-        5 => Some(PostKind::Screenshot),
-        9 | 10 => Some(PostKind::Guide),
-        0..=2 => Some(PostKind::Workshop),
-        _ => None,
-    };
+    let kind = kind_of(file_type);
     // A guide card keeps its own layout; pictures get their true kind.
     if let Some(k) = kind.filter(|_| matches!(p.kind, PostKind::Screenshot | PostKind::Artwork | PostKind::Workshop | PostKind::Video | PostKind::Other)) {
         p.kind = k;

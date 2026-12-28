@@ -46,7 +46,8 @@ pub const VK_TRUE: VkBool32 = 1;
 pub const VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
 pub const VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48;
 pub const VK_LAYER_LINK_INFO: u32 = 0;
-pub const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 0;
+// vk_layer.h: 0 is LAYER_NEGOTIATE_UNINTIALIZED. The loader skips the layer if this is wrong.
+pub const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1;
 pub const CURRENT_LOADER_LAYER_INTERFACE_VERSION: u32 = 2;
 
 // Core / WSI structure types

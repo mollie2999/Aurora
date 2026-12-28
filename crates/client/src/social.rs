@@ -17,9 +17,15 @@ fn http(web: Option<&Web>) -> reqwest::Client {
 const COMMENTS_PER_PAGE_STR: &str = "6";
 
 pub async fn comments(web: Option<&Web>, steam_id: SteamId, start: u32) -> Result<model::Comments, String> {
-    let v: Value = http(web)
-        .get(format!("{COMMUNITY}/comment/Profile/render/{steam_id}/-1/"))
-        .query(&[("start", start.to_string()), ("count", model::COMMENTS_PER_PAGE.to_string())])
+    thread(&http(web), "Profile", steam_id, start, model::COMMENTS_PER_PAGE).await
+}
+
+/// The same for whatever has comments of its own: `kind` is Steam's word for it
+/// ("Profile", "Clan").
+pub(crate) async fn thread(http: &reqwest::Client, kind: &str, owner: SteamId, start: u32, count: u32) -> Result<model::Comments, String> {
+    let v: Value = http
+        .get(format!("{COMMUNITY}/comment/{kind}/render/{owner}/-1/"))
+        .query(&[("start", start), ("count", count)])
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -27,6 +33,23 @@ pub async fn comments(web: Option<&Web>, steam_id: SteamId, start: u32) -> Resul
         .await
         .map_err(|_| "Comments aren't available".to_string())?;
     page(&v)
+}
+
+/// What the page of a profile lets its visitor do with the comments. Their
+/// list doesn't tell: Steam answers with an empty one where there are none.
+pub(crate) fn wall_permission(html: &str, steam_id: SteamId) -> model::ProfileWall {
+    use model::ProfileWall::*;
+    // The sign-in was lost on the way.
+    if html.contains("g_steamID = false") {
+        return Unknown;
+    }
+    let part = |name: &str| html.contains(&format!("id=\"commentthread_Profile_{steam_id}_{name}\""));
+    if part("area") {
+        return if part("textarea") { Open } else { ReadOnly };
+    }
+    // Without them it has to be this profile's page, and not an error.
+    let profile = between(html, "g_rgProfileData = ", "\n").and_then(|raw| serde_json::from_str::<Value>(raw.trim().trim_end_matches(';')).ok());
+    if profile.is_some_and(|p| p["steamid"].as_str() == Some(&steam_id.to_string())) { Closed } else { Unknown }
 }
 
 fn page(v: &Value) -> Result<model::Comments, String> {
@@ -97,7 +120,7 @@ fn div_contents(s: &str) -> Option<&str> {
     None
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 
@@ -315,13 +338,19 @@ pub async fn delete_comment(web: &Web, steam_id: SteamId, comment_id: u64) -> Re
     page(&v)
 }
 
-/// Level, XP and badges from the profile's badges page.
-pub async fn badges(web: Option<&Web>, steam_id: SteamId) -> Result<model::Badges, String> {
-    let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/badges/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+/// Level, XP and a page of the badges. `language`: Steam's name of it.
+pub async fn badges(web: Option<&Web>, steam_id: SteamId, language: &str, order: model::BadgeOrder, page: u32) -> Result<model::Badges, String> {
+    let sort = match order {
+        model::BadgeOrder::Completed => "c",
+        model::BadgeOrder::Name => "a",
+        model::BadgeOrder::Rarity => "r",
+    };
+    let q = [("l", language), ("sort", sort), ("p", &page.to_string())];
+    let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/badges/")).query(&q).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     if !body.contains("badge_row") && body.contains("profile_private_info") {
         return Err("private".into());
     }
-    Ok(parse_badges(&body))
+    Ok(model::Badges { order, ..parse_badges(&body) })
 }
 
 fn clean(s: &str) -> String {
@@ -355,15 +384,30 @@ pub fn parse_badges(body: &str) -> model::Badges {
             // The line between title and unlock date: level / XP.
             let after_title = info.split("badge_info_title").nth(1).unwrap_or_default();
             let detail = between(after_title, "<div>", "</div>").map(clean).unwrap_or_default();
-            (!title.is_empty()).then_some(model::Badge { title, icon, detail, unlocked, url })
+            // What stands there on your own page only.
+            let line = |class: &str| between(row, &format!("class=\"{class}\">"), "</div>").map(clean).filter(|l| !l.is_empty());
+            let craft = row.split("class=\"badge_craft_button").nth(1).and_then(|b| between(b, ">", "</")).map(clean).unwrap_or_default();
+            let cards = row
+                .split("class=\"badge_progress_card ")
+                .skip(1)
+                .filter_map(|c| Some((between(c, "src=\"", "\"")?.to_string(), c.starts_with("owned"))))
+                .collect();
+            let notes = ["badge_title_stats_playtime", "badge_title_stats_drops"].into_iter().filter_map(line).collect();
+            (!title.is_empty()).then_some(model::Badge { title, icon, detail, unlocked, url, craft, notes, progress: line("badge_progress_info").unwrap_or_default(), cards })
         })
         .collect();
-    model::Badges { level, xp, next, progress, items }
+    // The row over the list: the pages, then which of the badges these are.
+    let mut row = body.split("class=\"profile_paging\">").nth(1).unwrap_or_default().split("</div>");
+    let (links, showing) = (row.next().unwrap_or_default(), row.next().map(clean).unwrap_or_default());
+    let page = between(links, "page_current\">", "<").and_then(|p| p.trim().parse().ok()).unwrap_or(1);
+    let others = links.split("p=").skip(1).filter_map(|p| p.split('"').next()?.parse().ok());
+    let pages = others.fold(page, u32::max);
+    model::Badges { level, xp, next, progress, items, order: Default::default(), page, pages, showing }
 }
 
 /// The game's card collection behind a badge (`foil`: the foil set).
-pub async fn card_set(web: Option<&Web>, steam_id: SteamId, app: model::AppId, foil: bool) -> Result<model::CardSet, String> {
-    let mut req = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/gamecards/{app}/"));
+pub async fn card_set(web: Option<&Web>, steam_id: SteamId, app: model::AppId, foil: bool, language: &str) -> Result<model::CardSet, String> {
+    let mut req = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/gamecards/{app}/")).query(&[("l", language)]);
     if foil {
         req = req.query(&[("border", "1")]);
     }
@@ -380,16 +424,27 @@ pub async fn card_set(web: Option<&Web>, steam_id: SteamId, app: model::AppId, f
 
 pub fn parse_card_set(body: &str) -> model::CardSet {
     let title = between(body, "class=\"badge_title\">", "</div>").map(clean).unwrap_or_default();
+    // The way back over the page: the list of badges, then the game.
+    let game = body.split("class=\"profile_small_header_location\">").nth(2).and_then(|l| l.split("</span>").next()).map(clean).unwrap_or_default();
     let playtime = between(body, "class=\"badge_title_stats_playtime\">", "</div>").map(clean).unwrap_or_default();
     let drops = between(body, "class=\"badge_title_stats_drops\">", "</div>").map(clean).unwrap_or_default();
-    let badge = between(body, "class=\"badge_info_description\">", "<div style=\"clear").and_then(|info| {
-        let name = between(info, "class=\"badge_info_title\">", "</div>").map(clean).filter(|n| !n.is_empty())?;
-        let after = info.split("badge_info_title").nth(1).unwrap_or_default();
-        let level = between(after, "<div>", "</div>").map(clean).unwrap_or_default();
-        let unlocked = between(info, "class=\"badge_info_unlocked\">", "</div>").map(clean).unwrap_or_default();
-        let icon = between(body, "class=\"badge_info_image\">", "</div>").and_then(|b| between(b, "src=\"", "\"")).map(String::from);
-        Some(model::CardBadge { name, icon, level, unlocked })
-    });
+    // The badge as it is, then the next level, then the cards.
+    let start = body.find("badge_detail_tasks").unwrap_or(body.len());
+    let (now, then) = body[..start].split_at(body[..start].find("gamecard_badge_progress").unwrap_or(start));
+    let badge = card_badge(now);
+    let mut first = now.split("class=\"badge_empty_name\">").skip(1).map(|p| clean(p.split("</div>").next().unwrap_or_default()));
+    let first = first.next().filter(|n| !n.is_empty()).map(|name| model::CardBadge { name, level: first.next().unwrap_or_default(), ..Default::default() });
+    let progress = then.split("class=\"gamecard_badge_progress_label").nth(1).and_then(|p| between(p, ">", "</div>")).map(clean).unwrap_or_default();
+    // The Market pages of the missing cards.
+    let wanted: Vec<(&str, String, String)> = body
+        .split("class=\"badge_card_to_collect\"")
+        .skip(1)
+        .filter_map(|c| {
+            let market = c.split("href=\"").skip(1).filter_map(|h| h.split('"').next()).find(|h| h.contains("/market/"))?;
+            let name = c.split("badge_card_set_title").nth(1).and_then(|t| between(t, ">", "</div>")).map(clean).unwrap_or_default();
+            Some((between(c, "src=\"", "\"").unwrap_or_default(), name, unescape(market)))
+        })
+        .collect();
     let cards = body
         .split("class=\"badge_card_set_card ")
         .skip(1)
@@ -403,10 +458,34 @@ pub fn parse_card_set(body: &str) -> model::CardSet {
             };
             let name = clean(title.rsplit("</div>").next().unwrap_or(title));
             let series = c.split("badge_card_set_title").nth(1).and_then(|r| between(r, "class=\"badge_card_set_text ellipsis\">", "</div>")).map(clean).unwrap_or_default();
-            Some(model::Card { name, image, count, series })
+            let market = wanted.iter().find(|w| w.0 == image || w.1 == name).map(|w| w.2.clone()).unwrap_or_default();
+            Some(model::Card { name, image, count, series, market })
         })
         .collect();
-    model::CardSet { title, badge, playtime, drops, cards }
+    model::CardSet { title, game, badge, playtime, drops, cards, first, next: card_badge(then), progress, craft: crafts(then) }
+}
+
+/// The first badge described in this part of the page.
+fn card_badge(part: &str) -> Option<model::CardBadge> {
+    let info = between(part, "class=\"badge_info_description\">", "<div style=\"clear").or_else(|| part.split("class=\"badge_info_description\">").nth(1))?;
+    let name = between(info, "class=\"badge_info_title\">", "</div>").map(clean).filter(|n| !n.is_empty())?;
+    let after = info.split("badge_info_title").nth(1).unwrap_or_default();
+    let level = between(after, "<div>", "</div>").map(clean).unwrap_or_default();
+    let unlocked = between(info, "class=\"badge_info_unlocked\">", "</div>").map(clean).unwrap_or_default();
+    let icon = between(part, "class=\"badge_info_image\">", "</div>").and_then(|b| between(b, "src=\"", "\"")).map(String::from);
+    Some(model::CardBadge { name, icon, level, unlocked })
+}
+
+/// The buttons that craft: their page calls
+/// `Profile_CraftGameBadge(address, app, series, border, levels)`.
+fn crafts(part: &str) -> Vec<model::Craft> {
+    let one = |call: &str| {
+        let (args, rest) = call.split_once(')')?;
+        let numbers: Vec<u32> = args.split(',').skip(1).map(|n| n.trim().parse()).collect::<Result<_, _>>().ok()?;
+        let label = rest.split_once('>').map(|r| clean(r.1.split("</div>").next().unwrap_or_default())).unwrap_or_default();
+        Some(model::Craft { label, series: *numbers.get(1)?, levels: numbers.get(3).copied().unwrap_or(1).max(1) })
+    };
+    part.split("Profile_CraftGameBadge(").skip(1).filter_map(one).collect()
 }
 
 /// One page (1-based, 10 a page) of a profile's reviews.
@@ -537,47 +616,34 @@ pub fn parse_workshop_tags(body: &str) -> Result<Vec<model::WorkshopTagCategory>
         .collect())
 }
 
-/// Library collections from Steam's synced settings ("user-collections.*").
-pub fn collections<'a>(entries: impl Iterator<Item = (&'a str, bool, &'a str)>) -> Vec<model::SteamCollection> {
-    let mut out: Vec<model::SteamCollection> = entries
-        .filter(|(key, deleted, _)| key.starts_with("user-collections.") && !deleted)
-        .filter_map(|(_, _, value)| {
-            let v: Value = serde_json::from_str(value).ok()?;
-            let id = v.get("id")?.as_str()?.to_string();
-            let added: Vec<u32> = v.get("added").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
-            let removed: Vec<u32> = v.get("removed").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
-            Some(model::SteamCollection {
-                name: v.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string(),
-                games: added.into_iter().filter(|a| !removed.contains(a)).collect(),
-                dynamic: v.get("filterSpec").is_some(),
-                id,
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_profile_says_who_may_write_on_it() {
+        use model::ProfileWall::*;
+        let id = 76561197967511585;
+        let profile = format!("g_steamID = \"76561197960265729\";\ng_rgProfileData = {{\"steamid\":\"{id}\"}};\n");
+        let thread = format!("{profile}<div id=\"commentthread_Profile_{id}_area\"></div>");
+        let composer = format!("{thread}<textarea id=\"commentthread_Profile_{id}_textarea\"></textarea>");
+        assert_eq!(super::wall_permission(&composer, id), Open);
+        assert_eq!(super::wall_permission(&thread, id), ReadOnly);
+        assert_eq!(super::wall_permission(&profile, id), Closed);
+        assert_eq!(super::wall_permission(&format!("{profile}<div class=\"profile_private_info\"></div>"), id), Closed);
+        // Another profile, an error, a page for somebody who is not signed in.
+        assert_eq!(super::wall_permission(&profile, id + 1), Unknown);
+        assert_eq!(super::wall_permission("<html>Sign in</html>", id), Unknown);
+        assert_eq!(super::wall_permission(&thread.replace("\"76561197960265729\"", "false"), id), Unknown);
+        let empty = serde_json::json!({"success": true, "total_count": 0, "comments_html": ""});
+        assert_eq!(super::page(&empty).unwrap().total, 0);
+        let private = serde_json::json!({"success": false, "error": "This profile is private."});
+        assert!(super::page(&private).is_err());
+    }
+
     #[test]
     fn reads_vanity_profile_xml() {
         let xml = "<?xml version=\"1.0\"?><profile><steamID64>76561198000000001</steamID64><steamID><![CDATA[x]]></steamID></profile>";
         assert_eq!(super::parse_steam_id64(xml), Some(76561198000000001));
         assert_eq!(super::parse_steam_id64("<response><error>The specified profile could not be found.</error></response>"), None);
-    }
-
-    #[test]
-    fn reads_steam_collections() {
-        let entries = [
-            ("user-collections.favorite", false, r#"{"id":"favorite","name":"Favorites","added":[570,620,730],"removed":[730]}"#),
-            ("user-collections.uc-1", true, r#"{"id":"uc-1","name":"Gone","added":[1]}"#),
-            ("showcases.1", false, "{}"),
-        ];
-        let c = super::collections(entries.into_iter());
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].id, "favorite");
-        assert_eq!(c[0].games, vec![570, 620]);
     }
 
     #[test]
@@ -611,6 +677,41 @@ mod tests {
         let names: Vec<(&str, u32, &str)> = s.cards.iter().map(|c| (c.name.as_str(), c.count, c.series.as_str())).collect();
         assert_eq!(names, vec![("The Ancient Dead", 5, "1 of 2, Series 1"), ("Solo", 1, "2 of 3, Series 1"), ("Iorweth", 0, "3 of 3, Series 1")]);
         assert_eq!(s.cards[2].image, "https://x/c.png");
+        assert!(s.first.is_none() && s.next.is_none() && s.craft.is_empty() && s.cards[2].market.is_empty());
+    }
+
+    /// The page of a set that was never crafted, as Steam shows it to everybody.
+    #[test]
+    fn a_badge_that_was_never_crafted_is_named() {
+        let page = r#"<a href="https://x/badges/"><span class="profile_small_header_location">Badges</span></a><a href="https://x/gamecards/620/"><span class="profile_small_header_location">Portal 2 &amp; more</span></a>
+            <div class="badge_title">
+            Badge Portal 2	</div><div class="badge_current"><div class="badge_info"><div class="badge_empty_circle"></div>
+            <div class="badge_empty_right"><div class="badge_empty_name">I'm A Potato!</div><div class="badge_empty_name">100 XP</div></div></div></div>
+            <div class="badge_detail_tasks_rule"></div>"#;
+        let s = super::parse_card_set(page);
+        assert!(s.badge.is_none());
+        assert_eq!(s.game, "Portal 2 & more");
+        let first = s.first.unwrap();
+        assert_eq!((first.name.as_str(), first.level.as_str()), ("I'm A Potato!", "100 XP"));
+    }
+
+    /// Your own page. Put together from the class names in Steam's style sheet
+    /// and the call in its script, because only the owner gets to see it.
+    #[test]
+    fn your_own_set_offers_to_craft_and_names_the_market() {
+        let page = r#"<div class="badge_current"><div class="badge_info"><div class="badge_empty_circle"></div><div class="badge_empty_right"><div class="badge_empty_name">Newcomer</div><div class="badge_empty_name">100 XP</div></div></div></div>
+            <div class="gamecard_badge_progress"><div class="gamecard_badge_progress_label bold">Next level</div><div class="gamecard_badge_craftbtn_ctn wide">
+            <div class="badge_info"><div class="badge_info_image"><img src="https://x/n.png"></div><div class="badge_info_description"><div class="badge_info_title">Newcomer</div><div>Level 1, 100 XP</div></div></div>
+            <div class="badge_craft_button_ctn"><div class="badge_craft_button" onclick="Profile_CraftGameBadge( 'https://steamcommunity.com/id/x', 413150, 1, 0 );"><div>Craft &amp; go</div></div>
+            <div class="badge_craft_button multicraft" onclick="Profile_CraftGameBadge('https://steamcommunity.com/id/x', 413150, 1, 0, 3)"><div>Craft 3</div></div></div></div></div>
+            <div class="badge_detail_tasks"><div class="badge_card_set_cards"><div class="badge_card_set_card unowned"><img class="gamecard" src="https://x/a.png"><div class="badge_card_set_text badge_card_set_title ellipsis">Linus<div style="clear: inline-end"></div></div></div></div>
+            <div class="badge_card_to_collect"><div class="badge_card_set_unowned small"><img src="https://x/a.png"></div><a href="https://steamcommunity.com/app/413150/tradingforum/">Trade</a><a href="https://steamcommunity.com/market/listings/753/413150-Linus?a=1&amp;b=2">Market</a></div></div>"#;
+        let s = super::parse_card_set(page);
+        assert!(s.badge.is_none(), "the badge of the next level is not one that is there");
+        assert_eq!((s.progress.as_str(), s.next.unwrap().level.as_str()), ("Next level", "Level 1, 100 XP"));
+        let crafts: Vec<(&str, u32, u32)> = s.craft.iter().map(|c| (c.label.as_str(), c.series, c.levels)).collect();
+        assert_eq!(crafts, [("Craft & go", 1, 1), ("Craft 3", 1, 3)]);
+        assert_eq!(s.cards[0].market, "https://steamcommunity.com/market/listings/753/413150-Linus?a=1&b=2");
     }
 
     #[test]
@@ -669,6 +770,10 @@ mod tests {
         assert_eq!(badges.items[0].title, "Power Player");
         assert_eq!(badges.items[0].detail, "340 XP");
         assert_eq!(badges.items[0].icon.as_deref(), Some("https://x/13.png"));
+        assert_eq!((badges.page, badges.pages, badges.showing.as_str()), (1, 1, ""));
+        let row = r#"<div class="profile_paging"> <div class="pageLinks"> <a class="pagebtn" href="?l=english&sort=r&p=2">&lt;</a><a class="pagelink" href="?l=english&sort=r&p=2">2</a><span class="page_current">3</span>&nbsp;...&nbsp;<a class="pagelink" href="?l=english&sort=r&p=21">21</a> </div> Showing 301-450 of 3,090 badges </div>"#;
+        let badges = super::parse_badges(&format!("{row}{b}{row}"));
+        assert_eq!((badges.page, badges.pages, badges.showing.as_str(), badges.items.len()), (3, 21, "Showing 301-450 of 3,090 badges", 1));
     }
 
     #[test]

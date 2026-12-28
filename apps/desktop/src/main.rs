@@ -1,12 +1,16 @@
 // Hide the console window in release builds on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agreement;
 mod app;
 mod autoscroll;
 mod bigpicture;
 mod builtin;
 mod chrome;
 mod demo;
+mod diagnostics;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod friends_window;
 mod image_cache;
 mod sized_images;
@@ -15,9 +19,17 @@ mod launch_popup;
 mod links;
 mod local_art;
 mod login;
+mod music;
+mod no_answer;
+mod notes;
+mod notify;
 mod offline_ui;
 mod overlay;
+mod parental;
+mod overlay_keys;
+mod power;
 mod shell;
+mod steam;
 mod taskbar;
 mod theme_renderer;
 #[cfg(target_os = "linux")]
@@ -26,6 +38,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
 mod updater;
+mod voice_keys;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
 
@@ -43,25 +56,38 @@ fn main() -> eframe::Result {
     // `--separate` runs a second copy (for previews and testing).
     let separate = std::env::args().any(|a| a == "--separate");
     #[cfg(target_os = "linux")]
-    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
+        .ok()
+        .filter(|t| !t.is_empty());
     #[cfg(not(target_os = "linux"))]
     let activation_token: Option<String> = None;
-    let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");
-    if !separate && links::forward_to_running(request, activation_token.as_deref()) {
-        return Ok(());
-    }
+    let in_tray = std::env::args().any(|a| a == tray::START_ARG).then_some(links::STAY_HIDDEN);
+    let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).or(in_tray).unwrap_or("show");
+    // Only one copy runs: a later one hands its link over and exits, also
+    // while the first is still opening. The lock is held until the app quits.
+    let _instance = if separate {
+        None
+    } else {
+        match links::claim_instance(request, activation_token.as_deref()) {
+            links::Instance::Primary(lock) => lock,
+            links::Instance::Exit => return Ok(()),
+            links::Instance::NoAnswer => return no_answer::show(),
+        }
+    };
     // An update downloaded last time installs now, before the app opens.
     if !separate && updater::apply_pending_on_start() {
         return Ok(());
     }
 
     init_logging();
+    diagnostics::watch_crashes();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(i18n::BRAND)
             // Starts at sign-in size; the app resizes itself after sign-in.
-            .with_inner_size([560.0, 400.0])
+            .with_inner_size(first_size())
             // Our own title bar (see chrome.rs) instead of the Windows one.
             .with_decorations(false)
             .with_transparent(true)
@@ -74,6 +100,36 @@ fn main() -> eframe::Result {
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
     // existing settings carry over to Aurora.
     ui::native::run("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
+}
+
+/// The size of the sign-in window under the theme of the last run. The app asks
+/// for the size itself, but a compositor that reports every window as maximized
+/// (Hyprland) does not follow, so the window has to open with the right one.
+fn first_size() -> [f32; 2] {
+    let saved = eframe::storage_dir("SteamInRust").and_then(|dir| std::fs::read_to_string(dir.join("app.ron")).ok());
+    if saved.as_deref().and_then(saved_theme) == Some("steam-desktop") { steam::login::SIZE } else { [560.0, 400.0] }
+}
+
+/// The id of the chosen theme in the settings file.
+///
+/// shortcut: looks for the word in the text, because the file is only parsed
+/// once the window exists; another format of the file needs another look.
+fn saved_theme(settings: &str) -> Option<&str> {
+    let (_, rest) = settings.split_once("active_theme_id:Some(")?;
+    let id = rest.trim_start_matches(['\\', '"']);
+    id.find(['\\', '"']).map(|end| &id[..end])
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn the_theme_is_found_in_the_settings_file() {
+        // As eframe writes it: the settings are a text inside of the file.
+        let file = r#"{"prefs":"(language:Some(\"fr\"),active_theme_id:Some(\"steam-desktop\"),zoom:1.0)"}"#;
+        assert_eq!(super::saved_theme(file), Some("steam-desktop"));
+        assert_eq!(super::saved_theme(r#"{"prefs":"(active_theme_id:None)"}"#), None);
+        assert_eq!(super::saved_theme(""), None);
+    }
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big
@@ -154,7 +210,7 @@ fn init_logging() {
     let dir = client::store::config_dir();
     let file = open_log_file(&dir);
     let to_file = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)).with_filter(filter()));
-    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter())).with(to_file).init();
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter())).with(to_file).with(diagnostics::Recent.with_filter(filter())).init();
 }
 
 #[cfg(all(test, unix))]

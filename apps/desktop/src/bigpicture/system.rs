@@ -738,6 +738,33 @@ pub fn local_clock_hm() -> (String, u64) {
     }
 }
 
+/// Seconds between the clock of this computer and UTC.
+pub fn clock_offset(now: u64) -> i64 {
+    let (clock, _) = local_clock_hm();
+    let minutes = clock.split_once(':').and_then(|(h, m)| Some(h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?));
+    let ahead = minutes.map_or(0, |m| m - (now / 60 % 1440) as i64);
+    // Time zones go from 12 hours behind to 14 hours ahead, in quarters of an hour.
+    let ahead = if ahead <= -720 { ahead + 1440 } else if ahead > 840 { ahead - 1440 } else { ahead };
+    (ahead as f64 / 15.0).round() as i64 * 900
+}
+
+/// `time`, in seconds since 1970, on the clock of this computer.
+// shortcut: on other systems than Linux with the offset of now, so an hour off
+// beyond a change to or from summer time; ask the system for that day there too.
+pub fn local_time(time: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let at = time as libc::time_t;
+        // SAFETY: `tm` is plain data that the call fills in; both pointers are valid.
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        if !unsafe { libc::localtime_r(&at, &mut tm) }.is_null() {
+            return time.saturating_add_signed(tm.tm_gmtoff);
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    time.saturating_add_signed(clock_offset(now))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_read_battery() -> Option<(u8, bool)> {
     let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
@@ -929,6 +956,17 @@ mod tests {
         let pactl = "Volume: front-left: 45875 /  70% / -9.30 dB,   front-right: 45875 /  70% / -9.30 dB";
         assert_eq!(parse_pactl_volume(pactl), Some(70));
         assert_eq!(parse_pactl_volume("Volume: 150%"), Some(100));
+    }
+
+    #[test]
+    fn a_time_has_the_offset_of_its_own_day() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(local_time(now) as i64 - now as i64, clock_offset(now));
+        // A day in January and one in July, whatever the zone is.
+        for day in [1_767_787_200, 1_783_425_600] {
+            let ahead = local_time(day) as i64 - day as i64;
+            assert!(ahead % 900 == 0 && (-12 * 3600..=14 * 3600).contains(&ahead), "{ahead}");
+        }
     }
 
     #[test]

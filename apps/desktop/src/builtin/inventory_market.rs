@@ -4,7 +4,7 @@
 //! listing in the Steam Mobile app, the same as on its website.
 
 use ui::widgets::EditMenu;
-use super::{Inventory, hex, wallet_currency};
+use super::{Inventory, hex};
 use client::Command;
 use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
@@ -158,7 +158,7 @@ impl Inventory {
 
     #[allow(clippy::too_many_arguments)]
     fn market_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, item: &InventoryItem, count: u64, app: AppId, mine: bool) {
-        let currency = wallet_currency(ctx);
+        let currency = ctx.state.wallet_currency();
         let key = (app, item.market_hash_name.clone());
         if self.full_asked.insert(key.clone()) {
             ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
@@ -177,7 +177,7 @@ impl Inventory {
                 if ui.link(w::text(t!("Try again"), 12.5, t.accent)).clicked() {
                     self.full_asked.remove(&key);
                 }
-                market_link(ui, t, app, &item.market_hash_name);
+                market_link(ui, t, ctx, app, &item.market_hash_name);
                 return;
             }
             Some(Ok(p)) => p.clone(),
@@ -248,7 +248,7 @@ impl Inventory {
             });
         }
         ui.add_space(4.0);
-        market_link(ui, t, app, &item.market_hash_name);
+        market_link(ui, t, ctx, app, &item.market_hash_name);
     }
 
     fn open_sell(&mut self, item: &InventoryItem, count: u64, app: AppId, game_fee: f64, pays: u64, currency: i32) {
@@ -270,7 +270,7 @@ impl Inventory {
 
     pub(super) fn sell_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(d) = &mut self.sell else { return };
-        let currency = wallet_currency(ctx);
+        let currency = ctx.state.wallet_currency();
         let rules = ctx.state.fee_rules;
         let mut close = false;
         let mut send = None;
@@ -347,7 +347,8 @@ impl Inventory {
 
     /// Your listings (active, waiting for confirmation, on hold) and buy orders.
     pub(super) fn listings_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let data = match &ctx.state.my_listings {
+        let state = ctx.state;
+        let data = match &state.my_listings {
             None => {
                 for _ in 0..5 {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
@@ -356,20 +357,27 @@ impl Inventory {
                 return;
             }
             Some(Err(e)) => {
-                w::empty(ui, t, icons::WARNING, t!("Couldn't load your listings"), &i18n::tr_dyn(e));
+                if super::failed(ui, t, t!("Couldn't load your listings"), e, self.listings_loading) {
+                    self.load_listings(ctx);
+                }
                 return;
             }
-            Some(Ok(d)) => d.clone(),
+            Some(Ok(d)) => d,
         };
+        if let Some(e) = &state.my_listings_error
+            && super::incomplete(ui, t, t!("Couldn't load your listings"), e, self.listings_loading)
+        {
+            self.load_listings(ctx);
+        }
         ui.horizontal(|ui| {
             let total: u64 = data.listings.iter().filter(|l| l.status == ListingStatus::Active).map(|l| l.you_receive * l.amount).sum();
-            let currency = data.listings.first().map(|l| l.currency).unwrap_or_else(|| wallet_currency(ctx));
+            let currency = data.listings.first().map(|l| l.currency).unwrap_or_else(|| ctx.state.wallet_currency());
             ui.label(w::text(t!("You'll receive {total} if everything sells", total = money(total, currency)), 13.0, t.text_dim));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                    ctx.send(Command::LoadMyListings);
+                if ui.add_enabled_ui(!self.listings_loading, |ui| w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked()).inner {
+                    self.load_listings(ctx);
                 }
-                if w::button(ui, t, Some(icons::EXTERNAL), t!("Market history"), w::Kind::Ghost, w::Size::Sm).on_hover_text(t!("Opens in your browser")).clicked() {
+                if w::button(ui, t, Some(icons::EXTERNAL), t!("Market history"), w::Kind::Ghost, w::Size::Sm).on_hover_text(crate::links::where_it_opens()).clicked() {
                     crate::links::open_http("https://steamcommunity.com/market/#myhistory");
                 }
             });
@@ -401,12 +409,7 @@ impl Inventory {
                         if w::button(ui, t, Some(icons::X), t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             ctx.send(Command::CancelListing { listing_id: l.listing_id });
                         }
-                        ui.vertical(|ui| {
-                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                                ui.label(w::text_bold(money(l.buyer_pays, l.currency), 14.0, t.text));
-                                ui.label(w::text(t!("you get {price}", price = money(l.you_receive, l.currency)), 12.0, t.text_dim));
-                            });
-                        });
+                        price(ui, t, money(l.buyer_pays, l.currency), t!("you get {price}", price = money(l.you_receive, l.currency)));
                     });
                 }
                 ui.add_space(14.0);
@@ -428,7 +431,30 @@ impl Inventory {
     }
 }
 
+/// What the buyer pays, and what of it is yours under that.
+fn price(ui: &mut Ui, t: &Theme, pays: String, yours: String) {
+    let pays = ui.painter().layout_no_wrap(pays, w::font_bold(14.0), t.text);
+    let yours = ui.painter().layout_no_wrap(yours, w::font(12.0), t.text_dim);
+    // No wider than its texts: the name of the item gets the rest.
+    let size = vec2(pays.size().x.max(yours.size().x), pays.size().y + ui.spacing().item_spacing.y + yours.size().y);
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Max), |ui| {
+        ui.label(pays);
+        ui.label(yours);
+    });
+}
+
+/// The height of a listing or a buy order: the picture and 8 above and below it.
+const ROW: f32 = 60.0;
+
 fn row(ui: &mut Ui, t: &Theme, icon: &str, name: &str, color: Option<&str>, sub: &str, right: impl FnOnce(&mut Ui)) {
+    let size = vec2(ui.available_width(), ROW);
+    // There can be thousands of them: one out of sight only takes its place.
+    if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+        ui.allocate_space(size);
+        ui.add_space(6.0);
+        return;
+    }
+    let name = if name.is_empty() { t!("Unknown") } else { name };
     egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -437,20 +463,27 @@ fn row(ui: &mut Ui, t: &Theme, icon: &str, name: &str, color: Option<&str>, sub:
             if !icon.is_empty() {
                 w::paint_contain(ui, r.shrink(3.0), &art::econ(icon, 192), Align2::CENTER_CENTER);
             }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(egui::Label::new(w::text_semibold(name, 14.0, hex(color).unwrap_or(t.text))).truncate());
-                ui.label(w::text(sub, 12.0, t.text_dim));
+            // The price and the button first: a long name gets what they leave.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                right(ui);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(w::text_semibold(name, 14.0, hex(color).unwrap_or(t.text))).truncate());
+                    ui.add(egui::Label::new(w::text(sub, 12.0, t.text_dim)).truncate());
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), right);
         });
     });
     ui.add_space(6.0);
 }
 
-fn market_link(ui: &mut Ui, t: &Theme, app: AppId, hash: &str) {
-    if ui.link(w::text(format!("{}  {}", icons::EXTERNAL, t!("Open the market page")), 12.5, t.accent)).on_hover_text(t!("Opens in your browser")).clicked() {
-        crate::links::open_http(&client::market::listing_url(app, hash));
+fn market_link(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, hash: &str) {
+    let url = client::market::listing_url(app, hash);
+    let link = ui.link(w::text(format!("{}  {}", icons::EXTERNAL, t!("Open the market page")), 12.5, t.accent));
+    if crate::links::hint(link, &url).clicked()
+        && let Some(action) = crate::links::web_action(&url)
+    {
+        ctx.act(action);
     }
 }
 
@@ -549,6 +582,39 @@ fn ladders(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
             let y = rect.top() + line * (i as f32 + 1.5);
             painter.text(pos2(left, y), Align2::LEFT_CENTER, money(*price, currency), w::font(12.0), color);
             painter.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), w::font(12.0), t.text_faint);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_out_of_sight_takes_the_same_place() {
+        for theme in [Theme { widget_style: ui::WidgetStyle::Steam, ..Theme::nevko() }, Theme::default()] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            theme.apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 200.0));
+            let (long, mut tops) = ("a name that does not fit into one line ".repeat(8), Vec::new());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                tops.clear();
+                for _ in 0..8 {
+                    tops.push(ui.cursor().top());
+                    row(ui, &theme, "", &long, None, &long, |ui| {
+                        w::button(ui, &theme, Some(icons::X), "Remove", w::Kind::Ghost, w::Size::Sm);
+                        price(ui, &theme, "1,15€".into(), "you get 1,00€".into());
+                    });
+                }
+            });
+            out.textures_delta.clear();
+            let steps: Vec<f32> = tops.windows(2).map(|t| t[1] - t[0]).collect();
+            assert!(steps.iter().all(|step| *step == steps[0]), "{steps:?}");
+            let texts = crate::steam::settings_window::texts(&out.shapes);
+            let at = |text: &str| texts.iter().find(|t| t.0.contains(text)).unwrap_or_else(|| panic!("no {text}")).1;
+            assert!(at("a name").right() < at("you get").left() && at("you get").right() < at("Remove").left(), "{texts:?}");
+            assert!(at("a name").width() > 300.0, "the name gets what is left: {texts:?}");
         }
     }
 }

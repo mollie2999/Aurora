@@ -7,15 +7,23 @@
 //! - Plays audio through WASAPI, or PulseAudio/PipeWire on Linux (`pulse`);
 //!   its clock drives A/V sync (a wall clock when there's no audio).
 //! - Hands frames to egui as a texture; [`widget`] draws a Steam-like player.
+//! - Plays Steam's recordings of games from the disk the same way. [`still`]
+//!   takes single pictures out of them and [`export`] makes video files.
+//! - Plays WebM files without their sound and turns AVIF pictures into PNG
+//!   ([`avif`]), both with `ffmpeg` only.
 //!
 //! Threads: a tokio task downloads, one thread decodes video into a short
 //! frame queue, one decodes and plays audio. The UI picks the frame for the
 //! current clock in [`Player::poll`] and asks egui to repaint when the next
 //! one is due, so a paused player costs nothing.
 
+pub mod avif;
+pub mod export;
 pub mod hls;
 pub mod live;
 pub mod mp4;
+pub mod proxy;
+pub mod still;
 pub mod widget;
 mod yuv;
 
@@ -25,10 +33,13 @@ mod ffdec;
 #[cfg(windows)]
 mod mf;
 #[cfg(not(windows))]
+pub mod music;
+#[cfg(not(windows))]
 mod pulse;
 #[cfg(windows)]
 mod wasapi;
 
+use proxy::{PROXIES, Proxies};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -53,12 +64,18 @@ pub enum Source {
     Hls(String),
     /// A plain MP4 file.
     Mp4(String),
+    /// A WebM file, silent, and the size to show its pictures in. Not on Windows.
+    WebM(String, (u32, u32)),
+    /// A recording on this computer. Its times are those of its pieces.
+    Recording(Box<local::recordings::Video>),
 }
 
 impl Source {
+    /// The address, or the folder of a recording.
     pub fn url(&self) -> &str {
         match self {
-            Source::Hls(u) | Source::Mp4(u) => u,
+            Source::Hls(u) | Source::Mp4(u) | Source::WebM(u, _) => u,
+            Source::Recording(v) => v.dir.to_str().unwrap_or_default(),
         }
     }
 }
@@ -104,6 +121,8 @@ pub struct Quality {
 const UNSEEN: Duration = Duration::from_millis(500);
 /// Download this far ahead of the play position.
 const AHEAD: f64 = 30.0;
+/// The same for what lies on the disk.
+const AHEAD_LOCAL: f64 = 9.0;
 /// Decoded frames kept ready.
 const MAX_FRAMES: usize = 4;
 
@@ -117,8 +136,10 @@ pub(crate) struct Seg {
 pub(crate) struct Plan {
     pub init: Option<String>,
     pub segs: Vec<Seg>,
-    /// A whole plain MP4 file as the only segment.
+    /// A whole plain file as the only segment.
     pub single: bool,
+    /// That file is WebM; the size to show its pictures in.
+    pub film: Option<(u32, u32)>,
 }
 
 impl Plan {
@@ -133,7 +154,7 @@ impl Plan {
                 s
             })
             .collect();
-        Plan { init: m.init, segs, single: false }
+        Plan { init: m.init, segs, single: false, film: None }
     }
     pub fn index_at(&self, t: f64) -> usize {
         if self.single {
@@ -230,6 +251,8 @@ pub(crate) struct Shared {
     pub stop: AtomicBool,
     pub epoch: AtomicU64,
     pub ctx: egui::Context,
+    /// Its sound is left alone: no decoder and no sound card for it.
+    pub silent: bool,
 }
 
 impl Shared {
@@ -287,11 +310,34 @@ pub struct Player {
     ended_flag: bool,
     /// Full screen requested (the widget shows it).
     pub fullscreen: bool,
+    /// The window that shows it.
+    window: egui::ViewportId,
     pub(crate) ui: widget::UiState,
 }
 
 impl Player {
+    /// A player for the main window.
     pub fn new(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, opts: Options) -> Self {
+        // The main window's pass also paints the full-screen window.
+        Self::start(rt, ctx, source, opts, false, egui::ViewportId::ROOT, None)
+    }
+
+    /// A player for a short film in a text, over and over without its sound. `file`: the
+    /// whole of it, where another player had it already ([`Self::file`]).
+    pub fn film(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, width: u32, file: Option<Arc<Vec<u8>>>) -> Self {
+        let opts = Options { autoplay: true, muted: true, volume: 0.0, looping: true, width };
+        Self::start(rt, ctx, source, opts, true, egui::ViewportId::ROOT, file)
+    }
+
+    /// A picture that moves, in the window that is being drawn: an MP4 file over
+    /// and over, without its sound.
+    pub fn backdrop(rt: &tokio::runtime::Handle, ctx: &egui::Context, url: String) -> Self {
+        let opts = Options { autoplay: true, muted: true, volume: 0.0, looping: true, width: 0 };
+        Self::start(rt, ctx, Source::Mp4(url), opts, true, ctx.viewport_id(), None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, opts: Options, silent: bool, window: egui::ViewportId, file: Option<Arc<Vec<u8>>>) -> Self {
         let now = Instant::now();
         let st = St {
             epoch: 0,
@@ -304,7 +350,7 @@ impl Player {
             variant: 0,
             manual: None,
             width: opts.width,
-            cache: HashMap::new(),
+            cache: file.map(|file| (source.url().to_owned(), file)).into_iter().collect(),
             frames: VecDeque::new(),
             free_px: Vec::new(),
             has_frame: false,
@@ -322,7 +368,7 @@ impl Player {
             looping: opts.looping,
             error: None,
         };
-        let sh = Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false), epoch: AtomicU64::new(0), ctx: ctx.clone() });
+        let sh = Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false), epoch: AtomicU64::new(0), ctx: ctx.clone(), silent });
         rt.spawn(download(sh.clone(), source));
         #[cfg(not(windows))]
         let decoder = ffdec::available();
@@ -338,7 +384,7 @@ impl Player {
                 sh.fail("could not start decoder threads");
             }
         }
-        Self { sh, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0, status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default() }
+        Self { sh, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0, status: Status::Loading, ended_flag: false, fullscreen: false, window, ui: Default::default() }
     }
 
     /// Advance playback to now: picks the frame for the clock, uploads it and
@@ -449,9 +495,15 @@ impl Player {
         };
         if let Some(s) = after {
             let d = Duration::from_secs_f64(s);
-            // The main window's pass also paints the full-screen window.
-            ctx.request_repaint_after_for(d, egui::ViewportId::ROOT);
+            ctx.request_repaint_after_for(d, self.window);
         }
+    }
+
+    /// The whole plain file, once it is there.
+    pub fn file(&self) -> Option<Arc<Vec<u8>>> {
+        let st = self.sh.lock();
+        let plan = st.video.as_ref().filter(|p| p.single)?;
+        st.cache.get(plan.init_url()).cloned()
     }
 
     /// The current picture and its size in pixels.
@@ -544,10 +596,12 @@ impl Player {
         self.sh.lock().muted
     }
     pub fn set_volume(&mut self, v: f32) {
-        self.sh.lock().volume = v.clamp(0.0, 1.0);
+        self.sh.lock().volume = engine::clamp_gain(v);
+        self.sh.notify();
     }
     pub fn set_muted(&mut self, m: bool) {
         self.sh.lock().muted = m;
+        self.sh.notify();
     }
     pub fn set_looping(&mut self, l: bool) {
         self.sh.lock().looping = l;
@@ -659,6 +713,17 @@ fn is_allowed_trusted_cdn_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether media that came from `peer` is dropped.
+fn refuses_peer(url: &reqwest::Url, peer: std::net::SocketAddr, proxies: &Proxies) -> bool {
+    if proxies.contains(peer) {
+        false
+    } else if is_trusted_https_steam_cdn_url(url) {
+        !is_allowed_trusted_cdn_ip(peer.ip())
+    } else {
+        !is_public_ip(peer.ip())
+    }
+}
+
 fn validate_media_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "https" | "http") {
         return Err("unsupported media scheme".into());
@@ -714,8 +779,12 @@ fn is_trusted_https_steam_cdn_url(url: &reqwest::Url) -> bool {
         && url.host_str().is_some_and(is_trusted_steam_cdn_host)
 }
 
-fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+/// The addresses of a media host, or of one of `proxies`, which may be private.
+fn resolve_public_addrs(host: &str, proxies: &Proxies) -> Result<Vec<std::net::SocketAddr>, String> {
     use std::net::ToSocketAddrs;
+    if let Some(found) = proxies.resolve(host) {
+        return found.map_err(|e| e.to_string());
+    }
     let mut out = Vec::new();
     for addr in (host, 0).to_socket_addrs().map_err(|e| e.to_string())? {
         if !is_public_ip(addr.ip()) {
@@ -736,7 +805,7 @@ fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String>
 /// hosts still go through `resolve_public_addrs` as defense in depth.
 fn resolve_trusted_cdn_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
     if !is_trusted_steam_cdn_host(host) {
-        return resolve_public_addrs(host);
+        return resolve_public_addrs(host, &PROXIES);
     }
     use std::net::ToSocketAddrs;
     let mut out = Vec::new();
@@ -759,7 +828,7 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host, &PROXIES))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -899,15 +968,7 @@ async fn fetch(
         }
         match req.send().await.and_then(|r| r.error_for_status()) {
             Ok(mut r) => {
-                if enforce_public_ip
-                    && r.remote_addr().is_some_and(|a| {
-                        if is_trusted_https_steam_cdn_url(r.url()) {
-                            !is_allowed_trusted_cdn_ip(a.ip())
-                        } else {
-                            !is_public_ip(a.ip())
-                        }
-                    })
-                {
+                if enforce_public_ip && r.remote_addr().is_some_and(|a| refuses_peer(r.url(), a, &PROXIES)) {
                     if let Some(addr) = r.remote_addr() {
                         tracing::warn!("video: blocked response from non-public IP {addr} for {url}");
                     }
@@ -1018,6 +1079,23 @@ async fn get_with_policy(http: HttpClients, sh: Arc<Shared>, url: String, enforc
     Ok(body)
 }
 
+/// A piece of a recording. Its path comes from [`local::recordings`], never from an address.
+async fn read_piece(path: String) -> Result<Vec<u8>, String> {
+    let read = move || match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_MEDIA_BYTES as u64 => std::fs::read(&path).map_err(|e| format!("{path}: {e}")),
+        Ok(_) => Err(format!("{path}: not a piece of a recording")),
+        Err(e) => Err(format!("{path}: {e}")),
+    };
+    tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?
+}
+
+/// The pieces of one stream of a recording.
+fn local_plan(p: local::recordings::Pieces) -> Result<Plan, String> {
+    let name = |path: &std::path::Path| path.to_str().map(String::from).ok_or_else(|| format!("{}: the name isn't text", path.display()));
+    let segs = p.list.iter().map(|p| Ok(Seg { url: name(&p.path)?, start: p.start, dur: p.end - p.start })).collect::<Result<_, String>>()?;
+    Ok(Plan { init: Some(name(&p.init)?), segs, single: false, film: None })
+}
+
 async fn text(http: &HttpClients, sh: &Arc<Shared>, url: &str) -> Result<String, String> {
     get(http.clone(), sh.clone(), url.to_string()).await.map(|b| String::from_utf8_lossy(&b).into_owned())
 }
@@ -1031,7 +1109,9 @@ async fn download(sh: Arc<Shared>, source: Source) {
     // One client pair for all players: later trailers reuse warm connections.
     static HTTP: std::sync::OnceLock<HttpClients> = std::sync::OnceLock::new();
     let http = HTTP.get_or_init(HttpClients::build).clone();
-    if let Err(e) = load(&http, &sh, &source).await {
+    let on_disk = matches!(source, Source::Recording(_));
+    let ahead = if on_disk { AHEAD_LOCAL } else { AHEAD };
+    if let Err(e) = load(&http, &sh, source).await {
         if !sh.stopped() {
             sh.fail(e);
         }
@@ -1072,7 +1152,7 @@ async fn download(sh: Arc<Shared>, source: Source) {
         // What to fetch next, and what to keep.
         let (todo, keep) = {
             let st = sh.lock();
-            let pos = st.clock.max(st.target.min(st.clock + AHEAD));
+            let pos = st.clock.max(st.target.min(st.clock + ahead));
             let mut todo: Vec<(f64, String)> = Vec::new();
             let mut keep: HashSet<String> = HashSet::new();
             for plan in [&st.video, &st.audio_plan].into_iter().flatten() {
@@ -1087,7 +1167,7 @@ async fn download(sh: Arc<Shared>, source: Source) {
                     keep.insert(prev.url.clone());
                 }
                 for s in plan.segs.iter().skip(i0) {
-                    if s.start > pos + AHEAD && keep.len() > 3 {
+                    if s.start > pos + ahead && keep.len() > 3 {
                         break;
                     }
                     keep.insert(s.url.clone());
@@ -1114,7 +1194,7 @@ async fn download(sh: Arc<Shared>, source: Source) {
         for url in start {
             let (h, s, u) = (http.clone(), sh.clone(), url.clone());
             let handle = inflight.spawn(async move {
-                let r = get(h, s, u.clone()).await;
+                let r = if on_disk { read_piece(u.clone()).await } else { get(h, s, u.clone()).await };
                 (u, r)
             });
             busy.insert(url, handle);
@@ -1146,16 +1226,23 @@ async fn download(sh: Arc<Shared>, source: Source) {
     }
 }
 
-async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(), String> {
+async fn load(http: &HttpClients, sh: &Arc<Shared>, source: Source) -> Result<(), String> {
+    let file = |url, film| Arc::new(Plan { init: None, segs: vec![Seg { url, start: 0.0, dur: 0.0 }], single: true, film });
     let (video, audio, variants, variant) = match source {
         Source::Mp4(url) => {
-            let plan = Arc::new(Plan { init: None, segs: vec![Seg { url: url.clone(), start: 0.0, dur: 0.0 }], single: true });
+            let plan = file(url, None);
             (plan.clone(), Some(plan), Vec::new(), 0)
         }
+        Source::WebM(..) if cfg!(windows) => return Err("WebM can't be played on Windows".into()),
+        Source::WebM(url, size) => (file(url, Some(size)), None, Vec::new(), 0),
+        Source::Recording(video) => {
+            let (picture, sound) = tokio::task::spawn_blocking(move || video.pieces()).await.map_err(|e| e.to_string())??;
+            (Arc::new(local_plan(picture)?), sound.map(local_plan).transpose()?.map(Arc::new), Vec::new(), 0)
+        }
         Source::Hls(url) => {
-            let body = text(http, sh, url).await?;
+            let body = text(http, sh, &url).await?;
             if hls::is_master(&body) {
-                let variants = hls::parse_master(&body, url);
+                let variants = hls::parse_master(&body, &url);
                 if variants.is_empty() {
                     return Err("empty playlist".into());
                 }
@@ -1175,7 +1262,7 @@ async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(
                 let audio = audio.or_else(|| Some(video.clone()));
                 (video, audio, variants, i)
             } else {
-                let plan = Arc::new(Plan::from_media(hls::parse_media(&body, url)));
+                let plan = Arc::new(Plan::from_media(hls::parse_media(&body, &url)));
                 (plan.clone(), Some(plan), Vec::new(), 0)
             }
         }
@@ -1183,6 +1270,11 @@ async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(
     let mut st = sh.lock();
     if !video.single {
         st.duration = video.end();
+        // The oldest pieces of a recording may be gone.
+        let first = video.segs.first().map_or(0.0, |s| s.start);
+        if st.target < first {
+            (st.target, st.clock) = (first, first);
+        }
     }
     st.video = Some(video);
     st.audio_plan = audio;
@@ -1237,7 +1329,54 @@ mod tests {
             stop: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             ctx: egui::Context::default(),
+            silent: false,
         })
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_backdrop_starts_over_and_leaves_its_sound_alone() {
+        if !supported() {
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("backdrop-{}.mp4", std::process::id()));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1", "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx264", "-c:a", "aac"])
+            .arg(&file)
+            .status()
+            .is_ok_and(|s| s.success());
+        let data = std::fs::read(&file);
+        let _ = std::fs::remove_file(&file);
+        let Some(data) = data.ok().filter(|_| made) else { return };
+
+        // Nothing runs in this runtime, so nothing is asked of the network.
+        let idle = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let asked: Arc<Mutex<HashSet<egui::ViewportId>>> = Arc::default();
+        let seen = asked.clone();
+        ctx.set_request_repaint_callback(move |i| _ = seen.lock().unwrap().insert(i.viewport_id));
+        let mut p = Player::backdrop(idle.handle(), &ctx, "https://video.akamai.steamstatic.com/clip.mp4".into());
+        assert_eq!(p.window, egui::ViewportId::ROOT);
+        let friends = egui::ViewportId::from_hash_of("friends");
+        p.window = friends;
+        let mut plan = Plan::from_media(hls::parse_media("", ""));
+        plan.single = true;
+        plan.segs.push(Seg { url: "clip".into(), start: 0.0, dur: 0.0 });
+        let plan = Arc::new(plan);
+        {
+            let mut st = p.sh.lock();
+            st.cache.insert("clip".into(), Arc::new(data));
+            (st.video, st.audio_plan, st.ready) = (Some(plan.clone()), Some(plan), true);
+        }
+        let start = Instant::now();
+        while p.sh.lock().epoch < 2 && start.elapsed() < Duration::from_secs(20) {
+            p.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.sh.lock().epoch >= 2, "{:?} {:?}", p.status(), p.error());
+        assert_eq!((p.has_audio(), p.sh.lock().audio), (false, Audio::Off));
+        assert_eq!(p.texture().map(|t| t.1), Some(egui::vec2(160.0, 90.0)));
+        assert!(asked.lock().unwrap().contains(&friends));
     }
 
     #[tokio::test]
@@ -1293,6 +1432,97 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_plays_from_what_is_left_of_it() {
+        let Some(root) = export::tests::recording("play", 9, 1) else { return };
+        // Without its sound: a test doesn't open the sound card.
+        let dir = root.join("video/bg_620_20261227_200000");
+        for f in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().contains("stream1")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        let video = local::recordings::list(&root)[0].sessions[0].videos[0].clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Player::new(rt.handle(), &ctx, Source::Recording(Box::new(video)), Options { muted: true, ..Default::default() });
+        let until = |p: &mut Player, done: &dyn Fn(&Player) -> bool| {
+            for _ in 0..500 {
+                p.poll(&ctx);
+                if done(p) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{:?} at {} with {:?}", p.status(), p.position(), p.error());
+        };
+        until(&mut p, &|p| p.status() == Status::Playing && p.position() > 3.1);
+        assert!(p.position() < 4.0 && p.duration() == 9.0, "it began at 3 s: {}", p.position());
+        assert_eq!(p.texture().unwrap().1, egui::vec2(1280.0, 720.0));
+        let (since, from) = (Instant::now(), p.position());
+        until(&mut p, &|p| p.position() >= from + 1.0);
+        assert!(since.elapsed() > Duration::from_millis(900), "not faster than it was recorded");
+        p.pause();
+        p.seek(7.5);
+        until(&mut p, &|p| p.status() == Status::Paused && p.shown_pts > 7.0);
+        assert!((7.4..7.6).contains(&p.shown_pts), "{}", p.shown_pts);
+        p.play();
+        until(&mut p, &|p| p.status() == Status::Ended);
+        // An address never leads to a file.
+        for url in ["file:///etc/passwd", "/etc/passwd"] {
+            let mut p = Player::new(rt.handle(), &ctx, Source::Mp4(url.into()), Options { muted: true, ..Default::default() });
+            until(&mut p, &|p| p.status() == Status::Failed);
+        }
+        drop(p);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_damaged_piece_is_passed_over() {
+        let Some(root) = export::tests::recording("damaged", 12, 0) else { return };
+        let dir = root.join("video/bg_620_20261227_200000");
+        for f in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().contains("stream1")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        let file = dir.join("chunk-stream0-00002.m4s");
+        let good = std::fs::read(&file).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        for with in [0, 0xa5] {
+            let mut bytes = good.clone();
+            let half = bytes.len() / 2;
+            bytes[half..].fill(with);
+            std::fs::write(&file, bytes).unwrap();
+            let video = local::recordings::list(&root)[0].sessions[0].videos[0].clone();
+            let mut p = Player::new(rt.handle(), &ctx, Source::Recording(Box::new(video)), Options { muted: true, ..Default::default() });
+            p.seek(3.5);
+            let since = Instant::now();
+            let mut late = 0.0f64;
+            while p.status() != Status::Ended {
+                p.poll(&ctx);
+                // The pictures of the pieces after it are shown at their own time.
+                if p.status() == Status::Playing && p.position() > 7.0 {
+                    late = late.max((p.position() - p.shown_pts).abs());
+                }
+                assert!(since.elapsed() < Duration::from_secs(20), "{:?} at {} with {:?}", p.status(), p.position(), p.error());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(late < 0.5, "{late}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_configured_proxy_may_be_private() {
+        let proxies = Proxies::new(["http://127.0.0.1:7890", "http://localhost:7891"].map(String::from).into_iter());
+        assert!(resolve_public_addrs("localhost", &proxies).is_ok());
+        assert!(resolve_public_addrs("localhost", &Proxies::default()).is_err());
+        for url in ["https://video.akamai.steamstatic.com/a.m3u8", "http://192.0.2.1/a.mp4"] {
+            let url = reqwest::Url::parse(url).unwrap();
+            let refused = |peer: &str| refuses_peer(&url, peer.parse().unwrap(), &proxies);
+            assert!(!refused("127.0.0.1:7890") && !refused("127.0.0.1:7891"), "{url}");
+            assert!(refused("127.0.0.1:443") && refused("[::1]:7890"), "{url}");
+        }
+    }
+
+    #[test]
     fn trusted_https_steam_cdn_media_policy() {
         for trusted in [
             "https://video.fastly.steamstatic.com/store_trailers/1/hls_master.m3u8",
@@ -1324,7 +1554,7 @@ mod tests {
             let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
         }
-        assert!(resolve_public_addrs("198.18.0.1").is_err());
+        assert!(resolve_public_addrs("198.18.0.1", &PROXIES).is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
     }

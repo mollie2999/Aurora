@@ -40,6 +40,8 @@ pub struct Session {
     theme: Option<ui::Theme>,
     fps: Option<u32>,
     shot_buf: Option<(u32, u32, Vec<u8>)>,
+    /// Menus of the controller layout that are open.
+    pub menus: Vec<wire::Menu>,
 }
 
 impl Session {
@@ -77,11 +79,28 @@ impl Session {
             theme: Some(theme.clone()),
             fps: None,
             shot_buf: None,
+            menus: Vec::new(),
         }
     }
 
     pub fn send_config(&self, overlay_mods: u8, overlay_vk: u32, shot_mods: u8, shot_vk: u32) {
         self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
+    }
+
+    /// Whether this is the Linux Vulkan layer: only it reports the frame rate.
+    pub fn is_vulkan_layer(&self) -> bool {
+        self.fps.is_some()
+    }
+
+    /// Stop drawing and reacting to keys: another part of the same game (the
+    /// steamclient DLL and the Vulkan layer both connect under Proton) has
+    /// the overlay. Staying connected keeps the two from replacing each other.
+    pub fn stand_by(&mut self, main: &egui::Context) {
+        // No key has this code, so the hotkeys are off.
+        const NO_KEY: u32 = 0xFF;
+        self.send_config(0, NO_KEY, 0, NO_KEY);
+        self.set_open(false);
+        self.run(main, false, |_| {});
     }
 
     pub fn take_screenshot(&self) {
@@ -140,6 +159,10 @@ impl Session {
                         self.wake_now();
                     }
                 }
+                Ok(FromGame::Menus(menus)) => {
+                    self.menus = menus;
+                    self.wake_now();
+                }
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -166,7 +189,7 @@ impl Session {
         }
     }
 
-    fn wake_now(&self) {
+    pub fn wake_now(&self) {
         *self.wake_at.lock().unwrap() = Some(Instant::now());
     }
 
@@ -377,7 +400,7 @@ fn cursor(c: egui::CursorIcon) -> u8 {
 }
 
 /// Windows virtual-key code to egui's key.
-fn key_from_vk(vk: u32) -> Option<Key> {
+pub(crate) fn key_from_vk(vk: u32) -> Option<Key> {
     Some(match vk {
         0x08 => Key::Backspace,
         0x09 => Key::Tab,

@@ -10,6 +10,9 @@
 //! PC (a redistributable installs for every game); on Linux, once per Proton
 //! prefix (each game has its own Windows). Native Linux games have none.
 //!
+//! On Linux the scripts of the common redistributables that the game names run
+//! too, as far as they are installed.
+//!
 //! The registry is written in its 32-bit view (`/reg:32`), as Steam does.
 
 use model::{AppId, OwnedApp};
@@ -55,14 +58,7 @@ pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
     if crate::launch::in_prefix(app, install_dir, "cmd", &[]).is_none() {
         return None;
     }
-    let done = load_done();
-    let scope = scope(app.app_id);
-    let mut steps = Vec::new();
-    for script in find(app, install_dir) {
-        let Some(kv) = std::fs::read_to_string(&script).ok().and_then(|t| vdf::parse(t.trim_start_matches('\u{feff}')).ok()) else { continue };
-        let Some(root) = kv.obj("installscript") else { continue };
-        steps.extend(plan(root, &script, install_dir, &scope, app, &done));
-    }
+    let steps = steps(app, install_dir);
     if steps.is_empty() {
         return None;
     }
@@ -72,8 +68,58 @@ pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
     Some(Pending { app: app.clone(), install_dir: install_dir.to_path_buf(), steps })
 }
 
+/// What the scripts for `app` still have to do.
+fn steps(app: &OwnedApp, install_dir: &Path) -> Vec<Step> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut steps = Vec::new();
+    #[cfg(not(windows))]
+    if let Some(root) = local::find_steam_root() {
+        steps = shared_steps(app, install_dir, &root);
+    }
+    steps.extend(steps_of(find(app, install_dir), install_dir, app, install_dir));
+    steps
+}
+
+/// The part of [`steps`] that the installed redistributables have to do.
+#[cfg(not(windows))]
+fn shared_steps(app: &OwnedApp, install_dir: &Path, root: &Path) -> Vec<Step> {
+    crate::tools::redistributables(root).map(|shared| steps_of(shared_scripts(app, &shared), &shared.install_dir, app, install_dir)).unwrap_or_default()
+}
+
+/// Will the next start of `app` run a script of the redistributables?
+#[cfg(not(windows))]
+pub(crate) fn runs_shared(app: &OwnedApp, install_dir: &Path, root: &Path) -> bool {
+    !TRIED.lock().unwrap().contains(&app.app_id) && !shared_steps(app, install_dir, root).is_empty()
+}
+
+/// What these scripts still have to do. `files`: see [`plan`].
+fn steps_of(scripts: Vec<PathBuf>, files: &Path, app: &OwnedApp, install_dir: &Path) -> Vec<Step> {
+    let done = load_done();
+    let scope = scope(app.app_id);
+    let mut steps = Vec::new();
+    for script in scripts {
+        let Some(kv) = std::fs::read_to_string(&script).ok().and_then(|t| vdf::parse(t.trim_start_matches('\u{feff}')).ok()) else { continue };
+        let Some(root) = kv.obj("installscript") else { continue };
+        steps.extend(plan(root, &script, files, install_dir, &scope, app, &done));
+    }
+    steps
+}
+
 /// Run the steps (blocking). `progress` gets each step's label.
-pub fn run(p: Pending, mut progress: impl FnMut(&str)) {
+#[cfg_attr(windows, allow(unused_mut))]
+pub fn run(mut p: Pending, mut progress: impl FnMut(&str)) {
+    // Proton notes in a new prefix which redistributables it brings itself
+    // (.NET, XNA). So the prefix comes first, then another look at the steps.
+    #[cfg(not(windows))]
+    if !local::compat::has_prefix(&p.install_dir, p.app.app_id)
+        && let Some(mut cmd) = crate::launch::in_prefix(&p.app, &p.install_dir, "cmd", &["/c".into(), "exit".into()])
+    {
+        progress("Proton setup");
+        match crate::launch::run_quietly(&mut cmd, std::time::Duration::from_secs(180)) {
+            Ok(()) => p.steps = steps(&p.app, &p.install_dir),
+            Err(e) => tracing::warn!("Proton prefix setup for {}: {e}", p.app.app_id),
+        }
+    }
     for step in &p.steps {
         progress(&step.label);
         let ok = match &step.kind {
@@ -144,6 +190,20 @@ fn find(app: &OwnedApp, install_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The scripts of the redistributables that `app` shares with other games,
+/// from the list that Steam keeps in their app manifest.
+#[cfg(not(windows))]
+fn shared_scripts(app: &OwnedApp, shared: &model::InstalledGame) -> Vec<PathBuf> {
+    let manifest = shared.library.join("steamapps").join(format!("appmanifest_{}.acf", shared.app_id));
+    let Some(doc) = std::fs::read_to_string(manifest).ok().and_then(|t| vdf::parse(&t).ok()) else { return Vec::new() };
+    let Some(scripts) = doc.path(&["AppState", "InstallScripts"]) else { return Vec::new() };
+    app.depots
+        .iter()
+        .filter(|d| d.shared_install && d.from_app == Some(shared.app_id))
+        .filter_map(|d| resolve_inside_install_dir(&shared.install_dir, scripts.str(&d.id.to_string())?))
+        .collect()
+}
+
 fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     for e in read.flatten() {
@@ -173,9 +233,11 @@ fn scope(app: AppId) -> String {
     if cfg!(windows) { "pc".into() } else { format!("app{app}") }
 }
 
-fn plan(root: &vdf::Obj, script: &Path, install_dir: &Path, scope: &str, app: &OwnedApp, done: &BTreeSet<String>) -> Vec<Step> {
+/// The steps of one script. `files` is the folder it belongs to, the game's
+/// own or the shared one.
+fn plan(root: &vdf::Obj, script: &Path, files: &Path, install_dir: &Path, scope: &str, app: &OwnedApp, done: &BTreeSet<String>) -> Vec<Step> {
     let mut steps = Vec::new();
-    let vars = Vars::new(install_dir);
+    let vars = Vars::new(files);
     // Registry keys: once per script version.
     if let Some(reg) = root.obj("registry") {
         let stamp = std::fs::metadata(script).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
@@ -628,6 +690,47 @@ mod tests {
         assert_eq!(v.real_path(&v.expand("%INSTALLDIR%\\..\\escape.exe")), None);
         assert_eq!(v.real_path("C:\\Windows\\System32\\cmd.exe"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dragon's Dogma 2's case: it names Visual C++ 2019 of the shared ones.
+    #[cfg(not(windows))]
+    #[test]
+    fn runs_the_shared_scripts_that_the_game_names() {
+        let root = std::env::temp_dir().join(format!("sir-shared-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("steamapps");
+        let game = apps.join("common/Game");
+        let files = apps.join("common/Steamworks Shared/_CommonRedist/vcredist");
+        std::fs::create_dir_all(&game).unwrap();
+        for year in ["2019", "2022"] {
+            let dir = files.join(year);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("setup.cmd"), b"").unwrap();
+            let script = format!(r#""InstallScript" {{ "Run Process" {{ "x64 14" {{ "HasRunKey" "HKEY_LOCAL_MACHINE\\Software\\Valve\\Steam\\Apps\\CommonRedist\\vcredist\\{year}" "process 1" "%INSTALLDIR%\\_CommonRedist\\vcredist\\{year}\\setup.cmd" }} }} }}"#);
+            std::fs::write(dir.join("installscript.vdf"), script).unwrap();
+        }
+        let list = r#""AppState" { "appid" "228980" "name" "Steamworks Common Redistributables" "installdir" "Steamworks Shared" "StateFlags" "4"
+            "InstallScripts" { "228988" "_CommonRedist\\vcredist\\2019\\installscript.vdf" "228989" "_CommonRedist\\vcredist\\2022\\installscript.vdf" "228990" "..\\Game\\evil.vdf" } }"#;
+        std::fs::write(apps.join("appmanifest_228980.acf"), list).unwrap();
+        let shared = crate::tools::redistributables(&root).unwrap();
+        let depot = |id| model::DepotInfo { id, shared_install: true, from_app: Some(228980), ..Default::default() };
+        let app = OwnedApp { app_id: 2054970, depots: vec![depot(228988), depot(228990), depot(229004)], ..Default::default() };
+
+        let scripts = shared_scripts(&app, &shared);
+        assert_eq!(scripts, [files.canonicalize().unwrap().join("2019/installscript.vdf")]);
+        let steps = |done: &[&str]| {
+            let kv = vdf::parse(&std::fs::read_to_string(&scripts[0]).unwrap()).unwrap();
+            plan(kv.obj("installscript").unwrap(), &scripts[0], &shared.install_dir, &game, "app2054970", &app, &done.iter().map(|d| d.to_string()).collect())
+        };
+        let first = steps(&[]);
+        assert!(matches!(&first[0].kind, Kind::Run(p) if p[0].0.ends_with("vcredist/2019/setup.cmd")), "the program is in the shared folder");
+        assert!(steps(&[&first[0].key]).is_empty(), "once per prefix");
+        // Steam has run it in this prefix.
+        let pfx = apps.join("compatdata/2054970/pfx");
+        std::fs::create_dir_all(&pfx).unwrap();
+        std::fs::write(pfx.join("system.reg"), "[Software\\\\Wow6432Node\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\vcredist\\\\2019] 1793315397\n\"x64 14\"=dword:00000001\n").unwrap();
+        assert!(steps(&[]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

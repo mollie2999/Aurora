@@ -9,6 +9,12 @@ use model::{InstallState, art};
 use serde::{Deserialize, Serialize};
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../steam/downloads.rs"]
+mod steam;
+pub(crate) use steam::far_day;
+#[path = "../steam/settings_downloads.rs"]
+mod steam_settings;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownloadSettings {
@@ -23,6 +29,8 @@ pub struct DownloadSettings {
     pub show_bits: bool,
     /// Parallel chunk downloads.
     pub connections: u32,
+    /// A region that was chosen and its name, to show before the regions are measured again.
+    pub known_region: Option<(String, String)>,
 }
 
 impl Default for DownloadSettings {
@@ -37,6 +45,7 @@ impl Default for DownloadSettings {
             schedule_to: 7,
             show_bits: false,
             connections: 16,
+            known_region: None,
         }
     }
 }
@@ -50,6 +59,8 @@ pub struct Downloads {
     settings: DownloadSettings,
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
+    /// What automatic updates keep to, as it was last sent to the engine.
+    sent_rules: Option<client::download::UpdateRules>,
     /// Downloads we paused because a game started.
     auto_paused: Vec<model::AppId>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
@@ -59,6 +70,8 @@ pub struct Downloads {
     dragging: Option<model::AppId>,
     /// Order just sent to the engine, shown until the engine reports it.
     pending_order: Option<Vec<model::AppId>>,
+    /// What the Steam view of the page remembers.
+    steam: steam::State,
 }
 
 /// Seconds of speed history the graph shows.
@@ -71,7 +84,13 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, sent_rules: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None, steam: Default::default() }
+    }
+
+    /// Whether downloads go on while this game runs.
+    fn goes_on_beside(&self, game: model::AppId, ctx: &mut Ctx) -> bool {
+        let own = ctx.with_ext("library", |lib: &mut super::library::Library, _| lib.downloads_beside(game));
+        own.flatten().unwrap_or(self.settings.while_playing)
     }
 
     /// Record the current speeds once a second while anything runs; the
@@ -95,6 +114,9 @@ impl Downloads {
         }
         self.last_sample = Some(now);
         self.history.push_back((net, disk));
+        if let Some(d) = running(ctx.state).min_by_key(|d| (d.verifying(), d.app_id)) {
+            self.steam.sample(d.app_id, net, disk);
+        }
         while self.history.len() > HISTORY {
             self.history.pop_front();
         }
@@ -110,17 +132,22 @@ impl Extension for Downloads {
         vec![PageSpec::new("downloads", "Downloads", icons::DOWNLOAD).hidden().order(900)]
     }
 
+    fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        self.steam_opened(arg);
+    }
+
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         match event {
             client::Event::LoggedIn { .. } => {
                 self.sent = None;
+                self.sent_rules = None;
                 self.region_sent = false;
             }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
                 self.probing = false;
             }
-            client::Event::GameStarted { .. } if !self.settings.while_playing => {
+            client::Event::GameStarted { app_id } if !self.goes_on_beside(*app_id, ctx) => {
                 for (id, d) in &ctx.state.downloads {
                     if matches!(d.phase, model::DownloadPhase::Downloading | model::DownloadPhase::Checking) && !d.paused {
                         ctx.send(client::Command::PauseDownload { app_id: *id });
@@ -137,9 +164,16 @@ impl Extension for Downloads {
                 }
             }
             client::Event::Download(_) => self.sample(ctx),
+            client::Event::DownloadFinished { app_id, result } => self.steam.ended(*app_id, result.is_ok()),
             _ => {}
         }
         self.sync_limits(ctx);
+        self.sync_rules(ctx);
+    }
+
+    fn tick(&mut self, ctx: &mut Ctx) {
+        self.sync_rules(ctx);
+        self.steam_tick(ctx);
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
@@ -150,7 +184,10 @@ impl Extension for Downloads {
             // Keep the speed and graph moving while the page is open.
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if ui::steam(&t) && self.steam_page(ui, &t, ctx) {
+            return;
+        }
+        w::page_scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false])).show(ui, |ui| {
             ui.add_space(26.0);
             w::centered(ui, 1100.0, 32.0, |ui| {
                 w::page_title(ui, &t, t!("Downloads"), None);
@@ -212,6 +249,10 @@ impl Extension for Downloads {
     fn settings(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
         let t = ctx.theme.clone();
         self.sync_limits(ctx);
+        if ui::steam(&t) {
+            self.steam_settings(ui, ctx);
+            return true;
+        }
         self.settings_card(ui, &t, ctx);
         true
     }
@@ -265,16 +306,32 @@ impl Downloads {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
         }
-        let want = (if self.settings.limit_bandwidth { self.settings.limit_kbps as u64 } else { 0 }, self.settings.connections);
+        let want = (if self.settings.limit_bandwidth && !self.steam.limit_off() { self.settings.limit_kbps as u64 } else { 0 }, self.settings.connections);
         if self.sent != Some(want) {
             ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
             self.sent = Some(want);
         }
     }
 
+    /// Tell the engine what updates that run by themselves keep to. The choices
+    /// for a game are made in several places, so they are compared each time.
+    fn sync_rules(&mut self, ctx: &mut Ctx) {
+        let (by_itself, beside_game) = ctx.with_ext("library", |lib: &mut super::library::Library, _| lib.own_rules()).unwrap_or_default();
+        let rules = client::download::UpdateRules { hours: self.update_hours(), beside: self.settings.while_playing, beside_game, by_itself };
+        if self.sent_rules.as_ref() != Some(&rules) {
+            ctx.send(client::Command::UpdateRules(rules.clone()));
+            self.sent_rules = Some(rules);
+        }
+    }
+
+    /// The hours in which updates may run by themselves. `None`: always.
+    fn update_hours(&self) -> Option<(u8, u8)> {
+        self.settings.schedule.then_some((self.settings.schedule_from, self.settings.schedule_to))
+    }
+
     fn rate(&self, bytes_per_sec: u64) -> String {
         if self.settings.show_bits {
-            format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
+            format!("{} Mbps", i18n::decimal(bytes_per_sec as f64 * 8.0 / 1_000_000.0, 1))
         } else {
             format!("{}/s", ui::bytes(bytes_per_sec))
         }
@@ -296,7 +353,11 @@ impl Downloads {
                     ui.vertical(|ui| {
                         ui.label(w::text_bold(&name, 17.0, t.text));
                         // Downloading / Writing to disk / Checking existing files…
-                        ui.label(w::text_semibold(i18n::tr_dyn(d.activity()), 13.5, t.accent));
+                        let mut doing = i18n::tr_dyn(d.activity());
+                        if d.from_cache && d.activity() == "Downloading" {
+                            doing = format!("{doing}   ·   {}", t!("From a cache on your network"));
+                        }
+                        ui.label(w::text_semibold(doing, 13.5, t.accent));
                         let width = (ui.available_width() - 120.0).max(80.0);
                         // Like Steam: an update shows only its own size (0 / 6 GB),
                         // a verification how much of the game it has checked.
@@ -327,7 +388,7 @@ impl Downloads {
                         if d.verifying() {
                         } else if d.paused {
                             if w::icon_button(ui, t, ui::icons::PLAY, t!("Resume"), false, 0).clicked() {
-                                ctx.send(client::Command::ResumeDownload { app_id: d.app_id });
+                                ctx.send(client::Command::StartDownload { app_id: d.app_id });
                             }
                         } else if w::icon_button(ui, t, "\u{E39E}", t!("Pause"), false, 0).clicked() {
                             ctx.send(client::Command::PauseDownload { app_id: d.app_id });
@@ -383,7 +444,7 @@ impl Downloads {
         }
         let n = queue.len();
         let mut rects = Vec::with_capacity(n);
-        let mut moved: Option<Vec<model::AppId>> = None;
+        let mut moved: Option<(Vec<model::AppId>, model::AppId)> = None;
         for (i, &id) in queue.iter().enumerate() {
             let name = ctx.state.app_name(id).unwrap_or_default().to_string();
             let dragged = self.dragging == Some(id);
@@ -406,16 +467,16 @@ impl Downloads {
                     let mut order = queue.clone();
                     if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
                         order.swap(i, i + 1);
-                        moved = Some(order.clone());
+                        moved = Some((order.clone(), id));
                     }
                     if ui.add_enabled_ui(i > 0, |ui| w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0)).inner.clicked() {
                         order.swap(i, i - 1);
-                        moved = Some(order.clone());
+                        moved = Some((order.clone(), id));
                     }
                     if i > 1 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
                         order.remove(i);
                         order.insert(0, id);
-                        moved = Some(order);
+                        moved = Some((order, id));
                     }
                 });
             });
@@ -443,7 +504,7 @@ impl Downloads {
                     let mut order: Vec<model::AppId> = others.iter().map(|(id, _)| *id).collect();
                     order.insert(at.min(order.len()), d);
                     if order != queue {
-                        moved = Some(order);
+                        moved = Some((order, d));
                     }
                     self.dragging = None;
                 }
@@ -452,8 +513,8 @@ impl Downloads {
                 self.dragging = None;
             }
         }
-        if let Some(order) = moved {
-            ctx.send(client::Command::ReorderDownloads(order.clone()));
+        if let Some((order, moved)) = moved {
+            ctx.send(client::Command::ReorderDownloads { order: order.clone(), moved });
             self.pending_order = Some(order);
         }
     }
@@ -617,7 +678,7 @@ impl Downloads {
                 }
                 let ping_text = match (speed, ping) {
                     (Some(0), _) => t!("didn't download").to_string(),
-                    (Some(kb), _) => format!("{:.1} MB/s", kb as f32 / 1024.0),
+                    (Some(kb), _) => format!("{}/s", ui::bytes(kb as u64 * 1024)),
                     (None, Some(ms)) => format!("{ms} ms"),
                     (None, None) if tier.is_some() => t!("unreachable").to_string(),
                     (None, None) => String::new(),

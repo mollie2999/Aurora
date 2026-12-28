@@ -279,13 +279,22 @@ fn drawer_neighbor(mut items: impl Iterator<Item = Id>, current: Option<Id>, wra
 }
 
 /// The best item in `dir` from `from`: close along the way, and lined up
-/// across it (items in the same row or column win over diagonal ones).
+/// across it (items in the same row or column win over diagonal ones). Up and
+/// down never pass over a whole row of the page, even one with a single card
+/// at its other end.
 fn nearest(items: &[Item], from: Rect, dir: Dir) -> Option<Id> {
     let c = from.center();
+    let rows = items.iter().filter(|it| it.place == Place::Page && it.rect.is_positive()).map(|it| it.rect);
+    // Where the first row ends: what starts behind that is not in it.
+    let row_end = match dir {
+        Dir::Down => rows.filter(|r| r.top() > from.bottom() - 1.0).map(|r| r.bottom()).fold(f32::INFINITY, f32::min),
+        Dir::Up => rows.filter(|r| r.bottom() < from.top() + 1.0).map(|r| r.top()).fold(f32::NEG_INFINITY, f32::max),
+        Dir::Left | Dir::Right => 0.0,
+    };
     let mut best: Option<(f32, Id)> = None;
     for it in items {
         let r = it.rect;
-        if r == from {
+        if r == from || (dir == Dir::Down && r.top() >= row_end) || (dir == Dir::Up && r.bottom() <= row_end) {
             continue;
         }
         let rc = r.center();
@@ -427,6 +436,38 @@ mod tests {
         }).collect();
         assert_eq!(clips.len(), 6);
         assert!(clips.iter().all(|c| *c == drawer));
+    }
+
+    #[test]
+    fn up_and_down_stop_at_a_row_with_one_card() {
+        let mut items = Vec::new();
+        let mut row = |name: &'static str, n: usize, step: f32, y: f32, size: egui::Vec2, place| {
+            items.extend((0..n).map(|i| Item { id: Id::unique((name, i)), rect: Rect::from_min_size(egui::pos2(80.0 + step * i as f32, y), size), place }));
+        };
+        // The page of a game at 1920x1080.
+        row("tab", 12, 150.0, 20.0, egui::vec2(120.0, 50.0), Place::Bar);
+        row("button", 3, 260.0, 250.0, egui::vec2(240.0, 72.0), Place::Page);
+        row("achievement", 11, 146.0, 406.0, egui::vec2(120.0, 120.0), Place::Page);
+        row("playing", 1, 506.0, 692.0, egui::vec2(480.0, 132.0), Place::Page);
+        row("recent", 5, 506.0, 922.0, egui::vec2(480.0, 132.0), Place::Page);
+        let go = |from: (&'static str, usize), dir| {
+            let from = items.iter().find(|it| it.id == Id::unique(from)).unwrap();
+            nearest(&items, from.rect, dir)
+        };
+        for i in 0..11 {
+            assert_eq!(go(("achievement", i), Dir::Down), Some(Id::unique(("playing", 0))), "achievement {i}");
+        }
+        for i in 0..5 {
+            assert_eq!(go(("recent", i), Dir::Up), Some(Id::unique(("playing", 0))), "recent {i}");
+        }
+        assert_eq!(go(("playing", 0), Dir::Down), Some(Id::unique(("recent", 0))));
+        assert_eq!(go(("playing", 0), Dir::Up), Some(Id::unique(("achievement", 1))));
+        assert_eq!(go(("recent", 3), Dir::Down), None);
+        assert_eq!(go(("achievement", 10), Dir::Up), Some(Id::unique(("button", 2))), "not the bar, which is in line");
+        assert_eq!(go(("button", 0), Dir::Up), Some(Id::unique(("tab", 0))));
+        // The next card in line, not the one at the start of the row.
+        assert_eq!(go(("achievement", 4), Dir::Right), Some(Id::unique(("achievement", 5))));
+        assert_eq!(go(("playing", 0), Dir::Right), None);
     }
 
     #[test]

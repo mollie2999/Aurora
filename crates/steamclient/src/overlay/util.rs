@@ -539,6 +539,13 @@ mod tests {
         assert_eq!(gl_rgba_flip_to_rgb(&[1, 2, 3, 255, 4, 5, 6, 255], 1, 2), vec![4, 5, 6, 1, 2, 3]);
         assert_eq!(parse_hotkey_env(Some("2:120"), (1, 9)), (2, 120));
         assert_eq!(parse_hotkey_env(Some("bad"), (1, 9)), (1, 9));
+        // Shift+Tab, and not Ctrl+Shift+Tab, Tab or Shift+Q. 0xFF is no key.
+        assert!(is_hotkey((1, 9), 9, 1));
+        assert!(!is_hotkey((1, 9), 9, 3) && !is_hotkey((1, 9), 9, 0) && !is_hotkey((1, 9), 0x51, 1));
+        assert!(!is_hotkey((0, 0xFF), 0x7B, 0));
+        // Ctrl+1 from both places. F1 comes after the numpad.
+        assert!(is_hotkey((2, 0x31), 0x31, 2) && is_hotkey((2, 0x31), 0x61, 2) && is_hotkey((2, 0x39), 0x69, 2));
+        assert!(!is_hotkey((2, 0x31), 0x61, 0) && !is_hotkey((2, 0x3A), 0x6A, 2) && is_hotkey((0, 0x70), 0x70, 0));
     }
 }
 
@@ -615,6 +622,14 @@ pub fn parse_hotkey_env(s: Option<&str>, default: (u8, u32)) -> (u8, u32) {
         (Ok(mods), Ok(vk)) if vk != 0 => (mods & 0x07, vk),
         _ => default,
     }
+}
+
+/// Whether the key `vk`, pressed with the modifiers `held` (`MOD_*`), is `keys`.
+/// Another modifier makes it another shortcut. A digit of the numpad counts as
+/// the one over the letters: the app cannot tell which of them was chosen.
+pub fn is_hotkey(keys: (u8, u32), vk: u16, held: u8) -> bool {
+    let vk = if (0x60..=0x69).contains(&vk) { vk - 0x30 } else { vk };
+    keys == (held & 0x07, vk as u32)
 }
 
 /// Tracks presented frames and returns an integer FPS once per second.

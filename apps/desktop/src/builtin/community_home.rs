@@ -13,10 +13,13 @@
 //! Ported and adapted from upstream SteamInRust (PR #101 & PR #107 by madonchik123).
 
 mod demo_data;
+#[path = "../steam/community.rs"]
+mod steam;
 
 pub use demo_data::events as demo_events;
 
 use crate::builtin::hub::{self, post};
+use client::broadcast::{Answer, Refusal, Stream, Wait};
 use client::feed::{ExploreQuery, Post, PostKind, Section};
 use client::hub::{News, Request};
 use client::{Command, Event, State};
@@ -118,7 +121,8 @@ fn section_label(s: Section) -> String {
         Section::Videos => t!("Videos"),
         Section::Workshop => t!("Workshop"),
         Section::Guides => t!("Guides"),
-        Section::Reviews => t!("Reviews"),
+        Section::Reviews | Section::Praise | Section::Blame => t!("Reviews"),
+        Section::News | Section::Announcements => t!("News"),
     }
     .to_string()
 }
@@ -159,24 +163,21 @@ pub struct CommunityHome {
     to_top: bool,
     /// The status you're writing for your friends.
     status: StatusBox,
-    /// Optional runtime/context for native Steam Broadcast HLS playback.
-    rt: Option<tokio::runtime::Handle>,
-    egui: Option<egui::Context>,
     /// Active in-app Steam Broadcast player modal.
     broadcast: Option<BroadcastModal>,
+    /// The page was drawn since the last tick: a player outside of it would only be heard.
+    shown: bool,
+    /// What the page of the Steam interface remembers.
+    steam: steam::State,
 }
 
 enum BroadcastState {
-    Loading(std::sync::Arc<std::sync::Mutex<Option<Result<BroadcastStream, String>>>>),
-    Playing { stream: BroadcastStream, player: video::live::LivePlayer },
-    Failed(String),
-}
-
-struct BroadcastStream {
-    hls_url: String,
-    auth_params: String,
-    title: String,
-    viewers: u64,
+    /// Steam is asked in the next frame.
+    New,
+    Waiting(Option<Wait>),
+    Ready(Stream),
+    Playing { stream: Stream, player: video::live::LivePlayer },
+    Failed(&'static str),
 }
 
 struct BroadcastModal {
@@ -198,46 +199,25 @@ fn broadcast_steam_id(url: &str) -> Option<u64> {
     (id > 0).then_some(id)
 }
 
-async fn fetch_broadcast_stream(steam_id: u64) -> Result<BroadcastStream, String> {
-    static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 Aurora")
-            .build()
-            .unwrap_or_default()
-    });
-    let url = format!("https://steamcommunity.com/broadcast/getbroadcastmpd/?steamid={steam_id}&broadcastid=0&viewertoken=0&sessionid=");
-    let v: serde_json::Value = HTTP
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let hls = v
-        .get("hls_url")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            let status = v.get("success").and_then(|s| s.as_str()).unwrap_or("offline");
-            format!("Broadcast stream unavailable ({status})")
-        })?;
-    let hls = video::live::validate_live_hls_url(hls)?;
-    let auth_params = v
-        .get("cdn_auth_url_parameters")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    let title = v.get("title").and_then(|s| s.as_str()).unwrap_or("").to_string();
-    let viewers = v
-        .get("num_viewers")
-        .or_else(|| v.get("num_view"))
-        .and_then(|n| n.as_u64().or_else(|| n.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0);
-    Ok(BroadcastStream { hls_url: hls, auth_params, title, viewers })
+/// Steam's words for what an answer without a picture means.
+fn waiting(wait: Wait) -> &'static str {
+    match wait {
+        Wait::Approval => t!("Waiting for approval to watch"),
+        Wait::Start => t!("This broadcast is starting"),
+        Wait::Reconnect => t!("Reconnecting to this broadcast"),
+    }
+}
+
+fn refusal(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Offline => t!("This broadcaster is offline"),
+        Refusal::TooManyBroadcasts => t!("Steam's broadcast servers are overloaded, so this broadcast can't start now. Try again in a few minutes."),
+        Refusal::TooManyViewers => t!("Steam's broadcast servers are overloaded and have no viewer spot left. Try again in a few minutes."),
+        Refusal::System => t!("The broadcaster's system can't run Steam Broadcasting at the moment"),
+        Refusal::Restricted => t!("Steam does not let this broadcaster go live at the moment"),
+        Refusal::Quality => t!("This broadcaster's connection to Steam is too unstable right now"),
+        Refusal::Failed => t!("Failed to load this broadcast"),
+    }
 }
 
 /// The "post a status" box at the top of your friends' activity, like
@@ -259,26 +239,13 @@ struct StatusBox {
 }
 
 impl CommunityHome {
-    pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
-        Self { rt: Some(rt), egui: Some(egui), ..Default::default() }
+    /// Whether the player is open, or waits for a broadcast.
+    pub(crate) fn watches(&self) -> bool {
+        self.broadcast.is_some()
     }
 
-    fn open_broadcast(&mut self, steam_id: u64, page_url: String) {
-        let Some(rt) = self.rt.clone() else {
-            crate::links::open_http(&page_url);
-            return;
-        };
-        let egui = self.egui.clone();
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot_bg = slot.clone();
-        rt.spawn(async move {
-            let res = fetch_broadcast_stream(steam_id).await;
-            *slot_bg.lock().unwrap() = Some(res);
-            if let Some(c) = egui {
-                c.request_repaint();
-            }
-        });
-        self.broadcast = Some(BroadcastModal { steam_id, page_url, state: BroadcastState::Loading(slot) });
+    fn open_broadcast(&mut self, steam_id: u64) {
+        self.broadcast = Some(BroadcastModal { steam_id, page_url: format!("https://steamcommunity.com/broadcast/watch/{steam_id}"), state: BroadcastState::New });
     }
 
     fn send(&mut self, ctx: &mut Ctx, key: String, cmd: impl FnOnce() -> Command) {
@@ -294,10 +261,10 @@ impl CommunityHome {
         match click {
             post::Click::Open(url) => {
                 if let Some(id) = broadcast_steam_id(&url) {
-                    self.open_broadcast(id, url);
+                    self.open_broadcast(id);
                     return;
                 }
-                match hub::route(&url) {
+                match hub::view_of(&url) {
                     Some(v) => {
                         let (page, arg) = v.to_page();
                         ctx.navigate(&page, arg);
@@ -333,6 +300,7 @@ impl Extension for CommunityHome {
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         self.to_top = true;
+        self.steam.activity = arg == Some("friends");
         match arg.unwrap_or_default() {
             "discussions" => self.view = View::Discussions,
             "broadcasts" => {
@@ -344,12 +312,22 @@ impl Extension for CommunityHome {
             "explore" => (self.view, self.part) = (View::Home, Part::Explore),
             "developers" => (self.view, self.part) = (View::Home, Part::Developers),
             "friends" => (self.view, self.part) = (View::Home, Part::Friends),
-            _ => self.view = View::Home,
+            other => {
+                self.view = View::Home;
+                if let Some(id) = other.strip_prefix("watch:").and_then(|id| id.parse().ok()) {
+                    self.open_broadcast(id);
+                }
+            }
         }
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
         match event {
+            Event::Broadcast { steam_id, answer } => {
+                if let Some(modal) = self.broadcast.as_mut().filter(|m| m.steam_id == *steam_id) {
+                    modal.answered(answer);
+                }
+            }
             // Signed in again (or as someone else): load the feeds afresh.
             Event::LoggedIn { .. } => self.asked.clear(),
             Event::Hub(client::hub::Response::StatusPosted { result }) => {
@@ -365,8 +343,16 @@ impl Extension for CommunityHome {
         }
     }
 
+    /// The player ends with the page.
+    fn tick(&mut self, ctx: &mut Ctx) {
+        if !std::mem::take(&mut self.shown) && self.broadcast.take().is_some() {
+            ctx.send(Command::WatchBroadcast(None));
+        }
+    }
+
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        self.shown = true;
         if self.days == 0 {
             self.days = FIRST_DAYS;
         }
@@ -378,11 +364,14 @@ impl Extension for CommunityHome {
             (View::Home, Part::Explore, Section::Broadcasts) => BarTab::Broadcasts,
             _ => BarTab::Home,
         };
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("community-home", self.view as u8)).auto_shrink([false, false]);
+        let mut scroll = w::page_scroll(ui, egui::ScrollArea::vertical().id_salt(("community-home", self.view as u8)).auto_shrink([false, false]));
         if std::mem::take(&mut self.to_top) {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll.show(ui, |ui| {
+            if self.steam_page(ui, &t, ctx) {
+                return;
+            }
             if self.view == View::Home {
                 self.paint_hero_bg(ui, &t, ctx);
             }
@@ -394,30 +383,37 @@ impl Extension for CommunityHome {
                 View::Discussions => self.discussions(ui, &t, ctx),
             }
         });
-        self.broadcast_modal(ui, &t);
+        self.broadcast_modal(ui, &t, ctx);
+    }
+}
+
+impl BroadcastModal {
+    fn answered(&mut self, answer: &Answer) {
+        self.state = match answer {
+            Answer::Wait(wait) => BroadcastState::Waiting(Some(*wait)),
+            Answer::Refused(why) => BroadcastState::Failed(refusal(*why)),
+            Answer::Ready(stream) => match video::live::validate_live_hls_url(&stream.hls_url) {
+                Ok(hls_url) => BroadcastState::Ready(Stream { hls_url, ..stream.clone() }),
+                Err(_) => BroadcastState::Failed(refusal(Refusal::Failed)),
+            },
+        };
     }
 }
 
 impl CommunityHome {
-    fn broadcast_modal(&mut self, ui: &mut Ui, t: &Theme) {
+    fn broadcast_modal(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(modal) = self.broadcast.as_mut() else { return };
-        if let BroadcastState::Loading(slot) = &modal.state {
-            let ready = slot.lock().unwrap().take();
-            if let Some(res) = ready {
-                match res {
-                    Ok(stream) => {
-                        let player = video::live::LivePlayer::start_with_auth(
-                            ui.ctx(),
-                            stream.hls_url.clone(),
-                            stream.auth_params.clone(),
-                        );
-                        modal.state = BroadcastState::Playing { stream, player };
-                    }
-                    Err(e) => {
-                        modal.state = BroadcastState::Failed(e);
-                    }
-                }
+        match &modal.state {
+            BroadcastState::New => {
+                ctx.send(Command::WatchBroadcast(Some(modal.steam_id)));
+                modal.state = BroadcastState::Waiting(None);
             }
+            BroadcastState::Ready(stream) => {
+                let stream = stream.clone();
+                let player = video::live::LivePlayer::start_with_auth(ui.ctx(), stream.hls_url.clone(), stream.auth_params.clone());
+                modal.state = BroadcastState::Playing { stream, player };
+            }
+            _ => {}
         }
         let mut close = false;
         let screen = ui.ctx().content_rect();
@@ -434,23 +430,28 @@ impl CommunityHome {
                     ui.set_width(wdt);
                     ui.set_min_height(hgt);
                     ui.horizontal(|ui| {
-                        let is_live = match &modal.state {
-                            BroadcastState::Playing { player, .. } => player.is_live(),
-                            _ => true,
-                        };
-                        let pill_bg = if is_live { t.danger } else { t.surface };
-                        let pill_fg = if is_live { Color32::WHITE } else { t.text_dim };
-                        let pill_label = match &modal.state {
-                            BroadcastState::Playing { player, .. } if player.is_paused() => t!("Paused").to_string(),
-                            BroadcastState::Playing { player, .. } if !player.is_live() => format!("-{}s", player.behind_secs().round() as u32),
-                            _ => t!("LIVE").to_string(),
-                        };
-                        w::pill(ui, &pill_label, pill_fg, pill_bg);
+                        // Nothing is live before it plays, nor after a refusal.
+                        if let BroadcastState::Playing { player, .. } = &modal.state {
+                            let is_live = player.is_live();
+                            let pill_bg = if is_live { t.danger } else { t.surface };
+                            let pill_fg = if is_live { Color32::WHITE } else { t.text_dim };
+                            let pill_label = if player.is_paused() {
+                                t!("Paused").to_string()
+                            } else if is_live {
+                                t!("LIVE").to_string()
+                            } else {
+                                format!("-{}s", player.behind_secs().round() as u32)
+                            };
+                            w::pill(ui, &pill_label, pill_fg, pill_bg);
+                        }
                         let heading = match &modal.state {
                             BroadcastState::Playing { stream, .. } if !stream.title.is_empty() => stream.title.as_str(),
                             _ => t!("Steam Broadcast"),
                         };
                         ui.add(egui::Label::new(w::text_semibold(heading, 15.0, t.text)).truncate());
+                        if let Some(who) = ctx.state.personas.get(&modal.steam_id) {
+                            ui.label(w::text(who.name.as_str(), 12.5, t.text_dim));
+                        }
                         if let BroadcastState::Playing { stream, .. } = &modal.state
                             && stream.viewers > 0
                         {
@@ -468,10 +469,11 @@ impl CommunityHome {
                     ui.add_space(8.0);
                     let vid_h = (hgt - 102.0).max(240.0);
                     match &mut modal.state {
-                        BroadcastState::Loading(_) => {
+                        BroadcastState::New | BroadcastState::Ready(_) | BroadcastState::Waiting(_) => {
+                            let wait = if let BroadcastState::Waiting(wait) = modal.state { wait } else { None };
                             ui.allocate_ui(vec2(wdt, vid_h), |ui| {
                                 ui.centered_and_justified(|ui| {
-                                    w::loading(ui, t, t!("Connecting to Steam Broadcast…"));
+                                    w::loading(ui, t, wait.map_or(t!("Connecting to Steam Broadcast…"), waiting));
                                 });
                             });
                         }
@@ -580,7 +582,6 @@ impl CommunityHome {
                             });
                         }
                     }
-                    let _ = modal.steam_id;
                 });
             });
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -588,6 +589,7 @@ impl CommunityHome {
         }
         if close {
             self.broadcast = None;
+            ctx.send(Command::WatchBroadcast(None));
         }
     }
 }
@@ -616,7 +618,7 @@ fn page_bar(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, current: BarTab, search: &mut
                 let width = ui.available_width().clamp(160.0, 320.0);
                 let r = w::search_sized(ui, t, search, t!("Search for a game's community…"), width, 30.0);
                 if !search.trim().is_empty() {
-                    let matches = game_matches(ctx.state, search, 8);
+                    let matches = game_matches(ctx.state, ctx.local, search, 8);
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Some((app, _)) = matches.first() {
                             ctx.navigate("hub", Some(app.to_string()));
@@ -661,19 +663,19 @@ fn search_menu(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, search: &mut String, width
 
 /// Games whose name has `query`: yours first (most played), then the rest
 /// of your library.
-fn game_matches<'a>(state: &'a State, query: &str, max: usize) -> Vec<(AppId, &'a str)> {
+fn game_matches<'a>(state: &'a State, local: &'a local::LocalState, query: &str, max: usize) -> Vec<(AppId, &'a str)> {
     let q = query.trim().to_lowercase();
     if q.is_empty() || max == 0 {
         return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<_> = my_games(state).into_iter()
+    let mut out: Vec<_> = my_games(state, local).into_iter()
         .filter(|(app, name)| model::contains_ignore_case(name, &q) && seen.insert(*app))
         .take(max)
         .collect();
-    if out.len() < max && let Some(apps) = &state.apps {
-        let mut rest: Vec<_> = apps.values()
-            .filter(|a| !a.is_dlc() && model::contains_ignore_case(&a.name, &q))
+    if out.len() < max {
+        let mut rest: Vec<_> = super::listed(state, local)
+            .filter(|a| model::contains_ignore_case(&a.name, &q))
             .map(|a| (a.app_id, a.name.as_str()))
             .collect();
         rest.sort_by_key(|(_, name)| *name);
@@ -685,14 +687,13 @@ fn game_matches<'a>(state: &'a State, query: &str, max: usize) -> Vec<(AppId, &'
 
 /// Your games, most played recently first: Steam's list when it came,
 /// else your library.
-fn my_games(state: &State) -> Vec<(AppId, &str)> {
+fn my_games<'a>(state: &'a State, local: &'a local::LocalState) -> Vec<(AppId, &'a str)> {
     if let Some(Ok(list)) = state.player_games.get(&state.steam_id) && !list.is_empty() {
         let mut list: Vec<_> = list.iter().collect();
         list.sort_by_key(|g| (std::cmp::Reverse(g.playtime_2weeks), std::cmp::Reverse(g.last_played.unwrap_or(0)), std::cmp::Reverse(g.playtime_minutes)));
         return list.into_iter().map(|g| (g.app_id, g.name.as_str())).collect();
     }
-    let mut apps: Vec<_> = state.apps.as_ref().map(|a| a.values().filter(|a| !a.is_dlc() && a.kind == "game")
-        .map(|a| (a.app_id, a.name.as_str())).collect()).unwrap_or_default();
+    let mut apps: Vec<_> = super::listed(state, local).filter(|a| a.kind == "game").map(|a| (a.app_id, a.name.as_str())).collect();
     apps.sort_by_key(|(_, name)| *name);
     apps
 }
@@ -726,7 +727,7 @@ impl CommunityHome {
     fn paint_hero_bg(&self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
         let full = ui.available_width();
         let rect = Rect::from_min_size(ui.cursor().min, vec2(full, 296.0));
-        let games: Vec<AppId> = my_games(ctx.state).into_iter().map(|g| g.0).take(4).collect();
+        let games: Vec<AppId> = my_games(ctx.state, ctx.local).into_iter().map(|g| g.0).take(4).collect();
         let pieces = [(0.0, 0.0, 0.37, 0.9), (0.34, 0.0, 0.36, 0.8), (0.57, 0.0, 0.28, 0.96), (0.83, 0.0, 0.2, 0.87)];
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         for (i, app) in games.iter().enumerate() {
@@ -750,7 +751,7 @@ impl CommunityHome {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(Layout::left_to_right(Align::Center)));
         let r = w::search_sized(&mut child, t, &mut self.search, t!("Search…"), sw, 44.0);
         if !self.search.trim().is_empty() {
-            let matches = game_matches(ctx.state, &self.search, 6);
+            let matches = game_matches(ctx.state, ctx.local, &self.search, 6);
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 if let Some((app, _)) = matches.first() {
                     ctx.navigate("hub", Some(app.to_string()));
@@ -916,7 +917,7 @@ impl CommunityHome {
                             });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            self.game_menu(ui, t, ctx.state);
+                            self.game_menu(ui, t, ctx.state, ctx.local);
                             ui.label(w::text(t!("Your friends see what you post here."), 12.0, t.text_faint));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let ready = !self.status.text.trim().is_empty() && !sending;
@@ -937,7 +938,7 @@ impl CommunityHome {
     }
 
     /// "Tag with game": your games, with a search.
-    fn game_menu(&mut self, ui: &mut Ui, t: &Theme, state: &State) {
+    fn game_menu(&mut self, ui: &mut Ui, t: &Theme, state: &State, local: &local::LocalState) {
         let label = match &self.status.game {
             Some((_, name)) => name.clone(),
             None => t!("Tag with game").to_string(),
@@ -954,7 +955,7 @@ impl CommunityHome {
             }
             let q = self.status.game_search.trim().to_lowercase();
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (app, name) in my_games(state).into_iter().filter(|(_, n)| q.is_empty() || n.to_lowercase().contains(&q)).take(40) {
+                for (app, name) in my_games(state, local).into_iter().filter(|(_, n)| q.is_empty() || n.to_lowercase().contains(&q)).take(40) {
                     if w::menu_item(ui, t, icons::CONTROLLER, &name).clicked() {
                         self.status.game = Some((app, name.to_owned()));
                         ui.close();
@@ -1032,7 +1033,7 @@ impl CommunityHome {
     fn explore(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let options: Vec<(Section, String)> = Section::ALL.iter().map(|s| (*s, section_label(*s))).collect();
         let mut recent = self.explore_recent;
-        let changed = Self::filter_row(ui, t, &mut self.explore_section, &options, |ui| {
+        let changed = !ui::steam(t) && Self::filter_row(ui, t, &mut self.explore_section, &options, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Right to left: the last one first.
             if w::chip(ui, t, t!("Most Recent"), recent).clicked() {
@@ -1091,7 +1092,8 @@ impl CommunityHome {
             }
             return;
         }
-        if let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
+        let clicked = if ui::steam(t) { steam::wall(ui, t, state, &posts) } else { post::masonry(ui, t, state, &posts, "explore", true) };
+        if let Some(c) = clicked {
             self.open(ctx, c);
         }
         if loading {
@@ -1126,7 +1128,7 @@ impl CommunityHome {
         let mut news: Vec<Post> = Vec::new();
         let mut loading = false;
         if self.dev_filter != DevFilter::Followed {
-            for (app, name) in my_games(state).into_iter().take(NEWS_GAMES) {
+            for (app, name) in my_games(state, ctx.local).into_iter().take(NEWS_GAMES) {
                 match state.hub.news.get(&app) {
                     None => {
                         self.send(ctx, format!("news:{app}"), || Command::Hub(Request::News { app_id: app, count: 3 }));
@@ -1191,7 +1193,7 @@ impl CommunityHome {
             let (me, lang) = (state.steam_id, i18n::language().steam_name().to_string());
             self.send(ctx, "player-games".into(), || Command::LoadPlayerGames { steam_id: me, language: lang });
         }
-        let games = my_games(state);
+        let games = my_games(state, ctx.local);
         w::centered(ui, 1564.0, 20.0, |ui| {
             ui.label(w::text_bold(t!("Your game forums"), 16.0, t.text));
             ui.add_space(8.0);
@@ -1370,6 +1372,20 @@ mod tests {
     }
 
     #[test]
+    fn a_free_game_is_found_once_it_is_installed() {
+        let app = |id, name: &str, everyone| (id, model::OwnedApp { app_id: id, name: name.into(), kind: "game".into(), everyone, ..Default::default() });
+        let state = State { apps: Some([app(480, "Spacewar", true), app(7, "Space Game", false)].into()), ..Default::default() };
+        let mut local = local::LocalState::default();
+        let found = |local: &local::LocalState| game_matches(&state, local, "space", 10).into_iter().map(|g| g.0).collect::<Vec<_>>();
+        assert_eq!(found(&local), [7]);
+        local.games.push(model::InstalledGame {
+            app_id: 480, name: "Spacewar".into(), install_dir: Default::default(), library: Default::default(), size_on_disk: 0, last_updated: None,
+            last_update_bytes: None, last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        });
+        assert_eq!(found(&local), [7, 480]);
+    }
+
+    #[test]
     fn news_becomes_a_post() {
         let n = News {
             id: "1".into(),
@@ -1415,7 +1431,7 @@ mod tests {
             revision: 0,
         }));
         let layout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reg = crate::builtin::registry(rt.handle().clone(), ctx, flags, themes, layout);
+        let reg = crate::builtin::registry(rt.handle().clone(), ctx, flags, themes, layout, Default::default());
         let main_ids: Vec<String> = reg
             .pages()
             .into_iter()
@@ -1423,6 +1439,23 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(main_ids, vec!["store", "library", PAGE, "profile"]);
+    }
+
+    #[test]
+    fn a_broadcast_waits_plays_or_says_why_not() {
+        let mut home = CommunityHome::default();
+        home.on_navigate(PAGE, Some("watch:76561198000000001"));
+        let modal = home.broadcast.as_mut().unwrap();
+        assert!(modal.steam_id == 76561198000000001 && matches!(modal.state, BroadcastState::New));
+        modal.answered(&Answer::Wait(Wait::Approval));
+        assert!(matches!(modal.state, BroadcastState::Waiting(Some(Wait::Approval))));
+        let stream = |url: &str| Answer::Ready(Stream { hls_url: url.into(), auth_params: String::new(), title: String::new(), viewers: 0 });
+        modal.answered(&stream("https://cdn.example/a.m3u8"));
+        assert!(matches!(modal.state, BroadcastState::Ready(_)));
+        modal.answered(&stream("http://127.0.0.1/a.m3u8"));
+        assert!(matches!(modal.state, BroadcastState::Failed("Failed to load this broadcast")));
+        modal.answered(&Answer::Refused(Refusal::Offline));
+        assert!(matches!(modal.state, BroadcastState::Failed("This broadcaster is offline")));
     }
 
     #[test]

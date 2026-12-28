@@ -140,7 +140,7 @@ impl Profile {
             }
             kind::FAVORITE_GROUP => {
                 if let Some(g) = &s.group {
-                    favorite_group(ui, t, g);
+                    favorite_group(ui, t, ctx, g);
                 }
             }
             kind::CUSTOM_TEXT => {
@@ -194,22 +194,18 @@ impl Profile {
             for slot in s.slots.iter().filter(|x| x.asset_id != 0) {
                 let (app, context) = (if slot.app_id == 0 { 753 } else { slot.app_id }, if slot.context_id == 0 { 6 } else { slot.context_id });
                 let key = (id, app, context);
-                let retry = ctx
-                    .state
-                    .inventories
-                    .get(&key)
-                    .is_none_or(|inv| inv.error.is_some());
-                let now = std::time::Instant::now();
-                if retry
-                    && self
-                        .showcase_inventories
-                        .get(&key)
-                        .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(5))
-                {
-                    self.showcase_inventories.insert(key, now);
+                let inv = ctx.state.inventories.get(&key);
+                let item = inv.and_then(|inv| inv.items.iter().find(|i| i.asset_id == slot.asset_id)).cloned();
+                let ask = item.is_none() && match (inv, self.showcase_inventories.get(&key)) {
+                    (_, Some(None)) => false,
+                    (None, _) => true,
+                    // Steam's website soon refuses who asks for much, and a private one stays private.
+                    (Some(inv), failed) => inv.error.as_deref().is_some_and(|why| why != "private") && failed.copied().flatten().is_none_or(|at| at.elapsed().as_secs() >= 60),
+                };
+                if ask {
+                    self.showcase_inventories.insert(key, None);
                     ctx.send(Command::LoadInventory { steam_id: id, app_id: app, context_id: context, language: i18n::language().steam_name().into() });
                 }
-                let item = ctx.state.inventories.get(&key).and_then(|inv| inv.items.iter().find(|i| i.asset_id == slot.asset_id)).cloned();
                 let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
                 ui.painter().rect_filled(r, t.corner_small(), t.raised);
                 match &item {
@@ -419,7 +415,7 @@ fn page_stats(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, list: &[model::PageStat]) {
         ui.spacing_mut().item_spacing.x = 48.0;
         for s in list {
             let r = ui.scope(|ui| stat(ui, t, &s.value, &s.label, t.text)).response;
-            let mut resp = ui.interact(r.rect, ui.id().with(("page_stat", &s.label)), if s.url.is_empty() { Sense::hover() } else { Sense::click() });
+            let mut resp = ui.interact(r.rect, ui.scope_id().with(("page_stat", &s.label)), if s.url.is_empty() { Sense::hover() } else { Sense::click() });
             if !s.tooltip.is_empty() {
                 resp = resp.on_hover_text(&s.tooltip);
             }
@@ -525,7 +521,7 @@ fn achievement_icon(ui: &mut Ui, t: &Theme, a: &ShowcaseAchievement, size: f32) 
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn favorite_group(ui: &mut Ui, t: &Theme, g: &model::ShowcaseGroup) {
+fn favorite_group(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &model::ShowcaseGroup) {
     ui.horizontal(|ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(156.0, 156.0), Sense::click());
         match &g.avatar {
@@ -548,7 +544,7 @@ fn favorite_group(ui: &mut Ui, t: &Theme, g: &model::ShowcaseGroup) {
             });
         });
         if (open || open_name) && !g.url.is_empty() {
-            crate::links::open_http(&g.url);
+            follow(ctx, Some(g.url.clone()));
         }
     });
 }
@@ -702,5 +698,56 @@ fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
         let text: String = r.text.chars().take(600).collect();
         let url = ui::steam_text::show(ui, t, &text, ui::steam_text::Mode::Markup, 13.5, t.text);
         follow(ctx, url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extensions::Extension;
+
+    #[test]
+    fn an_item_showcase_asks_for_an_inventory_once_and_after_an_error_once_a_minute() {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let (egui, local, theme) = (egui::Context::default(), local::LocalState::default(), Theme::default());
+        ui::install_fonts(&egui);
+        let (mut state, mut page) = (client::State { steam_id: 1, ..Default::default() }, Profile::default());
+        let key = (2, 730, 2);
+        let slot = |asset_id| model::ShowcaseSlot { app_id: 730, asset_id, context_id: 2, ..Default::default() };
+        let show = Showcase { kind: kind::ITEMS, style: 0, slots: vec![slot(7), slot(8)], group: None, games: vec![] };
+        // Some frames after Steam's answer, if there is one. How often was the inventory asked for?
+        let mut asked = |page: &mut Profile, answer: Option<(Option<&str>, Vec<u64>)>| {
+            let (mut registry, mut actions) = (extensions::Registry::default(), Vec::new());
+            if let Some((error, assets)) = answer {
+                let items = assets.into_iter().map(|asset_id| model::InventoryItem { asset_id, ..Default::default() }).collect();
+                let event = client::Event::Inventory(model::Inventory { steam_id: 2, app_id: 730, context_id: 2, items, error: error.map(String::from), ..Default::default() });
+                state.apply(&event);
+                page.on_event(&event, &mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+            }
+            for _ in 0..3 {
+                let mut out = egui.run_ui(Default::default(), |ui| page.items(ui, &theme, &mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions), 2, &show));
+                out.textures_delta.clear();
+            }
+            std::iter::from_fn(|| sent.try_recv().ok()).filter(|c| matches!(c, Command::LoadInventory { .. })).count()
+        };
+        let long_ago = |seconds| Some(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(seconds)).unwrap());
+
+        assert_eq!(asked(&mut page, None), 1);
+        assert_eq!(asked(&mut page, None), 0, "Steam has not answered yet");
+        assert_eq!(asked(&mut page, Some((Some("busy"), vec![]))), 0);
+        page.showcase_inventories.insert(key, long_ago(50));
+        assert_eq!(asked(&mut page, None), 0);
+        page.showcase_inventories.insert(key, long_ago(61));
+        assert_eq!(asked(&mut page, None), 1);
+        assert_eq!(asked(&mut page, Some((Some("private"), vec![]))), 0);
+        page.showcase_inventories.insert(key, long_ago(61));
+        assert_eq!(asked(&mut page, None), 0, "a private one stays private");
+        // It broke off, and both items are in what there is.
+        assert_eq!(asked(&mut page, Some((Some("busy"), vec![7, 8]))), 0);
+        page.showcase_inventories.insert(key, long_ago(61));
+        assert_eq!(asked(&mut page, None), 0);
+        // An item that has been sold since.
+        assert_eq!(asked(&mut page, Some((None, vec![7]))), 0);
     }
 }

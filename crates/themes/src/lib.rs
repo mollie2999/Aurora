@@ -619,14 +619,14 @@ fn load_custom_fonts(dir: &Path, cfg: &FontsConfig) -> Option<ui::CustomFonts> {
         let p = safe_rel_path(dir, rel.as_deref()?)?;
         read_bounded_bytes(dir, &p, MAX_FONT_BYTES).ok()
     };
-    let regular = load(&cfg.regular);
-    let bold = load(&cfg.bold);
-    let mono = load(&cfg.mono);
-    if regular.is_none() && bold.is_none() && mono.is_none() {
-        None
-    } else {
-        Some(ui::CustomFonts { regular, bold, mono })
-    }
+    let fonts = ui::CustomFonts {
+        light: load(&cfg.light),
+        regular: load(&cfg.regular),
+        medium: load(&cfg.medium),
+        bold: load(&cfg.bold),
+        mono: load(&cfg.mono),
+    };
+    [&fonts.light, &fonts.regular, &fonts.medium, &fonts.bold, &fonts.mono].iter().any(|f| f.is_some()).then_some(fonts)
 }
 
 fn theme_dir_mtime(dir: &Path, layout_file: Option<&str>) -> Option<SystemTime> {
@@ -658,6 +658,42 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn steam_desktop_sets_the_widget_style_and_brings_four_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = ThemeManager::new(dir.path().join("themes"), dir.path().join("theme-data"));
+        mgr.sync_bundled_themes().unwrap();
+        mgr.scan();
+        mgr.activate(Some("steam-desktop")).unwrap();
+        let res = mgr.resolved.as_ref().unwrap();
+        assert!(ui::steam(&res.theme));
+        assert!(res.layout.shell.is_empty() && res.layout.library.is_empty());
+        let fonts = res.custom_fonts.as_ref().unwrap();
+        assert!([&fonts.light, &fonts.regular, &fonts.medium, &fonts.bold].iter().all(|f| f.is_some()));
+
+        // The faces reach egui under their own family names.
+        let ctx = egui::Context::default();
+        ui::install_fonts_for_theme(&ctx, false, res.theme.weight_preset, Some(fonts));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.fonts(|f| {
+                let first = |family| f.definitions().families[&family][0].clone();
+                assert_eq!(first(ui::theme::light()), "custom-light");
+                assert_eq!(first(egui::FontFamily::Proportional), "custom-regular");
+                assert_eq!(first(ui::theme::medium()), "custom-medium");
+                assert_eq!(first(ui::theme::bold()), "custom-bold");
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn saved_preferences_never_hold_the_widget_style() {
+        let theme = ui::Theme { widget_style: ui::WidgetStyle::Steam, ..Default::default() };
+        let saved = toml::to_string(&theme).unwrap();
+        assert!(!saved.contains("widget_style"), "{saved}");
+        assert_eq!(toml::from_str::<ui::Theme>(&saved).unwrap().widget_style, ui::WidgetStyle::Aurora);
+    }
 
     #[test]
     fn native_adwaita_light_manifest_uses_adwaita_window_palette() {
@@ -1271,10 +1307,10 @@ fn paint_background(w, h, time, theme) {
         // 1. Bundled themes sync, scan, and activate cleanly through symlinked ancestor.
         let mut mgr = ThemeManager::new(themes_dir.clone(), data_dir.clone());
         let report = mgr.sync_bundled_themes().expect("sync bundled themes via symlinked home");
-        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "steam-desktop"]);
         mgr.scan();
         assert!(mgr.broken.is_empty(), "expected no broken themes, got: {:?}", mgr.broken);
-        assert_eq!(mgr.installed.len(), 4);
+        assert_eq!(mgr.installed.len(), 5);
 
         mgr.activate(Some("adwaita")).expect("activate adwaita via symlinked home");
         assert!(mgr.resolved.as_ref().unwrap().custom_fonts.is_some());

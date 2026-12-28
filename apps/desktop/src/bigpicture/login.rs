@@ -1405,7 +1405,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let qr_side = 224.0 * s;
     let qr_r = Rect::from_center_size(pos2(card_r.center().x, card_r.top() + 58.0 * s + qr_side * 0.5), vec2(qr_side, qr_side));
     match phase {
-        Phase::Qr(url) => crate::login::draw_qr(ui, &mut f.app.login.qr_cache, url, qr_r),
+        Phase::Qr(url) => crate::login::draw_qr(ui, &mut f.app.login.qr_cache, url, qr_r, 12.0),
         _ if f.app.login.qr_failed => {
             p.rect_filled(qr_r, paint::radius(14.0 * s), f.t.surface);
             p.text(qr_r.center() - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icons::QR, w::font(44.0 * s), f.t.text_faint);

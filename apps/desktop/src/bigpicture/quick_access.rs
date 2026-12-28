@@ -355,7 +355,7 @@ fn draw_header(
         .state
         .unread
         .iter()
-        .filter(|(id, _)| f.app.state.friends.get(id) == Some(&model::Relationship::Friend))
+        .filter(|(id, _)| f.app.state.friends.get(id) == Some(&model::Relationship::Friend) && !f.app.state.closed(model::parental::Feature::Friends))
         .map(|(_, n)| n)
         .sum::<usize>();
     let badge_scale = (s * 0.8).min(tabs.width() / 220.0);
@@ -489,7 +489,7 @@ fn live_banner(
         if !d.verifying() {
             let app_id = d.app_id;
             let (icon, label, command) = if d.paused {
-                (icons::PLAY, t!("Resume"), Command::ResumeDownload { app_id })
+                (icons::PLAY, t!("Resume"), Command::StartDownload { app_id })
             } else {
                 (icons::STOP, t!("Pause"), Command::PauseDownload { app_id })
             };
@@ -683,7 +683,7 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
         shared.lock().unwrap().overlay_enabled = !flags.overlay_enabled;
         rows.ui.ctx().request_repaint();
     }
-    rows.note(t!("Open in supported games with Shift+Tab or Guide. Applies on the next game launch."));
+    rows.note(&t!("Open in supported games with {keys} or Guide. Applies on the next game launch.", keys = flags.overlay_keys.overlay.label()));
     let item = qa_id("fps");
     let delta = choice(rows, step, item, icons::CHART_BAR, t!("FPS counter"), flags.fps_counter.label());
     if delta != 0 {

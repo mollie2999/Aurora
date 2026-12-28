@@ -4,13 +4,14 @@
 use super::{FILM, HubTab, HubView, IMAGES, Io, ListState, NEWSPAPER, THUMBS_DOWN, View, author, columns, error, file_query, pager, rich, stars};
 use client::Command;
 use client::hub::{self, FileEntry, FileKind, Request};
+use client::workshop::Change;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, vec2};
 use i18n::t;
 use model::AppId;
 use ui::{Theme, icons, widgets as w};
 
 /// Steam's standard guide categories (the tag values stay in English).
-const GUIDE_CATEGORIES: [&str; 17] = [
+pub(super) const GUIDE_CATEGORIES: [&str; 17] = [
     "Achievements",
     "Characters",
     "Classes",
@@ -30,7 +31,7 @@ const GUIDE_CATEGORIES: [&str; 17] = [
     "Workshop",
 ];
 
-fn category_label(tag: &str) -> String {
+pub(super) fn category_label(tag: &str) -> String {
     match tag {
         "Achievements" => t!("Achievements"),
         "Characters" => t!("Characters"),
@@ -106,7 +107,7 @@ pub(super) fn hub_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app
         HubTab::Screenshots | HubTab::Artwork | HubTab::Videos => media_tab(hv, ui, t, io, app, tab),
         // These have their own pages.
         HubTab::Guides => guides(hv, ui, t, io, app),
-        HubTab::Discussions | HubTab::Workshop => {}
+        HubTab::Discussions | HubTab::Workshop | HubTab::Broadcasts | HubTab::Reviews => {}
     }
 }
 
@@ -706,17 +707,13 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
         ui.set_width(ui.available_width());
         if workshop {
             let installed = io.local.games.iter().find(|g| g.app_id == e.app_id).map(|g| local::manage::workshop_items(g)).unwrap_or_default();
-            let local_item = installed.iter().find(|i| i.id == e.id).cloned();
-            let on = super::subscribed(e.id).unwrap_or(it.subscribed || local_item.is_some());
+            let on = super::subscribed(io.state, e.id).unwrap_or(it.subscribed || installed.iter().any(|i| i.id == e.id));
             if on {
                 ui.horizontal(|ui| {
                     w::pill(ui, &t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Remove it from this game and delete its files")).clicked() {
-                            io.send(Command::UnsubscribeWorkshop { app_id: e.app_id, file_id: e.id });
-                            if let Some(li) = &local_item {
-                                let _ = local::manage::delete_workshop_files(li);
-                            }
+                            io.send(Command::WorkshopChange { app_id: e.app_id, change: Change::Leave(vec![e.id]) });
                         }
                     });
                 });
@@ -1028,7 +1025,8 @@ pub(super) fn kind_title(kind: FileKind) -> String {
         FileKind::Art => t!("Artwork"),
         FileKind::Videos => t!("Videos"),
         FileKind::Guides => t!("Guides"),
-        FileKind::Items | FileKind::Collections => t!("Workshop items"),
+        FileKind::Items => t!("Workshop items"),
+        FileKind::Collections => t!("Collections|workshop"),
     }
     .to_string()
 }
@@ -1087,8 +1085,10 @@ fn user_filter_bar(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, user: 
     });
 }
 
-/// What one person shared or favorited, like their screenshots page.
-pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, user: model::SteamId, kind: FileKind) {
+/// What one person shared or favorited, like their screenshots page. `app`: the
+/// game that the filter starts with, 0 for all.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, user: model::SteamId, kind: FileKind, app: AppId) {
     let p = io.state.persona(user);
     ui.add_space(16.0);
     ui.horizontal(|ui| {
@@ -1103,18 +1103,18 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 4.0);
-        for k in [FileKind::Screenshots, FileKind::Art, FileKind::Videos, FileKind::Items, FileKind::Guides] {
+        for k in [FileKind::Screenshots, FileKind::Art, FileKind::Videos, FileKind::Items, FileKind::Collections, FileKind::Guides] {
             if w::nav_tab(ui, t, &kind_title(k), k == kind, 32.0).clicked() && k != kind {
-                io.go(View::UserFiles { user, kind: k });
+                io.go(View::UserFiles { user, kind: k, app: 0 });
             }
         }
     });
     ui.add_space(10.0);
-    let before = hv.user_filters.get(&(user, kind)).copied().unwrap_or_default();
+    let before = hv.user_filters.get(&(user, kind, app)).copied().unwrap_or(hub::UserFilter { app_id: app, ..Default::default() });
     let mut filter = before;
     user_filter_bar(hv, ui, t, io, user, kind, &p.name, &mut filter);
-    hv.user_filters.insert((user, kind), filter);
-    let page_key = format!("user{user}/{kind:?}");
+    hv.user_filters.insert((user, kind, app), filter);
+    let page_key = format!("user{user}/{kind:?}/{app}");
     if filter != before {
         hv.pages.insert(page_key.clone(), 1);
     }

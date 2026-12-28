@@ -13,6 +13,8 @@ pub struct CompatTool {
     pub name: String,
     /// Name to show (`Proton 11.0`).
     pub display: String,
+    /// Valve's app, for a tool that isn't from `compatibilitytools.d`.
+    pub app_id: Option<AppId>,
     /// Folder holding the `proton` script.
     pub dir: PathBuf,
     /// Steam Linux Runtime app the tool asks to run inside (toolmanifest.vdf
@@ -30,7 +32,8 @@ fn read_vdf(path: &Path) -> Option<vdf::Obj> {
     vdf::parse(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-fn runtime_of(dir: &Path) -> Option<AppId> {
+/// The runtime that the tool installed in `dir` starts in.
+pub fn runtime_of(dir: &Path) -> Option<AppId> {
     let m = read_vdf(&dir.join("toolmanifest.vdf"))?;
     m.obj("manifest")?.u64("require_tool_appid").map(|v| v as AppId)
 }
@@ -54,7 +57,8 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
             let Some(installdir) = state.str("installdir").filter(|s| crate::is_valid_folder_name(s)) else { continue };
             let dir = apps.join("common").join(installdir);
             if dir.join("proton").is_file() {
-                out.push(CompatTool { name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir });
+                let app_id = state.u64("appid").map(|v| v as AppId);
+                out.push(CompatTool { name: internal, display: name.to_string(), app_id, runtime_app: runtime_of(&dir), dir });
             }
         }
     }
@@ -80,7 +84,7 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
                 if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
                     continue;
                 }
-                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
+                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), app_id: None, runtime_app: runtime_of(&dir), dir });
             }
         }
     }
@@ -113,8 +117,8 @@ fn valve_internal_name(app_name: &str) -> Option<String> {
 
 /// The tool set for `app` in Steam (Properties -> Compatibility), and
 /// whether it was chosen for this game specifically (`false` = the global
-/// default for all games).
-fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
+/// default for all games). It may not be installed.
+pub fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
     let cfg = read_vdf(&root.join("config").join("config.vdf"))?;
     let map = cfg.path(&["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"])?;
     let name_of = |key: &str| map.obj(key).and_then(|o| o.str("name")).filter(|n| !n.is_empty()).map(String::from);
@@ -158,6 +162,41 @@ pub fn app_dir(root: &Path, app: AppId) -> Option<PathBuf> {
     })
 }
 
+/// Steam Linux Runtime 1.0 (scout), for the container.
+pub const SCOUT: AppId = 1070560;
+/// The same libraries for programs that run outside a container.
+pub const LEGACY_RUNTIME: AppId = 4690330;
+
+/// `run.sh` of the Steam "scout" runtime, which starts a program with the
+/// libraries older native games expect (`libcrypto.so.1.0.0`…) behind the
+/// system's own: from "Steam Linux Runtime 1.0 (scout)" or "Legacy Steam
+/// Runtime" if one is installed, else the copy an older Steam client carries.
+/// Newer clients have a stub in that place, which starts the program without
+/// any of the libraries.
+pub fn scout_run_script(root: &Path) -> Option<PathBuf> {
+    let client = root.join("ubuntu12_32/steam-runtime/run.sh");
+    let is_stub = client.canonicalize().is_ok_and(|p| p.ends_with("legacy-run-stub.sh"));
+    [
+        app_dir(root, SCOUT).map(|d| d.join("steam-runtime/run.sh")),
+        app_dir(root, LEGACY_RUNTIME).map(|d| d.join("run.sh")),
+        Some(client).filter(|_| !is_stub),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
+}
+
+/// Is the official client changing this app's files, or did it stop halfway?
+/// Read from its app manifest and the folder it downloads to.
+pub fn steam_is_updating(library: &Path, app: AppId) -> bool {
+    // EAppState: uninstalled, update required, installed, update queued,
+    // files missing, files corrupt. Every other bit is work under way.
+    const AT_REST: u64 = 1 | 2 | 4 | 8 | 32 | 128;
+    let apps = library.join("steamapps");
+    let flags = read_vdf(&apps.join(format!("appmanifest_{app}.acf"))).and_then(|m| m.obj("AppState")?.u64("StateFlags")).unwrap_or(0);
+    flags & !AT_REST != 0 || apps.join("downloading").join(app.to_string()).exists()
+}
+
 /// The game's Proton prefix folder, `<library>/steamapps/compatdata/<app>`
 /// (Steam keeps it in the library the game is installed in).
 pub fn compat_data(install_dir: &Path, app: AppId) -> Option<PathBuf> {
@@ -171,6 +210,11 @@ pub fn compat_data(install_dir: &Path, app: AppId) -> Option<PathBuf> {
     let common = install_dir.parent()?;
     let steamapps = common.parent()?;
     Some(steamapps.join("compatdata").join(app.to_string()))
+}
+
+/// Has a Proton made the game's prefix yet?
+pub fn has_prefix(install_dir: &Path, app: AppId) -> bool {
+    compat_data(install_dir, app).is_some_and(|d| d.join("pfx").is_dir())
 }
 
 /// The game's Wine/Proton prefix folder (`<library>/steamapps/compatdata/<app>/pfx`),
@@ -265,6 +309,71 @@ mod tests {
         assert_eq!(tools.len(), 1, "accepted unsafe compat tools: {tools:?}");
         assert_eq!(tools[0].name, "GE-Proton-Test");
         assert!(app_dir(&root, 1628350).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scout_comes_from_the_runtimes_or_an_older_client_but_not_from_the_stub() {
+        let root = std::env::temp_dir().join(format!("sir-compat-scout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |file: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            path
+        };
+        assert_eq!(scout_run_script(&root), None);
+
+        // A newer client: a link to the stub.
+        put("ubuntu12_32/legacy-run-stub.sh");
+        let client = root.join("ubuntu12_32/steam-runtime/run.sh");
+        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../legacy-run-stub.sh", &client).unwrap();
+        assert_eq!(scout_run_script(&root), None);
+        let legacy = put("steamapps/common/LegacySteamRuntime/run.sh");
+        assert_eq!(scout_run_script(&root), None, "not installed completely");
+        let manifest = |app: u32, dir: &str| {
+            let text = format!("\"AppState\"\n{{\n\t\"appid\"\t\"{app}\"\n\t\"installdir\"\t\"{dir}\"\n}}\n");
+            std::fs::write(root.join(format!("steamapps/appmanifest_{app}.acf")), text).unwrap();
+        };
+        manifest(LEGACY_RUNTIME, "LegacySteamRuntime");
+        assert_eq!(scout_run_script(&root), Some(legacy.clone()));
+
+        // An older client carries the runtime itself.
+        std::fs::remove_file(&client).unwrap();
+        std::fs::write(&client, b"#!/bin/bash\n").unwrap();
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(scout_run_script(&root), Some(client));
+
+        // The runtime for the container has the same script.
+        let scout = put("steamapps/common/SteamLinuxRuntime/steam-runtime/run.sh");
+        manifest(SCOUT, "SteamLinuxRuntime");
+        assert_eq!(scout_run_script(&root), Some(scout));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sees_that_the_official_client_is_at_work() {
+        let root = std::env::temp_dir().join(format!("sir-compat-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        assert!(!steam_is_updating(&root, 7), "not installed");
+        for (flags, busy) in [
+            (4, false),
+            (4 | 2, false),            // an update is waiting
+            (4 | 2 | 8, false),        // and queued
+            (4 | 2 | 256 | 1024, true), // running
+            (4 | 2 | 1024, true),      // started, then paused
+            (2 | 1024, true),          // a new install
+            (4 | 2048, true),          // being removed
+        ] {
+            std::fs::write(root.join("steamapps/appmanifest_7.acf"), format!("\"AppState\"\n{{\n\t\"appid\"\t\"7\"\n\t\"StateFlags\"\t\"{flags}\"\n}}\n")).unwrap();
+            assert_eq!(steam_is_updating(&root, 7), busy, "{flags}");
+        }
+        std::fs::write(root.join("steamapps/appmanifest_7.acf"), "\"AppState\"\n{\n\t\"StateFlags\"\t\"4\"\n}\n").unwrap();
+        std::fs::create_dir_all(root.join("steamapps/downloading/7")).unwrap();
+        assert!(steam_is_updating(&root, 7), "it has files of an update");
         let _ = std::fs::remove_dir_all(&root);
     }
 

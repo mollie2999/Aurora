@@ -6,7 +6,9 @@ Aurora found no Steam and said "no connection to Steam" (or quit).
 
 The game page shows how a Steam game will start. Aurora prefers the
 windowless host when online and with Steam's engine and the host helper
-available. On Linux, the official-client setting overrides that default.
+available. Games with anti-cheat are the exception: they start through the
+official client. On Linux, the official-client setting does the same for every
+game.
 
 | Route | Steam features from |
 |---|---|
@@ -15,7 +17,27 @@ available. On Linux, the official-client setting overrides that default.
 | Aurora fallback for supported games without anti-cheat or Steam DRM | Aurora's own 32-bit or 64-bit `steamclient` |
 | Plain start for compatible games | None |
 
-Aurora asks for confirmation the first time it starts each detected anti-cheat
+The host calls Valve's engine by method number, and those numbers change
+between builds. It therefore looks at the installed engine before loading it. On
+Linux it reads from the file which method each number stands for: the methods
+carry their names in the code (`crates/steamhost/src/sys/slots.rs`). A Steam
+update that keeps the numbers is accepted without a new Aurora. Builds whose
+SHA-256 is listed in `crates/steamhost/src/sys/mod.rs` skip this. With any other
+build the host stays off on Linux: Aurora asks it with `steamhost check` before
+it picks a route, and games start the way they do without a host. The game page
+says so under **Steam features**. On Windows the numbers can't be read yet. A
+build that isn't listed is used there too, with a line in the log, and the host
+checks only the class names and that the methods lie inside the engine's code.
+
+The engine doesn't sync saves on the host: in the official client `steamui` asks
+it to, and the host doesn't load that. Aurora downloads newer saves before the
+game starts and uploads changed ones after it closes, for games with Steam DRM
+as well. The calls and their order are in `crates/client/src/cloud_game.rs`.
+If one save of a game has a conflict, none of them moves until the player has
+chosen a side.
+
+**Manage › Launch route** picks the host or the official client for one game.
+Aurora asks for confirmation the first time it starts a detected anti-cheat
 game through the host. Continuing saves that acknowledgement for the game.
 
 ## 1. Our steamclient (games without anti-cheat)
@@ -103,6 +125,11 @@ While developing, the launcher also finds
   were already covered).
 - **Friends**: friends list, names, online state, what they're playing.
 - **Rich presence**: what the game sets is sent to Steam, so friends see it.
+- **Friends' games**: the game sees which game, lobby and server a friend is
+  in, and the rich presence of friends in the same game, at the start and when
+  Steam says that they change (`PersonaStateChange_t`,
+  `FriendRichPresenceUpdate_t`). Games that list the sessions of friends use
+  this.
 - **Playing status and playtime**: Aurora reports the game as played.
 - **In-game overlay**: in D3D11, D3D12, D3D9/D3D9Ex, OpenGL, and Vulkan games
   our steamclient draws Aurora's Shift+Tab overlay inside the game, like
@@ -174,6 +201,11 @@ While developing, the launcher also finds
   `P2PSessionRequest_t` on the first packet, `P2PSessionConnectFail_t`
   after 15 s without an answer. Tested in-process with two endpoints; a
   real two-player test needs a second account.
+- **Several processes of one game** (a launcher that stays open): each gets
+  every event, but only a process that has called `ISteamNetworking` answers
+  a signal of this API, from official players or Aurora ones. Before its
+  first call a game gets `P2PSessionRequest_t` for the signal itself, and the
+  signal waits up to 15 s for that call.
 - **Leaderboards**: find / find-or-create, name, entry count, sort and
   display type, download (global, around the player, friends, given users)
   with details, upload scores. Tested: Spacewar's "Feet Traveled" (top 5).
@@ -228,6 +260,17 @@ While developing, the launcher also finds
   Subscribed items missing on disk download when the game first asks for
   its subscriptions, like Steam does. Tested on Spacewar's Workshop: 50 of
   6325 items with details, one downloaded.
+  The load order and the items that are turned off come from
+  `userdata/<account>/ugc/<app>_subscriptions.vdf`, the file that Steam's
+  client keeps them in, so games on the windowless host read the same list.
+  An item that is off is left out of `GetSubscribedItems` unless the game
+  asks for it (interface 021), and `GetItemState` gives it
+  `k_EItemStateDisabledLocally`. `SetItemsDisabledLocally` and
+  `SetSubscriptionsLoadOrder` write that file. They return false while Steam
+  or the host runs, because both keep the list in memory. Once the file is
+  there, each answer from Steam's servers brings it up to date, and a start
+  without a connection uses it with the items that are installed. This part
+  is only covered by unit tests with made-up lists.
 - **Inventory** (`ISteamInventory`): the player's items (all, or by id) with
   their properties, playtime drops, promo items, consuming, crafting
   (`ExchangeItems`), stack splits and merges, dynamic property updates,
@@ -247,9 +290,18 @@ While developing, the launcher also finds
   the player's own config, their Workshop choice per controller type, a
   config the game ships, or the game's official configs from its app info.
   Action sets and layers, digital and analog actions, origins, rumble.
-  Without bindings no controller is reported, so the game keeps its own
-  controller support. Tested: Spacewar's bindings found and parsed (no pad
-  was connected for a button test).
+  A layout without actions of the game reports no controller, so the game
+  keeps its own controller support. Tested: Spacewar's bindings found and
+  parsed (no pad was connected for a button test).
+- **Controller layouts**: Aurora reads Steam's `.vdf` layouts (version 2 and
+  3) and runs them itself: every activator with its delays, toggle, turbo and
+  cycle, mode shifts, action sets and layers, stick, trackpad, trigger and
+  gyro modes, radial and touch menus. In a game started with Aurora's
+  steamclient the layout runs inside the game. With the windowless Steam host
+  on Linux it runs in Aurora and reaches the game through a virtual pad,
+  keyboard and mouse. Settings and commands Aurora does not know stay in the
+  file and are named once in the log. All 79 layouts of an installed
+  `controller_base` and 265 public Workshop layouts were read in a test.
 - **Callbacks and call results**: both the `Steam_BGetCallback` path
   (steam_api's manual dispatch) and `ISteamUtils::GetAPICallResult`.
 
@@ -292,21 +344,35 @@ While developing, the launcher also finds
 - **Screenshots** stay on this PC: Steam's client uploads them and lists
   them in its own index.
 - **Steam Input**: gyro and accelerometer (`GetMotionData`) are bridged from
-  SDL3 pads; trackpads, mouse modes, haptics other than rumble and the binding
-  panel (Steam's overlay configurator) are not yet supported.
+  SDL3 pads. Trackpads and gyro reach a layout inside the game on Windows
+  only; under Proton the game sees sticks, triggers and buttons. The binding
+  panel that a game can open (Steam's overlay configurator) is missing.
+- **Controller layouts**: commands for what belongs to Steam's own client do
+  nothing: the light bar, the on-screen keyboard, brightness, the magnifier,
+  the screen reader, Game Recording, turning the controller off, quitting the
+  game. Neither do the modes that send camera angles to a game. The windowless
+  host on Windows runs no layouts. Its Linux version cannot put the pointer on
+  a fixed place of the screen. It types only while the game's window is in
+  front and Aurora's overlay is closed. On Wayland desktops other than Hyprland
+  it sees the window in front only when the game uses X11: one that is a Wayland
+  program gets the pad of its layout, but no keys and no mouse. The command for
+  a screenshot works there only where the overlay runs inside the game.
 - **Server browser**: friends, favorites, history and spectator lists come
   back empty.
 - **The overlay**: Aurora's own Shift+Tab overlay, not Steam's. Global
   stats (`RequestGlobalStats`): "failed".
-- **Joining from the friends list** (`GameLobbyJoinRequested_t`,
-  `+connect_lobby`) isn't wired to Aurora's friends list yet; join from
-  the game's own lobby browser.
+- **Joining while the game runs**: "Join game" in Aurora's friends list and
+  in the overlay reaches the running game: `GameLobbyJoinRequested_t` for a
+  lobby, `GameRichPresenceJoinRequested_t` for the text a friend's game
+  gives, `GameServerChangeRequested_t` for a server from the server list or
+  the one a friend plays on. On the windowless host and with the official
+  client it doesn't; join from the game's own menu there.
 
 ## 2. Anti-cheat and the official Steam fallback
 
-Detected anti-cheat games use Valve's engine through the windowless host or
-the official Steam client. The headless launch warning covers launch failures,
-kicks and bans.
+Detected anti-cheat games start through the official Steam client, unless you
+chose the windowless host for the game. The warning before such a launch covers
+launch failures, kicks and bans.
 
 Detection (`launch::anti_cheat`), safe side when unsure:
 

@@ -3,25 +3,29 @@
 //! XInput can't see, which the app reads with SDL3: see pads.rs); which
 //! button does which action comes from the game's Steam Input bindings (a controller_mappings VDF:
 //! the player's configuration, the one the game ships, or the game's
-//! official one), which Aurora finds like Steam's client does.
+//! official one), which Aurora finds like Steam's client does. layout.rs
+//! runs it: activators, layers, mode shifts and every mode work the same for
+//! a game's own actions and for a layout of keys.
 //!
-//! Without bindings no controller is reported, so the game uses its own
-//! controller support, as it would without Steam Input. Gyro, trackpads,
-//! mouse-style modes, haptics other than rumble and the binding panel
-//! (Steam's overlay configurator) aren't available.
+//! Without game actions in the layout no controller is reported, so the game
+//! uses its own controller support, as it would without Steam Input. Haptics
+//! other than rumble and the binding panel (Steam's overlay configurator)
+//! aren't available.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::ifaces::{This, text};
-use crate::pads::{Pad, SteamInputPad};
-use crate::pads_shm::{self, PadCalibration};
+use crate::pads::SteamInputPad;
+use crate::pads_shm;
 use crate::protocol::{Reply, Request};
-use vdf::controller::{Control, LayoutDocument, Output};
+use vdf::controller::LayoutDocument;
+use vdf::controller::engine::{Engine, Motion};
+use vdf::controller::layout::Layout;
 use crate::state::{Bytes, lock};
 use crate::vt::Fp;
 use std::collections::HashMap;
 use std::ffi::c_char;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub fn imp(name: &str) -> Option<Fp> {
@@ -32,7 +36,8 @@ pub fn imp(name: &str) -> Option<Fp> {
     }
     match name {
         "Init" => f!(init),
-        "Shutdown" | "BNewDataAvailable" | "BWaitForData" => f!(yes),
+        "Shutdown" => f!(shutdown),
+        "BNewDataAvailable" | "BWaitForData" => f!(yes),
         "SetInputActionManifestFilePath" => f!(set_manifest_path),
         "RunFrame" => f!(run_frame),
         "GetConnectedControllers" => f!(connected),
@@ -67,182 +72,11 @@ extern "C" fn yes() -> bool {
     true
 }
 
-// ------------------------------------------------------------------ XInput
-
-const A: u16 = 0x1000;
-const B: u16 = 0x2000;
-const X: u16 = 0x4000;
-const Y: u16 = 0x8000;
-const UP: u16 = 0x0001;
-const DOWN: u16 = 0x0002;
-const LEFT: u16 = 0x0004;
-const RIGHT: u16 = 0x0008;
-const START: u16 = 0x0010;
-const BACK: u16 = 0x0020;
-const LS: u16 = 0x0040;
-const RS: u16 = 0x0080;
-const LB: u16 = 0x0100;
-const RB: u16 = 0x0200;
-
-// ---------------------------------------------------------------- bindings
-
-/// One group (a source's mode): its digital inputs and analog game actions.
-#[derive(Default, Debug)]
-struct Group {
-    mode: String,
-    /// (input name, actions bound to it).
-    inputs: Vec<(String, Vec<String>)>,
-    /// Analog actions the whole group drives.
-    analog: Vec<String>,
-}
-
-#[derive(Default, Debug)]
-pub struct Bindings {
-    groups: HashMap<String, Group>,
-    /// Action set or layer name → (source, group id) when it's active.
-    presets: HashMap<String, Vec<(String, String)>>,
-    layers: Vec<String>,
-    /// Deterministic default if a game has not activated a set yet.
-    first: Option<String>,
-    overrides: Vec<(Control, Output)>,
-}
-
-fn game_actions(input: &vdf::Obj) -> Vec<String> {
-    vdf::controller::commands(input).filter_map(|command| match Output::parse(command) {
-        Some(Output::Native(_, action)) => Some(action),
-        _ => None,
-    }).collect()
-}
-
-impl Bindings {
-    pub fn parse(text: &str) -> Option<Bindings> {
-        Self::compile(&LayoutDocument::parse(text).ok()?)
-    }
-
-    fn compile(doc: &LayoutDocument) -> Option<Bindings> {
-        let m = doc.mappings();
-        let mut b = Bindings::default();
-        for (k, v) in m.iter() {
-            let Some(o) = v.as_obj() else { continue };
-            match k.to_ascii_lowercase().as_str() {
-                "group" => {
-                    let id = o.str("id").unwrap_or_default().to_string();
-                    let mut g = Group { mode: o.str("mode").unwrap_or_default().to_string(), ..Default::default() };
-                    if let Some(inputs) = o.obj("inputs") {
-                        for (name, input) in inputs.iter() {
-                            if let Some(input) = input.as_obj() {
-                                let acts = game_actions(input);
-                                if !acts.is_empty() {
-                                    g.inputs.push((name.to_string(), acts));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(ga) = o.obj("gameactions") {
-                        g.analog.extend(ga.iter().filter_map(|(_, a)| a.as_str()).map(str::to_string));
-                    }
-                    b.groups.insert(id, g);
-                }
-                "preset" => {
-                    let name = o.str("name").unwrap_or_default().to_string();
-                    let list = o
-                        .obj("group_source_bindings")
-                        .map(|g| {
-                            g.iter()
-                                .filter_map(|(gid, v)| {
-                                    let mut w = v.as_str()?.split_whitespace();
-                                    let source = w.next()?.to_string();
-                                    (w.next() == Some("active")).then(|| (source, gid.to_string()))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    b.first.get_or_insert_with(|| name.clone());
-                    b.presets.insert(name, list);
-                }
-                "action_layers" => b.layers.extend(o.iter().map(|(n, _)| n.to_string())),
-                _ => {}
-            }
-        }
-        b.overrides = doc.overrides().collect();
-        (!b.presets.is_empty()).then_some(b)
-    }
-
-    /// Active (source, group) for a set plus layers (a layer's sources win).
-    fn active(&self, set: &str, layers: &[String]) -> Vec<(&str, &Group)> {
-        let mut by_source: HashMap<&str, &Group> = HashMap::new();
-        let first = self.presets.get(set).or_else(|| self.first.as_ref().and_then(|name| self.presets.get(name)));
-        for preset in first.into_iter().chain(layers.iter().filter_map(|l| self.presets.get(l))) {
-            for (source, gid) in preset {
-                if let Some(g) = self.groups.get(gid) {
-                    by_source.insert(source.as_str(), g);
-                }
-            }
-        }
-        by_source.into_iter().collect()
-    }
-}
-
-/// Is `input` of a group on `source` pressed?
-fn pressed(p: &Pad, source: &str, mode: &str, input: &str, trigger_edge: u8) -> bool {
-    let stick = |x: i16, y: i16| (x as f32 / 32767.0, y as f32 / 32767.0);
-    let dir = |(x, y): (f32, f32), input: &str| match input {
-        "dpad_north" => y > 0.5,
-        "dpad_south" => y < -0.5,
-        "dpad_east" => x > 0.5,
-        "dpad_west" => x < -0.5,
-        "edge" => (x * x + y * y).sqrt() > 0.9,
-        _ => false,
-    };
-    let b = |m: u16| p.buttons & m != 0;
-    match (source, input) {
-        ("button_diamond", "button_a") => b(A),
-        ("button_diamond", "button_b") => b(B),
-        ("button_diamond", "button_x") => b(X),
-        ("button_diamond", "button_y") => b(Y),
-        ("dpad", "dpad_north") => b(UP),
-        ("dpad", "dpad_south") => b(DOWN),
-        ("dpad", "dpad_east") => b(RIGHT),
-        ("dpad", "dpad_west") => b(LEFT),
-        ("switch", "button_escape") => b(START),
-        ("switch", "button_menu") => b(BACK),
-        ("switch", "left_bumper") => b(LB),
-        ("switch", "right_bumper") => b(RB),
-        ("left_joystick", "click") => b(LS),
-        ("right_joystick", "click") => b(RS),
-        ("left_joystick", i) if mode != "trigger" => dir(stick(p.lx, p.ly), i),
-        ("right_joystick", i) => dir(stick(p.rx, p.ry), i),
-        ("left_trigger", "click") => p.lt > 216,
-        ("right_trigger", "click") => p.rt > 216,
-        ("left_trigger", "edge") => p.lt > trigger_edge,
-        ("right_trigger", "edge") => p.rt > trigger_edge,
-        _ => false,
-    }
-}
-
-/// (EInputSourceMode, x, y) of a source driving an analog action.
-fn analog_value(p: &Pad, source: &str, mode: &str, cal: &PadCalibration, already_calibrated: bool) -> (i32, f32, f32) {
-    let (l_dz, r_dz, trig_th) = if already_calibrated {
-        (0.0, 0.0, 0.0)
-    } else {
-        (cal.left_deadzone, cal.right_deadzone, cal.trigger_threshold)
-    };
-    let v = |x: i16, y: i16, dz: f32| pads_shm::apply_stick_f32((x as f32 / 32767.0).clamp(-1.0, 1.0), (y as f32 / 32767.0).clamp(-1.0, 1.0), dz);
-    let (x, y) = match source {
-        "left_joystick" => v(p.lx, p.ly, l_dz),
-        "right_joystick" => v(p.rx, p.ry, r_dz),
-        "left_trigger" => (pads_shm::apply_trigger_f32(p.lt as f32 / 255.0, trig_th), 0.0),
-        "right_trigger" => (pads_shm::apply_trigger_f32(p.rt as f32 / 255.0, trig_th), 0.0),
-        "dpad" => (((p.buttons & RIGHT != 0) as i32 - (p.buttons & LEFT != 0) as i32) as f32, ((p.buttons & UP != 0) as i32 - (p.buttons & DOWN != 0) as i32) as f32),
-        _ => (0.0, 0.0),
-    };
-    match mode {
-        "trigger" => (10, x, 0.0),
-        // Mouse-like deltas, roughly what Steam's camera mode gives per frame.
-        "joystick_camera" => (8, x * 12.0, -y * 12.0),
-        "dpad" => (1, x, y),
-        _ => (6, x, y),
-    }
+/// The game is done with its own controller calls: nothing that the layout holds may stay down. The layout itself goes
+/// on, because a game that found no controller here plays with the keys and the pad that the layout makes.
+extern "C" fn shutdown() -> bool {
+    crate::layout::release();
+    true
 }
 
 /// EInputActionOrigin for an Xbox One pad input (Steam Input's numbering).
@@ -260,12 +94,12 @@ fn origin(source: &str, input: &str) -> i32 {
         ("left_trigger", _) => 126,
         ("right_trigger", "click") => 129,
         ("right_trigger", _) => 128,
-        ("left_joystick", "click") => 131,
-        ("left_joystick", "dpad_north") => 132,
-        ("left_joystick", "dpad_south") => 133,
-        ("left_joystick", "dpad_west") => 134,
-        ("left_joystick", "dpad_east") => 135,
-        ("left_joystick", _) => 130,
+        ("joystick", "click") => 131,
+        ("joystick", "dpad_north") => 132,
+        ("joystick", "dpad_south") => 133,
+        ("joystick", "dpad_west") => 134,
+        ("joystick", "dpad_east") => 135,
+        ("joystick", _) => 130,
         ("right_joystick", "click") => 137,
         ("right_joystick", "dpad_north") => 138,
         ("right_joystick", "dpad_south") => 139,
@@ -323,8 +157,8 @@ enum LoadState {
 
 #[derive(Default)]
 struct Input {
-    bindings: Option<Bindings>,
-    manifest_bindings: Option<Bindings>,
+    layout: Option<Arc<Layout>>,
+    manifest_layout: Option<Arc<Layout>>,
     manifest_path: Option<String>,
     load_state: LoadState,
     waited_once: bool,
@@ -336,7 +170,8 @@ struct Input {
     active: HashMap<u64, (u64, Vec<u64>)>,
     pads: [Option<SteamInputPad>; 4],
     polled: Option<Instant>,
-    cal: Option<PadCalibration>,
+    /// Directions of this frame: the motion of a pointer is given once, a game may ask twice.
+    motions: HashMap<(u64, String), Option<Motion>>,
 }
 
 static I: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
@@ -346,10 +181,6 @@ const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 fn st() -> MutexGuard<'static, Input> {
     I.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn cal(s: &mut Input) -> PadCalibration {
-    *s.cal.get_or_insert_with(crate::pads::calibration)
 }
 
 fn read_bounded_text(path: &std::path::Path, cap: u64) -> Option<String> {
@@ -380,13 +211,18 @@ fn safe_manifest_child(dir: &std::path::Path, rel: &str) -> Option<std::path::Pa
     canon_child.starts_with(&canon_dir).then_some(canon_child)
 }
 
+/// A layout that knows actions of the game.
+fn native_layout(text: &str) -> Option<Layout> {
+    LayoutDocument::parse(text).ok().map(|doc| Layout::read(&doc)).filter(|l| l.native)
+}
+
 /// Try to load an Xbox-compatible `controller_mappings` VDF referenced by a
 /// game's `SetInputActionManifestFilePath` (either directly or from its
 /// `configuration` / `default_bindings` entries in the same directory).
-fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
+fn load_bindings_from_manifest(manifest_path: &str) -> Option<Layout> {
     let path = std::path::Path::new(manifest_path);
     let text = read_bounded_text(path, MAX_MANIFEST_BYTES)?;
-    if let Some(b) = Bindings::parse(&text) {
+    if let Some(b) = native_layout(&text) {
         return Some(b);
     }
     let dir = path.parent()?;
@@ -418,7 +254,7 @@ fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
     candidates.sort_by_key(|(r, _)| *r);
     for (_, p) in candidates {
         if let Some(vdf_text) = read_bounded_text(&p, MAX_MANIFEST_BYTES)
-            && let Some(b) = Bindings::parse(&vdf_text)
+            && let Some(b) = native_layout(&vdf_text)
         {
             return Some(b);
         }
@@ -521,31 +357,34 @@ pub(crate) fn load() {
     });
 }
 
-fn active_bindings(s: &Input) -> Option<&Bindings> {
-    s.bindings
-        .as_ref()
-        .filter(|b| !b.presets.is_empty())
-        .or_else(|| s.manifest_bindings.as_ref().filter(|b| !b.presets.is_empty()))
-}
-
 fn replace(text: &str, source: &str) -> bool {
-    let doc = LayoutDocument::parse(text).ok();
-    let bindings = doc.as_ref().and_then(Bindings::compile);
-    let has = bindings.as_ref().is_some_and(|b| !b.presets.is_empty());
-    let legacy = doc.as_ref().map(LayoutDocument::legacy_map).unwrap_or_default();
-    crate::pads::set_legacy_map(legacy);
+    let layout = LayoutDocument::parse(text).ok().map(|doc| Arc::new(Layout::read(&doc)));
+    if let Some(layout) = layout.as_ref().filter(|_| !source.is_empty()) {
+        crate::log!("input: loaded controller layout from {source}: {} group(s), {} set(s) and layer(s)", layout.groups.len(), layout.sets.len());
+        for name in &layout.unknown {
+            crate::log!("input: the layout has something Aurora does not carry out: {name}");
+        }
+    }
     let mut state = st();
     state.polled = None;
     // Interned handles and game-selected active set/layers survive reloads.
-    state.bindings = bindings;
-    if !source.is_empty() {
-        crate::log!("input: loaded controller layout from {source}");
-    }
-    has
+    state.layout = layout.filter(|l| !l.sets.is_empty());
+    use_layout(&state);
+    has_bindings(&state)
+}
+
+/// Run what the player or the game's page chose; without one, what the game's manifest names.
+fn use_layout(s: &Input) {
+    crate::layout::set(s.layout.clone().or_else(|| s.manifest_layout.clone()));
+}
+
+/// The layout in use, when it has actions for the game to ask about.
+fn native(s: &Input) -> Option<&Arc<Layout>> {
+    s.layout.as_ref().or(s.manifest_layout.as_ref()).filter(|l| l.native)
 }
 
 fn has_bindings(s: &Input) -> bool {
-    active_bindings(s).is_some()
+    native(s).is_some()
 }
 
 /// Read the pads (pads.rs asks empty XInput slots only once a second).
@@ -558,6 +397,7 @@ fn poll(s: &mut Input) {
         return;
     }
     s.polled = Some(Instant::now());
+    s.motions.clear();
     s.pads = crate::pads::steam_input_pads();
 }
 
@@ -587,22 +427,22 @@ fn current_slot(handle: u64) -> Option<usize> {
 
 const ALL: u64 = u64::MAX;
 
-/// The pad, the active set's name, active layers, and calibration context for a controller.
-fn context(s: &mut Input, handle: u64) -> Option<(Pad, bool, PadCalibration, String, Vec<String>)> {
+/// Ask the engine of a controller, in the set and the layers that the game activated.
+fn ask<R>(s: &mut Input, handle: u64, question: impl FnOnce(&mut Engine) -> R) -> Option<R> {
     poll(s);
-    let mut entry = s.pads.get(slot_for(&s.pads, handle)?).copied().flatten()?;
-    let c = cal(s);
-    if !entry.calibrated && c.nintendo_layout {
-        entry.pad.buttons = pads_shm::swap_nintendo_buttons(entry.pad.buttons);
-    }
-    let (set, layers) = s.active.get(&handle).or_else(|| s.active.get(&ALL)).cloned().unwrap_or((1, Vec::new()));
-    let name = |h: u64| s.sets.get(h.saturating_sub(1) as usize).cloned().unwrap_or_default();
-    Some((entry.pad, entry.calibrated, c, name(set), layers.into_iter().map(name).collect()))
+    native(s)?;
+    let slot = slot_for(&s.pads, handle)?;
+    let entry = s.pads[slot]?;
+    let (set, layers) = s.active.get(&handle).or_else(|| s.active.get(&ALL)).cloned().unwrap_or_default();
+    let name = |h: u64| s.sets.get(h.checked_sub(1)? as usize).cloned();
+    let wanted = (name(set).unwrap_or_default(), layers.into_iter().filter_map(name).collect());
+    crate::layout::actions(slot, &entry, &wanted, question)
 }
 
 // ----------------------------------------------------------------- exports
 
 extern "C" fn init(_t: This) -> bool {
+    crate::layout::come_back();
     load();
     true
 }
@@ -617,19 +457,18 @@ extern "C" fn set_manifest_path(_t: This, path: *const c_char) -> bool {
         return false;
     }
     let parsed = load_bindings_from_manifest(&p);
-    let mut s = st();
-    if let Some(b) = parsed {
-        crate::log!("input: loaded fallback bindings from manifest {p}: {} group(s), {} set(s)/layer(s)", b.groups.len(), b.presets.len());
-        s.manifest_path = Some(p);
-        s.manifest_bindings = Some(b);
-        s.polled = None;
-        LOAD_CV.notify_all();
-        true
-    } else {
-        s.manifest_path = Some(p);
-        s.manifest_bindings = None;
-        false
+    if let Some(b) = &parsed {
+        crate::log!("input: loaded fallback bindings from manifest {p}: {} group(s), {} set(s)/layer(s)", b.groups.len(), b.sets.len());
     }
+    let mut s = st();
+    s.manifest_path = Some(p);
+    s.manifest_layout = parsed.map(Arc::new);
+    s.polled = None;
+    if s.layout.is_none() {
+        use_layout(&s);
+    }
+    LOAD_CV.notify_all();
+    s.manifest_layout.is_some()
 }
 
 extern "C" fn connected(_t: This, out: *mut u64) -> i32 {
@@ -733,20 +572,7 @@ extern "C" fn analog_handle(_t: This, name: *const c_char) -> u64 {
 extern "C" fn digital_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *mut u8 {
     let mut s = st();
     let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
-    let (mut state, mut active) = (false, false);
-    if let Some((pad, calibrated, cal, set, layers)) = context(&mut s, handle) {
-        let edge = if calibrated { 0 } else { (cal.trigger_threshold * 255.0).round().max(1.0) as u8 };
-        if let Some(b) = active_bindings(&s) {
-            for (source, g) in b.active(&set, &layers) {
-                for (input, acts) in &g.inputs {
-                    if acts.contains(&name) {
-                        active = true;
-                        state |= pressed(&pad, source, &g.mode, input, edge);
-                    }
-                }
-            }
-        }
-    }
+    let (state, active) = ask(&mut s, handle, |engine| engine.digital(&name)).unwrap_or_default();
     if !ret.is_null() {
         unsafe { ret.copy_from_nonoverlapping([state as u8, active as u8].as_ptr(), 2) };
     }
@@ -758,19 +584,14 @@ extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *
     let mut s = st();
     let name = s.actions.get(action.saturating_sub(1) as usize).cloned().unwrap_or_default();
     let mut b = Bytes::new(16);
-    if let Some((pad, calibrated, cal, set, layers)) = context(&mut s, handle) {
-        if let Some(bind) = active_bindings(&s) {
-            // The strongest source wins when several drive the action.
-            let best = bind
-                .active(&set, &layers)
-                .into_iter()
-                .filter(|(_, g)| g.analog.contains(&name))
-                .map(|(src, g)| analog_value(&pad, src, &g.mode, &cal, calibrated))
-                .max_by(|a, b| (a.1.abs() + a.2.abs()).total_cmp(&(b.1.abs() + b.2.abs())));
-            if let Some((mode, x, y)) = best {
-                b.i32(0, mode).u32(4, x.to_bits()).u32(8, y.to_bits()).u8(12, 1);
-            }
-        }
+    poll(&mut s);
+    let key = (handle, name);
+    if !s.motions.contains_key(&key) {
+        let motion = ask(&mut s, handle, |engine| engine.analog(&key.1)).flatten();
+        s.motions.insert(key.clone(), motion);
+    }
+    if let Some(Motion { mode, x, y }) = s.motions[&key] {
+        b.i32(0, mode).u32(4, x.to_bits()).u32(8, y.to_bits()).u8(12, 1);
     }
     if !ret.is_null() {
         unsafe { ret.copy_from_nonoverlapping(b.0.as_ptr(), 16) };
@@ -781,16 +602,10 @@ extern "C" fn analog_data(_t: This, ret: *mut u8, handle: u64, action: u64) -> *
 /// Origins bound to an action in a set (at most 8, like k_unMaxOrigins).
 fn origins(set: u64, action: u64, analog: bool, out: *mut i32) -> i32 {
     let s = st();
-    let (Some(b), Some(set), Some(name)) = (active_bindings(&s), s.sets.get(set.saturating_sub(1) as usize), s.actions.get(action.saturating_sub(1) as usize)) else { return 0 };
-    let mut list = Vec::new();
-    for (source, g) in b.active(set, &[]) {
-        if analog && g.analog.contains(name) {
-            list.push(origin(source, ""));
-        }
-        if !analog {
-            list.extend(g.inputs.iter().filter(|(_, a)| a.contains(name)).map(|(i, _)| origin(source, i)));
-        }
-    }
+    let name = |list: &Vec<String>, handle: u64| list.get(handle.checked_sub(1)? as usize).cloned();
+    let (Some(layout), Some(set), Some(action)) = (native(&s), name(&s.sets, set), name(&s.actions, action)) else { return 0 };
+    let Some(set) = layout.set_named(&set) else { return 0 };
+    let mut list: Vec<i32> = Engine::origins(layout, set, &action, analog).iter().map(|(source, input)| origin(source.name(), input)).collect();
     list.retain(|o| *o != 0);
     list.dedup();
     list.truncate(8);
@@ -929,26 +744,15 @@ mod tests {
 }"##;
 
     #[test]
-    fn maps_pad_to_actions() {
-        let b = Bindings::parse(CONFIG).unwrap();
-        assert_eq!(b.layers, vec!["Aim"]);
-        let pad = Pad { buttons: A, rt: 255, lx: 32767, ..Default::default() };
-        let cal = PadCalibration::default();
-        let act = b.active("InGame", &[]);
-        let jump = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"jump".to_string()) && pressed(&pad, s, &g.mode, i, 30)));
-        let fire = act.iter().any(|(s, g)| g.inputs.iter().any(|(i, a)| a.contains(&"fire".to_string()) && pressed(&pad, s, &g.mode, i, 30)));
-        assert!(jump && fire);
-        let (mode, x, _) = act.iter().find(|(_, g)| g.analog.contains(&"Move".to_string())).map(|(s, g)| analog_value(&pad, s, &g.mode, &cal, false)).unwrap();
-        assert_eq!(mode, 6);
-        assert!(x > 0.99);
-        // Deadzone filters small stick movement on uncalibrated pads, skips double-deadzone on calibrated pads.
-        let small = Pad { lx: 4000, ..Default::default() };
-        assert_eq!(analog_value(&small, "left_joystick", "joystick_move", &cal, false).1, 0.0);
-        assert!(analog_value(&small, "left_joystick", "joystick_move", &cal, true).1 > 0.1);
-        // The layer replaces button_diamond: A now selects.
-        let layered = b.active("InGame", &["Aim".to_string()]);
-        assert!(layered.iter().any(|(s, g)| *s == "button_diamond" && g.inputs.iter().any(|(_, a)| a.contains(&"select".to_string()))));
-        assert_eq!(origin("right_trigger", "click"), 129);
+    fn an_action_knows_its_buttons() {
+        let layout = native_layout(CONFIG).unwrap();
+        let of = |set: &str, action: &str, analog| Engine::origins(&layout, layout.set_named(set).unwrap(), action, analog).iter().map(|(s, i)| origin(s.name(), i)).collect::<Vec<_>>();
+        assert_eq!(of("InGame", "jump", false), [114]);
+        assert_eq!(of("InGame", "fire", false), [129]);
+        assert_eq!(of("InGame", "Move", true), [130]);
+        assert_eq!(of("Aim", "select", false), [114], "a layer has buttons of its own");
+        assert!(of("Menu", "jump", false).is_empty());
+        assert!(native_layout(r#""controller_mappings" { "version" "3" }"#).is_none(), "a game without actions keeps its own controller support");
     }
 
     #[test]
@@ -971,7 +775,7 @@ mod tests {
         )
         .unwrap();
         let loaded = load_bindings_from_manifest(manifest.to_str().unwrap()).expect("should load xbox.vdf from manifest");
-        assert!(!loaded.presets.is_empty());
+        assert_eq!(loaded.sets.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

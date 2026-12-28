@@ -461,6 +461,13 @@ impl EpiIntegration {
         self.is_first_frame
     }
 
+    /// The first frame was not painted because the app starts hidden: later
+    /// frames must not reveal the window by themselves.
+    #[cfg(feature = "glow")]
+    pub fn skip_first_show(&mut self) {
+        self.is_first_frame = false;
+    }
+
     pub fn post_rendering(&mut self, window: &winit::window::Window) {
         profiling::function_scope!();
         if core::mem::take(&mut self.is_first_frame) {

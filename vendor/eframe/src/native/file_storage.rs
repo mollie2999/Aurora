@@ -204,7 +204,11 @@ fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
         log::warn!("Failed to create directory {}: {err}", parent_dir.display());
     }
 
-    match std::fs::File::create(file_path) {
+    // Aurora: written beside the old file and then put in its place. A program
+    // that is killed while it writes leaves the old settings, not a part of the
+    // new ones.
+    let new_path = file_path.with_extension("ron.new");
+    match std::fs::File::create(&new_path) {
         Ok(file) => {
             let mut writer = std::io::BufWriter::new(file);
             let config = Default::default();
@@ -215,12 +219,17 @@ fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
                 .and_then(|()| writer.flush().map_err(|err| err.into()))
             {
                 log::warn!("Failed to serialize app state: {err}");
+                return;
+            }
+            drop(writer); // Windows doesn't rename an open file.
+            if let Err(err) = std::fs::rename(&new_path, file_path) {
+                log::warn!("Failed to replace file {}: {err}", file_path.display());
             } else {
                 log::trace!("Persisted to {}", file_path.display());
             }
         }
         Err(err) => {
-            log::warn!("Failed to create file {}: {err}", file_path.display());
+            log::warn!("Failed to create file {}: {err}", new_path.display());
         }
     }
 }

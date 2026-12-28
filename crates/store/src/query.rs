@@ -2,8 +2,9 @@
 //! query engine the Steam store's search and category pages use).
 
 use crate::{Price, Result, StoreClient};
-use model::AppId;
+use model::{AppId, Article};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/";
 
@@ -63,7 +64,7 @@ pub struct Filters {
     pub demos: bool,
     pub soundtracks: bool,
     pub coming_soon: bool,
-    /// Minimum review score (1-9; 7 = "Mostly positive" and up).
+    /// Minimum review score (1-9; 6 = "Mostly positive" and up).
     pub min_review_score: Option<u32>,
     pub hidden_descriptors: Vec<u32>,
 }
@@ -89,12 +90,30 @@ impl Default for Filters {
     }
 }
 
-#[derive(Debug, Clone)]
+/// How closely Steam tells when a game is due.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Due {
+    #[default]
+    Day,
+    Month,
+    Quarter,
+    Year,
+    /// Only the words of `release_text`.
+    Words,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct QueryItem {
     pub app_id: AppId,
     pub name: String,
     pub header: String,
+    /// 616x353.
     pub capsule: Option<String>,
+    /// 231x87, and the tall one of the front page, 374x448.
+    pub small: Option<String>,
+    pub tall: Option<String>,
+    /// The small square one, as in the library.
+    pub icon: Option<String>,
     pub price: Price,
     pub formatted_price: Option<String>,
     /// The price before the discount, as Steam formats it (sales only).
@@ -107,7 +126,7 @@ pub struct QueryItem {
     /// How many reviews.
     pub review_count: u64,
     pub platforms: (bool, bool, bool),
-    /// Release date (unix seconds), 0 if unknown.
+    /// Release date (unix seconds in the time of Steam's store, see [`pacific`]), 0 if unknown.
     pub released: u64,
     /// Steam's top user tags (ids), most applied first.
     pub tags: Vec<u32>,
@@ -116,11 +135,52 @@ pub struct QueryItem {
     /// When an unreleased game is due, as Steam shows it ("Q1 2027",
     /// "Dec 2026", "To be announced"); empty if released.
     pub release_text: String,
+    /// What of `released` holds for an unreleased game.
+    pub due: Due,
     pub is_free: bool,
     /// Its demo, if it has one.
     pub demo: Option<AppId>,
+    /// Steam's number for what it is: 0 a game, 1 a demo, 4 an add-on, 11 a soundtrack.
+    pub kind: u32,
+    /// It can be played in virtual reality; `Some(true)`: only there.
+    pub vr: Option<bool>,
     /// When the discount ends (unix seconds, 0 = no end date or no discount).
     pub discount_ends: u64,
+}
+
+/// As many tags as Steam gives a game.
+pub(crate) const ALL_TAGS: u32 = 20;
+/// The tag "Early Access".
+const EARLY_ACCESS: u32 = 493;
+
+/// The first twelve of all tags of a game. One in early access that has not
+/// got the tag for it from its players begins with it, as on Steam's pages.
+pub(crate) fn tags(early: bool, mut tags: Vec<u32>) -> Vec<u32> {
+    if early && !tags.contains(&EARLY_ACCESS) {
+        tags.insert(0, EARLY_ACCESS);
+    }
+    tags.truncate(12);
+    tags
+}
+
+/// Unix seconds moved to the time of the Pacific coast, where Steam's store
+/// takes the day of a release from. Many games come out in the first hour of a
+/// day there, so summer time counts: from the second Sunday of March to the
+/// first of November, until 2006 from the first of April to the last of October.
+fn pacific(t: u64) -> u64 {
+    let winter = t.saturating_sub(8 * 3600);
+    let (year, month, day) = ymd(winter);
+    // The date of the last Sunday, 0 or less when it was in the month before.
+    let sunday = i64::from(day) - (winter / 86_400 + 4) as i64 % 7;
+    let summer = match month {
+        3 => year >= 2007 && sunday >= 8,
+        4 => year >= 2007 || sunday >= 1,
+        5..=9 => true,
+        10 => year >= 2007 || sunday < 25,
+        11 => year >= 2007 && sunday < 1,
+        _ => false,
+    };
+    if summer { winter + 3600 } else { winter }
 }
 
 /// The query's price filter. Steam ignores fields it doesn't know.
@@ -167,7 +227,7 @@ impl StoreClient {
             "query_name": "Aurora",
             "query": { "start": start, "count": count, "sort": f.sort.id(), "filters": filters },
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
+            "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": ALL_TAGS }
         });
         let resp: Envelope = self
             .http
@@ -233,80 +293,81 @@ impl StoreClient {
         Ok((out, Some(at)))
     }
 
+    /// Steam's answer about apps, packages or bundles (`ids`), with the parts
+    /// that `data` names.
+    pub(crate) async fn get_items<T: DeserializeOwned>(&self, ids: serde_json::Value, data: serde_json::Value) -> Result<Vec<T>> {
+        let input = serde_json::json!({
+            "ids": ids,
+            "context": { "language": self.language, "country_code": self.country.to_uppercase() },
+            "data_request": data,
+        });
+        let request = self.http.get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/").query(&[("input_json", input.to_string())]);
+        let resp: GetItems<T> = request.send().await?.error_for_status()?.json().await?;
+        Ok(resp.response.store_items)
+    }
+
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
     pub async fn items(&self, ids: &[AppId]) -> Result<Vec<QueryItem>> {
         let mut out = Vec::new();
         for chunk in ids.chunks(100) {
-            let input = serde_json::json!({
-                "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
-                "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-                "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
-            });
-            let resp: GetItems = self
-                .http
-                .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
-                .query(&[("input_json", input.to_string())])
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            out.extend(resp.response.store_items.into_iter().filter(|i| i.appid != 0).map(QueryItem::from));
+            let ids = chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect();
+            let data = serde_json::json!({ "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": ALL_TAGS });
+            let found: Vec<RawItem> = self.get_items(ids, data).await?;
+            out.extend(found.into_iter().filter(|i| i.appid != 0).map(QueryItem::from));
         }
         Ok(out)
     }
 
-    /// Names and art for packages (cart lines are packages, not apps).
-    /// (package id, name, header art, first app in it) for each package.
-    pub async fn packages(&self, ids: &[u32]) -> Result<Vec<(u32, String, String, AppId)>> {
-        let input = serde_json::json!({
-            "ids": ids.iter().map(|id| serde_json::json!({ "packageid": id })).collect::<Vec<_>>(),
-            "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_assets": true }
-        });
-        let resp: GetPackages = self
-            .http
-            .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
-            .query(&[("input_json", input.to_string())])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(resp
-            .response
-            .store_items
-            .into_iter()
-            .map(|p| {
-                let art = p
-                    .assets
-                    .as_ref()
-                    .and_then(|a| Some(format!("{ASSETS}{}", a.asset_url_format.as_deref()?.replace("${FILENAME}", a.header.as_deref()?))))
-                    .unwrap_or_else(|| model::art::header(p.included_appids.first().copied().unwrap_or(0)));
-                (if p.id != 0 { p.id } else { p.packageid }, p.name, art, p.included_appids.first().copied().unwrap_or(0))
-            })
-            .collect())
+    /// The name, the header art and the apps of each article (a line of the cart is one).
+    pub async fn articles(&self, articles: &[Article]) -> Result<Vec<(Article, String, String, Vec<AppId>)>> {
+        let found: Vec<RawArticle> = self.get_items(articles.iter().map(id_of).collect(), serde_json::json!({ "include_assets": true })).await?;
+        Ok(found.into_iter().map(named).collect())
     }
 }
 
-#[derive(Deserialize)]
-struct GetItems {
-    response: RawResponse,
+/// How a request names an article.
+pub(crate) fn id_of(article: &Article) -> serde_json::Value {
+    match article {
+        Article::Package(id) => serde_json::json!({ "packageid": id }),
+        Article::Bundle(id) => serde_json::json!({ "bundleid": id }),
+    }
+}
+
+/// The article in an answer: type 1 is a package, 2 a bundle.
+pub(crate) fn article(item_type: u32, id: u32) -> Article {
+    if item_type == 2 { Article::Bundle(id) } else { Article::Package(id) }
+}
+
+/// The address of a picture; Steam names the folder and the file apart.
+pub(crate) fn picture(folder: &str, file: &str) -> String {
+    format!("{ASSETS}{}", folder.replace("${FILENAME}", file))
+}
+
+fn named(i: RawArticle) -> (Article, String, String, Vec<AppId>) {
+    let id = if i.id != 0 { i.id } else { i.packageid };
+    let art = i
+        .assets
+        .as_ref()
+        .and_then(|a| Some(picture(a.asset_url_format.as_deref()?, a.header.as_deref()?)))
+        .unwrap_or_else(|| model::art::header(i.included_appids.first().copied().unwrap_or(0)));
+    (article(i.item_type, id), i.name, art, i.included_appids)
 }
 
 #[derive(Deserialize)]
-struct GetPackages {
-    response: RawPackages,
+struct GetItems<T> {
+    response: Found<T>,
 }
 
 #[derive(Deserialize)]
-struct RawPackages {
+struct Found<T> {
+    #[serde(default = "Vec::new")]
+    store_items: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct RawArticle {
     #[serde(default)]
-    store_items: Vec<RawPackage>,
-}
-
-#[derive(Deserialize)]
-struct RawPackage {
+    item_type: u32,
     /// Steam answers with the package id in `id` (older answers: `packageid`).
     #[serde(default)]
     id: u32,
@@ -322,12 +383,12 @@ struct RawPackage {
 impl From<RawItem> for QueryItem {
     fn from(i: RawItem) -> Self {
         let asset = |file: &Option<String>| -> Option<String> {
-            let fmt = i.assets.as_ref()?.asset_url_format.as_deref()?;
-            Some(format!("{ASSETS}{}", fmt.replace("${FILENAME}", file.as_deref()?)))
+            Some(picture(i.assets.as_ref()?.asset_url_format.as_deref()?, file.as_deref()?))
         };
         let assets = i.assets.as_ref();
         let header = assets.and_then(|a| asset(&a.header)).unwrap_or_else(|| model::art::header(i.appid));
-        let capsule = assets.and_then(|a| asset(&a.main_capsule));
+        let picture = |of: fn(&RawAssets) -> &Option<String>| assets.and_then(|a| asset(of(a)));
+        let (capsule, small, tall) = (picture(|a| &a.main_capsule), picture(|a| &a.small_capsule), picture(|a| &a.hero_capsule));
         let bpo = i.best_purchase_option;
         let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
@@ -335,11 +396,15 @@ impl From<RawItem> for QueryItem {
             None => (i.is_free.unwrap_or(false).then_some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
+        let vr = i.platforms.as_ref().map(|p| &p.vr_support).filter(|vr| vr.vrhmd || vr.vrhmd_only).map(|vr| vr.vrhmd_only);
         QueryItem {
             app_id: i.appid,
             name: i.name,
             header,
             capsule,
+            small,
+            tall,
+            icon: assets.and_then(|a| a.community_icon.as_deref()).map(|hash| model::art::icon(i.appid, hash)),
             price: Price {
                 initial: initial.or(final_),
                 final_,
@@ -347,23 +412,27 @@ impl From<RawItem> for QueryItem {
                 currency: String::new(),
                 formatted: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
                 formatted_initial: bpo.as_ref().and_then(|b| b.formatted_original_price.clone()),
+                lowest: bpo.as_ref().and_then(|b| b.lowest.told(b.discount_pct.unwrap_or(0).into(), &b.formatted_final_price)),
             },
             formatted_price: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
             formatted_original: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone()),
             package_id: bpo.as_ref().and_then(|b| b.packageid),
             giftable: bpo.as_ref().and_then(|b| b.user_can_purchase_as_gift).unwrap_or(false),
-            discount_ends: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.active_discounts.iter().filter_map(|d| d.discount_end_date).filter(|d| *d > 0).min()).unwrap_or(0),
+            discount_ends: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).map_or(0, |b| sale_end(&b.active_discounts)),
             review_label: reviews.as_ref().map(|r| r.review_score_label.clone()).filter(|l| !l.is_empty()),
             review_percent: reviews.as_ref().map(|r| r.percent_positive).unwrap_or(0),
             review_score: reviews.as_ref().map(|r| r.review_score).unwrap_or(0),
             review_count: reviews.as_ref().map(|r| r.review_count).unwrap_or(0),
             platforms: i.platforms.map(|p| (p.windows, p.mac, p.steamos_linux)).unwrap_or((true, false, false)),
-            released: i.release.as_ref().and_then(|r| r.steam_release_date.or(r.original_release_date)).unwrap_or(0),
-            tags: i.tagids,
+            released: i.release.as_ref().and_then(|r| r.steam_release_date.or(r.original_release_date)).map_or(0, pacific),
+            tags: tags(i.is_early_access, i.tagids),
             coming_soon: i.release.as_ref().and_then(|r| r.is_coming_soon).unwrap_or(false),
             release_text: i.release.as_ref().filter(|r| r.is_coming_soon == Some(true)).map(release_text).unwrap_or_default(),
+            due: i.release.as_ref().map(due).unwrap_or_default(),
             is_free: i.is_free.unwrap_or(false),
             demo: i.related_items.and_then(|r| r.demo_appid.first().copied()),
+            kind: i.kind,
+            vr,
         }
     }
 }
@@ -387,9 +456,11 @@ struct RawMeta {
 }
 
 #[derive(Deserialize)]
-struct RawItem {
+pub(crate) struct RawItem {
     #[serde(default)]
     appid: AppId,
+    #[serde(default, rename = "type")]
+    kind: u32,
     #[serde(default)]
     name: String,
     assets: Option<RawAssets>,
@@ -399,6 +470,8 @@ struct RawItem {
     release: Option<RawRelease>,
     #[serde(default)]
     tagids: Vec<u32>,
+    #[serde(default)]
+    is_early_access: bool,
     is_free: Option<bool>,
     related_items: Option<RawRelated>,
 }
@@ -412,13 +485,25 @@ struct RawRelease {
     coming_soon_display: Option<String>,
 }
 
+fn due(r: &RawRelease) -> Due {
+    let told = r.custom_release_date_message.as_deref().is_some_and(|m| !m.trim().is_empty());
+    match r.coming_soon_display.as_deref().unwrap_or("date_full") {
+        _ if told || r.steam_release_date.unwrap_or(0) == 0 => Due::Words,
+        "date_year" => Due::Year,
+        "date_quarter" => Due::Quarter,
+        "date_month" => Due::Month,
+        "text_comingsoon" | "text_tba" => Due::Words,
+        _ => Due::Day,
+    }
+}
+
 /// An unreleased game's due date the way Steam words it.
 fn release_text(r: &RawRelease) -> String {
     if let Some(m) = r.custom_release_date_message.as_deref().filter(|m| !m.trim().is_empty()) {
         return m.trim().to_string();
     }
     let Some(t) = r.steam_release_date.filter(|t| *t > 0) else { return "Coming soon".into() };
-    let (y, m, d) = ymd(t);
+    let (y, m, d) = ymd(pacific(t));
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let month = MONTHS[(m as usize).saturating_sub(1).min(11)];
     match r.coming_soon_display.as_deref().unwrap_or("date_full") {
@@ -448,7 +533,7 @@ fn ymd(t: u64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod release_tests {
-    use super::{RawRelease, release_text, ymd};
+    use super::{Due, RawRelease, due, pacific, release_text, ymd};
     fn r(t: u64, display: &str, msg: Option<&str>) -> RawRelease {
         RawRelease { steam_release_date: Some(t), original_release_date: None, is_coming_soon: Some(true), custom_release_date_message: msg.map(String::from), coming_soon_display: Some(display.into()) }
     }
@@ -461,6 +546,24 @@ mod release_tests {
         assert_eq!(release_text(&r(1_700_000_000, "date_year", None)), "2023");
         assert_eq!(release_text(&r(1_700_000_000, "date_full", Some("Early 2027"))), "Early 2027");
         assert_eq!(release_text(&r(0, "date_full", None)), "Coming soon");
+        let kind = |display, message| due(&r(1_700_000_000, display, message));
+        assert_eq!(["date_full", "date_month", "date_quarter", "date_year", "text_tba"].map(|d| kind(d, None)), [Due::Day, Due::Month, Due::Quarter, Due::Year, Due::Words]);
+        assert_eq!([kind("date_full", Some("Early 2027")), due(&r(0, "date_full", None))], [Due::Words; 2]);
+        // The night of the 15th in Europe is the evening of the 14th at Steam.
+        assert_eq!(release_text(&r(1_799_978_400, "date_full", None)), "14 Jan 2027");
+    }
+
+    #[test]
+    fn a_release_has_the_day_of_the_pacific_coast() {
+        // Portal and Clair Obscur came out in the first minute of a summer day, Cyberpunk 2077 on a winter afternoon.
+        assert_eq!([1_191_999_660, 1_745_478_027, 1_607_558_400].map(|t| ymd(pacific(t))), [(2007, 10, 10), (2025, 4, 24), (2020, 12, 9)]);
+        // 23:30 in winter time belongs to the next day while it is summer time.
+        let day = |t: u64| ymd(pacific(t)).2;
+        // 7 and 8 March, 31 October and 1 November 2026.
+        assert_eq!([1_772_955_000, 1_773_041_400, 1_793_518_200, 1_793_604_600].map(day), [7, 9, 1, 1]);
+        // 1 and 2 April, 28 and 29 October 2006.
+        assert_eq!([1_143_963_000, 1_144_049_400, 1_162_107_000, 1_162_193_400].map(day), [1, 3, 29, 29]);
+        assert_eq!(pacific(0), 0);
     }
 }
 
@@ -474,7 +577,10 @@ struct RawRelated {
 struct RawAssets {
     asset_url_format: Option<String>,
     header: Option<String>,
+    community_icon: Option<String>,
     main_capsule: Option<String>,
+    small_capsule: Option<String>,
+    hero_capsule: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -486,13 +592,36 @@ struct RawPurchase {
     formatted_final_price: Option<String>,
     formatted_original_price: Option<String>,
     user_can_purchase_as_gift: Option<bool>,
+    #[serde(flatten)]
+    lowest: RawLowest,
     #[serde(default)]
     active_discounts: Vec<RawDiscount>,
 }
 
+/// The lowest price of the last 30 days, and whether it stands in the place of the percentage.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct RawLowest {
+    hide_discount_pct_for_compliance: bool,
+    formatted_lowest_recent_price: Option<String>,
+}
+
+impl RawLowest {
+    /// See [`Price::lowest`]. `now` is the price itself.
+    pub(crate) fn told(&self, discount: u32, now: &Option<String>) -> Option<String> {
+        let hidden = self.hide_discount_pct_for_compliance && discount > 0;
+        hidden.then(|| self.formatted_lowest_recent_price.clone().or(now.clone())).flatten()
+    }
+}
+
 #[derive(Deserialize)]
-struct RawDiscount {
+pub(crate) struct RawDiscount {
     discount_end_date: Option<u64>,
+}
+
+/// When the first of these discounts ends, 0 if none has a date.
+pub(crate) fn sale_end(discounts: &[RawDiscount]) -> u64 {
+    discounts.iter().filter_map(|d| d.discount_end_date).filter(|d| *d > 0).min().unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -520,6 +649,16 @@ struct RawPlatforms {
     mac: bool,
     #[serde(default)]
     steamos_linux: bool,
+    #[serde(default)]
+    vr_support: RawVr,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVr {
+    #[serde(default)]
+    vrhmd: bool,
+    #[serde(default)]
+    vrhmd_only: bool,
 }
 
 #[cfg(test)]
@@ -527,12 +666,33 @@ mod package_tests {
     use super::*;
 
     #[test]
+    fn an_item_says_what_it_is_and_whether_it_is_for_a_headset() {
+        // Cut down from the answers for a soundtrack, for SUPERHOT VR and for one that has both.
+        let read = |json: &str| QueryItem::from(serde_json::from_str::<RawItem>(json).unwrap());
+        let music = read(r#"{"appid":1,"type":11,"platforms":{"windows":true,"vr_support":{}}}"#);
+        assert_eq!((music.kind, music.vr), (11, None));
+        assert_eq!(read(r#"{"appid":1,"platforms":{"windows":true,"vr_support":{"vrhmd":true,"vrhmd_only":true}}}"#).vr, Some(true));
+        assert_eq!(read(r#"{"appid":1,"platforms":{"windows":true,"vr_support":{"vrhmd":true}}}"#).vr, Some(false));
+    }
+
+    #[test]
     fn only_free_items_are_free() {
         // Trimmed from a real IStoreBrowseService/GetItems answer (country KZ).
         let json = r#"{"response":{"store_items":[{"appid":4165890,"type":10,"name":"Steam Frame"},{"appid":570,"type":0,"name":"Dota 2","is_free":true}]}}"#;
-        let r: GetItems = serde_json::from_str(json).unwrap();
+        let r: GetItems<RawItem> = serde_json::from_str(json).unwrap();
         let labels: Vec<String> = r.response.store_items.into_iter().map(|i| QueryItem::from(i).price.label()).collect();
         assert_eq!(labels, ["", "Free"]);
+    }
+
+    #[test]
+    fn early_access_comes_first_unless_players_gave_the_tag() {
+        let tags = |early: bool, ids: Vec<u32>| QueryItem::from(serde_json::from_value::<RawItem>(serde_json::json!({ "appid": 1, "is_early_access": early, "tagids": ids })).unwrap()).tags;
+        // Bodycam, and ARK: Survival Ascended, which has it among the last of its tags.
+        assert_eq!(tags(true, vec![1663, 4175]), [493, 1663, 4175]);
+        let mut all: Vec<u32> = (1..20).collect();
+        all.push(493);
+        assert_eq!(tags(true, all), (1..13).collect::<Vec<_>>());
+        assert_eq!(tags(false, vec![19]), [19]);
     }
 
     #[test]
@@ -566,11 +726,18 @@ mod package_tests {
     }
 
     #[test]
-    fn reads_package_ids_from_id() {
+    fn reads_the_articles_of_a_cart() {
         // Trimmed from a real IStoreBrowseService/GetItems answer.
-        let json = r#"{"response":{"store_items":[{"item_type":1,"id":244390,"success":1,"name":"Rust","appid":252490,"included_appids":[252490],"best_purchase_option":{"packageid":244390}}]}}"#;
-        let r: GetPackages = serde_json::from_str(json).unwrap();
-        let p = &r.response.store_items[0];
-        assert_eq!((p.id, p.name.as_str(), p.included_appids.clone()), (244390, "Rust", vec![252490]));
+        let json = r#"{"response":{"store_items":[
+            {"item_type":1,"id":244390,"success":1,"name":"Rust","appid":252490,"included_appids":[252490],"best_purchase_option":{"packageid":244390}},
+            {"item_type":2,"id":32470,"success":1,"name":"Cyberpunk 2077: Ultimate Edition","included_appids":[1091500,2138330],
+             "assets":{"asset_url_format":"steam/bundles/32470/x/${FILENAME}?t=1","header":"y/header_ratio.jpg"}}]}}"#;
+        let r: GetItems<RawArticle> = serde_json::from_str(json).unwrap();
+        let mut found = r.response.store_items.into_iter().map(named);
+        assert_eq!(found.next(), Some((Article::Package(244390), "Rust".into(), model::art::header(252490), vec![252490])));
+        let picture = format!("{ASSETS}steam/bundles/32470/x/y/header_ratio.jpg?t=1");
+        assert_eq!(found.next(), Some((Article::Bundle(32470), "Cyberpunk 2077: Ultimate Edition".into(), picture, vec![1091500, 2138330])));
+        // Steam leaves the list out when it knows none of them.
+        assert!(serde_json::from_str::<GetItems<RawArticle>>(r#"{"response":{}}"#).unwrap().response.store_items.is_empty());
     }
 }

@@ -1,0 +1,41 @@
+[meta]
+id = "steam-desktop"
+name = "Steam Desktop"
+version = "0.1.0"
+author = "Aurora"
+description = "The colors, sizes and controls of the Steam desktop client. Work in progress: some pages still have Aurora's own layout."
+
+[theme]
+base = "NEVKO"
+dark = true
+widget_style = "steam"
+weight_preset = "balanced"
+radius = 2
+
+bg = "#171D25"
+chrome = "#171D25"
+surface = "#23262E"
+surface_hover = "#3D4450"
+raised = "#2F333B"
+border = "#2D323D"
+
+text = "#DCDEDF"
+text_dim = "#8B929A"
+text_faint = "#67707B"
+
+accent = "#1A9FFF"
+accent_2 = "#00BBFF"
+on_accent = "#FFFFFF"
+
+play = "#59BF40"
+online = "#6DCFF6"
+in_game = "#A1F410"
+away = "#4C91AC"
+danger = "#D75A5A"
+discount = "#4C6B22"
+
+[fonts]
+light = "assets/fonts/NotoSans-Light.ttf"
+regular = "assets/fonts/NotoSans-Regular.ttf"
+medium = "assets/fonts/NotoSans-Medium.ttf"
+bold = "assets/fonts/NotoSans-Bold.ttf"

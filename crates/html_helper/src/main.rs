@@ -8,6 +8,13 @@
 //! Line protocol over stdin / stdout (UTF-8):
 //!   stdin  <- `LOAD <url>` | `SIZE <w> <h>` | `CLOSE`
 //!   stdout -> `READY` | `START <0|1> <url>` | `URL <0|1> <url>` | `FINISHED <url>` | `CLOSED`
+//!
+//! `aurora-html-helper --pages` is for Aurora itself instead: see `pages.rs`.
+
+#[cfg(target_os = "linux")]
+mod hidden;
+#[cfg(target_os = "linux")]
+mod pages;
 
 use std::io::{self, Write};
 
@@ -85,6 +92,12 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--pages") {
+        #[cfg(target_os = "linux")]
+        pages::run(picture_file());
+        // The app reads this as "no window" and opens its browser.
+        return emit("CLOSED");
+    }
     let args = parse_args();
     #[cfg(target_os = "linux")]
     linux::run(args);
@@ -95,6 +108,17 @@ fn main() {
         let _ = args;
         emit("CLOSED");
     }
+}
+
+/// The file of `--hidden <number>`, which this process got from the app.
+#[cfg(target_os = "linux")]
+fn picture_file() -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let mut args = std::env::args().skip(2);
+    let number = args.find(|arg| arg == "--hidden").and_then(|_| args.next())?.parse().ok()?;
+    // Nothing else in this process knows the number. The programs that WebKit starts
+    // inherit that one, but not a copy.
+    unsafe { std::fs::File::from_raw_fd(number) }.try_clone().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -184,7 +208,19 @@ mod linux {
         std::ptr::null_mut()
     }
 
-    unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    /// The installed WebKitGTK for GTK 3.
+    pub(super) unsafe fn open_webkit() -> *mut c_void {
+        unsafe {
+            open_any(&[
+                c"libwebkit2gtk-4.1.so.0",
+                c"libwebkit2gtk-4.1.so",
+                c"libwebkit2gtk-4.0.so.37",
+                c"libwebkit2gtk-4.0.so",
+            ])
+        }
+    }
+
+    pub(super) unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
         let p = unsafe { dlsym(handle, name.as_ptr()) };
         if p.is_null() {
             None
@@ -198,12 +234,7 @@ mod linux {
             let glib = open_any(&[c"libglib-2.0.so.0", c"libglib-2.0.so"]);
             let gobj = open_any(&[c"libgobject-2.0.so.0", c"libgobject-2.0.so"]);
             let gtk = open_any(&[c"libgtk-3.so.0", c"libgtk-3.so"]);
-            let wk = open_any(&[
-                c"libwebkit2gtk-4.1.so.0",
-                c"libwebkit2gtk-4.1.so",
-                c"libwebkit2gtk-4.0.so.37",
-                c"libwebkit2gtk-4.0.so",
-            ]);
+            let wk = open_webkit();
             if glib.is_null() || gobj.is_null() || gtk.is_null() || wk.is_null() {
                 return None;
             }
@@ -230,7 +261,7 @@ mod linux {
         }
     }
 
-    fn uri_to_string(ptr: *const c_char) -> Option<String> {
+    pub(super) fn uri_to_string(ptr: *const c_char) -> Option<String> {
         if ptr.is_null() {
             return None;
         }

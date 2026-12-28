@@ -11,6 +11,7 @@
 use crate::app::SteamApp;
 use egui::{Align2, Color32, CornerRadius, Pos2, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportId, pos2, vec2};
 use i18n::t;
+use model::parental::Feature;
 use model::{Persona, PersonaState};
 use std::sync::{Arc, Mutex, mpsc};
 #[cfg(windows)]
@@ -25,7 +26,10 @@ pub enum TrayCmd {
     Menu(f64, f64),
     Page(&'static str),
     Friends,
+    /// A chat in the Friends window (a click on a notification).
+    Chat(crate::builtin::group_chat::ChatTarget),
     Status(PersonaState),
+    Play(model::AppId),
     Exit,
 }
 
@@ -40,6 +44,14 @@ impl From<TrayCmd> for TrayEvent {
     }
 }
 
+/// `aurora --tray` starts without a window (Settings > Interface > start with
+/// the computer).
+pub const START_ARG: &str = "--tray";
+
+/// How many of the games played last the menu offers (like Steam's).
+#[cfg(target_os = "linux")]
+const RECENT: usize = 5;
+
 const MENU_W: f32 = 270.0;
 const MENU_ID: &str = "tray-menu";
 
@@ -52,6 +64,8 @@ struct MenuData {
     online: usize,
     download: Option<String>,
     theme: Theme,
+    /// Parts of Steam that are closed for this account.
+    closed: Vec<Feature>,
 }
 
 /// Shared between the app and the menu window (which paints on its own).
@@ -82,7 +96,8 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(cc: &eframe::CreationContext) -> Self {
+    /// `at_login`: the desktop may still be starting, so wait for its tray.
+    pub fn new(cc: &eframe::CreationContext, at_login: bool) -> Self {
         let ctx = &cc.egui_ctx;
         let (tx, rx) = mpsc::channel();
         #[cfg(windows)]
@@ -113,11 +128,11 @@ impl Tray {
             use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
             let wayland = cc.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Wayland(_)));
             let activator = wayland.then(|| crate::wayland_activate::Activator::new(cc)).flatten();
-            (crate::tray_linux::LinuxTray::spawn(tx.clone(), ctx.clone(), wayland), activator, wayland)
+            (crate::tray_linux::LinuxTray::spawn(tx.clone(), ctx.clone(), wayland, at_login), activator, wayland)
         };
         #[cfg(not(target_os = "linux"))]
         let wayland = false;
-        let _ = ctx;
+        let _ = (ctx, at_login);
         let menu = MenuState { height: 400.0, ..Default::default() };
         Self {
             #[cfg(windows)]
@@ -148,6 +163,11 @@ impl Tray {
         {
             false
         }
+    }
+
+    /// Sends commands as if they were picked in the tray's menu.
+    pub fn sender(&self) -> mpsc::Sender<TrayEvent> {
+        self.tx.lock().unwrap().clone()
     }
 
     /// The main window is a Wayland window.
@@ -204,7 +224,10 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     #[cfg(target_os = "linux")]
     {
         let d = snapshot(app);
-        let info = crate::tray_linux::MenuInfo { signed_in: d.signed_in, name: d.name, state: d.me.state, online: d.online, download: d.download, language: format!("{:?}", i18n::language()) };
+        let mut actions = Vec::new();
+        let env = extensions::Env { state: &app.state, local: &app.local, theme: &app.prefs.theme, zoom: app.prefs.zoom, client: &app.client, actions: &mut actions };
+        let recent = app.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.recent_installed(cx, RECENT)).filter(|_| d.signed_in).unwrap_or_default();
+        let info = crate::tray_linux::MenuInfo { signed_in: d.signed_in, name: d.name, state: d.me.state, online: d.online, download: d.download, language: format!("{:?}", i18n::language()), recent, closed: d.closed };
         if let Some(l) = &mut app.tray.linux {
             l.set_info(info);
         }
@@ -290,6 +313,7 @@ fn snapshot(app: &SteamApp) -> MenuData {
             format!("{pct:.0}%")
         }),
         theme: app.prefs.theme.clone(),
+        closed: [Feature::Store, Feature::Friends, Feature::Profile].into_iter().filter(|part| app.state.closed(*part)).collect(),
     }
 }
 
@@ -310,7 +334,7 @@ fn contents(d: &MenuData, ui: &mut Ui, t: &Theme) -> Option<TrayCmd> {
             ui.label(w::text_semibold("Aurora", 14.0, t.text));
         }
     });
-    if d.signed_in {
+    if d.signed_in && !d.closed.contains(&Feature::Friends) {
         ui.add_space(6.0);
         // Statuses in a 2×2 grid, with their full names.
         let states = [(PersonaState::Online, t.online), (PersonaState::Away, t.away), (PersonaState::Busy, t.danger), (PersonaState::Invisible, t.text_faint)];
@@ -346,6 +370,15 @@ fn contents(d: &MenuData, ui: &mut Ui, t: &Theme) -> Option<TrayCmd> {
         (icons::GEAR, t!("Settings"), TrayCmd::Page("settings")),
     ];
     for (icon, label, cmd) in items {
+        let part = match cmd {
+            TrayCmd::Page("store") => Some(Feature::Store),
+            TrayCmd::Friends => Some(Feature::Friends),
+            TrayCmd::Page("profile") => Some(Feature::Profile),
+            _ => None,
+        };
+        if part.is_some_and(|part| d.closed.contains(&part)) {
+            continue;
+        }
         let extra = match cmd {
             TrayCmd::Friends => (d.online > 0).then(|| t!("{n} online", n = d.online)),
             TrayCmd::Page("downloads") => d.download.clone(),

@@ -22,6 +22,15 @@ pub fn uri(path: &Path) -> String {
     uri
 }
 
+/// [`uri`] for a screenshot of this computer.
+pub fn picture(path: &Path) -> String {
+    match path.to_str() {
+        // The demo has pictures of the store in their place.
+        Some(web) if web.starts_with("https://") => web.into(),
+        _ => uri(path),
+    }
+}
+
 pub fn install(ctx: &egui::Context) {
     ctx.add_bytes_loader(Arc::new(LocalArt));
 }

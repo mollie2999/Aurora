@@ -78,16 +78,28 @@ pub struct Output {
     held: Vec<f32>,
 }
 
+/// The number is for the log: people read the text in their language.
+fn lost(err: i32) -> String {
+    tracing::warn!("PulseAudio error {err} for an open output");
+    "The audio output was lost".into()
+}
+
 impl Output {
     pub fn new(rate: u32, channels: u16) -> Result<Self> {
+        Self::named(rate, channels, c"Trailer")
+    }
+
+    /// `name` stands beside Aurora's in the volume mixer.
+    pub fn named(rate: u32, channels: u16, name: &std::ffi::CStr) -> Result<Self> {
         let api = api().ok_or("PulseAudio isn't available (libpulse-simple)")?;
         let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate, channels: channels as u8 };
         let bytes = |ms: u32| (rate as u64 * channels as u64 * 4 * ms as u64 / 1000) as u32;
         let attr = BufferAttr { maxlength: u32::MAX, tlength: bytes(AHEAD_MS), prebuf: bytes(AHEAD_MS / 4), minreq: u32::MAX, fragsize: u32::MAX };
         let mut err = 0;
-        let s = unsafe { (api.new)(std::ptr::null(), c"Aurora".as_ptr(), PA_STREAM_PLAYBACK, std::ptr::null(), c"Trailer".as_ptr(), &spec, std::ptr::null(), &attr, &mut err) };
+        let s = unsafe { (api.new)(std::ptr::null(), c"Aurora".as_ptr(), PA_STREAM_PLAYBACK, std::ptr::null(), name.as_ptr(), &spec, std::ptr::null(), &attr, &mut err) };
         if s.is_null() {
-            return Err(format!("couldn't open the audio output (PulseAudio error {err})"));
+            tracing::warn!("PulseAudio error {err} for a new output");
+            return Err("Couldn't open the audio output".into());
         }
         Ok(Self { api, s, rate: rate.max(1), channels, written: 0, last: 0.0, volume: 1.0, scratch: Vec::new(), running: false, held: Vec::new() })
     }
@@ -96,7 +108,7 @@ impl Output {
         let mut err = 0;
         let us = unsafe { (self.api.latency)(self.s, &mut err) };
         if us == u64::MAX {
-            return Err(format!("audio output lost (PulseAudio error {err})"));
+            return Err(lost(err));
         }
         Ok(us * self.rate as u64 / 1_000_000)
     }
@@ -116,11 +128,11 @@ impl Output {
 
     pub fn write(&mut self, samples: &[f32]) -> Result<()> {
         if !self.running {
-            self.held.extend(samples.iter().map(|s| s * self.volume));
+            self.held.extend_from_slice(samples);
             return Ok(());
         }
-        self.scratch.clear();
-        self.scratch.extend(samples.iter().map(|s| s * self.volume));
+        self.scratch.resize(samples.len(), 0.0);
+        crate::engine::copy_scaled(&mut self.scratch, samples, self.volume);
         self.send()
     }
 
@@ -132,7 +144,7 @@ impl Output {
         let mut err = 0;
         let r = unsafe { (self.api.write)(self.s, samples.as_ptr().cast(), samples.len() * 4, &mut err) };
         if r < 0 {
-            return Err(format!("audio output lost (PulseAudio error {err})"));
+            return Err(lost(err));
         }
         self.written += (samples.len() / self.channels.max(1) as usize) as u64;
         self.scratch = samples;
@@ -149,11 +161,10 @@ impl Output {
     /// Send what was held; the server plays once enough is buffered.
     pub fn start(&mut self) -> Result<()> {
         self.running = true;
-        self.scratch = std::mem::take(&mut self.held);
-        let r = self.send();
-        self.held = std::mem::take(&mut self.scratch);
+        self.scratch.resize(self.held.len(), 0.0);
+        crate::engine::copy_scaled(&mut self.scratch, &self.held, self.volume);
         self.held.clear();
-        r
+        self.send()
     }
 
     /// Later writes wait for [`start`](Self::start); what the server already
@@ -175,7 +186,7 @@ impl Output {
     }
 
     pub fn set_volume(&mut self, v: f32) -> Result<()> {
-        self.volume = v.clamp(0.0, 1.0);
+        self.volume = crate::engine::clamp_gain(v);
         Ok(())
     }
 

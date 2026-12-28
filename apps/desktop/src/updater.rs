@@ -3,7 +3,7 @@
 //! "Restart to update" (or it installs on the next start, like Steam).
 //!
 //! Uses GitHub's public API with no token: nothing secret ships in the app.
-//! While the repository is private the check finds nothing and stays quiet.
+//! A repository without a release counts as up to date.
 
 use crate::app::SteamApp;
 use egui::{Align, Layout, Ui};
@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
+
+#[path = "steam/update.rs"]
+mod steam;
+pub(crate) use steam::{banner as steam_banner, settings as steam_settings, show_banner as show_steam_banner};
 
 const REPO: &str = "mollie2999/Aurora";
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -31,10 +35,12 @@ pub struct Release {
 pub enum Status {
     Idle,
     Checking,
-    UpToDate,
+    /// Whether this version is one of the releases, which has a page then.
+    UpToDate(bool),
     Available(Release),
     Downloading(Release, f32),
     Ready(Release, PathBuf, String),
+    /// What failed and why, as a sentence for the player.
     Failed(String),
 }
 
@@ -373,7 +379,7 @@ pub fn check(ctx: egui::Context, manual: bool) {
             Ok(Some(r)) if is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
                 let skipped = g.settings.skipped.as_deref() == Some(&r.version) && !manual;
                 if skipped {
-                    Status::UpToDate
+                    Status::UpToDate(true)
                 } else if g.settings.auto && is_installed() {
                     if manual {
                         g.open = true;
@@ -389,10 +395,10 @@ pub fn check(ctx: egui::Context, manual: bool) {
                     Status::Available(r)
                 }
             }
-            Ok(_) => Status::UpToDate,
+            Ok(latest) => up_to_date(latest.as_ref()),
             Err(e) => {
                 tracing::debug!("update check: {e}");
-                if manual { Status::Failed(e) } else { Status::Idle }
+                if manual { Status::Failed(t!("Couldn't check for updates: {error}", error = e)) } else { Status::Idle }
             }
         };
         // Asked from the menu: always say how it went, like Steam does.
@@ -401,6 +407,11 @@ pub fn check(ctx: egui::Context, manual: bool) {
         }
         ctx.request_repaint();
     });
+}
+
+/// Nothing newer than this version is out. `latest`: the newest release.
+fn up_to_date(latest: Option<&Release>) -> Status {
+    Status::UpToDate(latest.is_some_and(|r| !is_newer(env!("CARGO_PKG_VERSION"), &r.version)))
 }
 
 fn download(ctx: egui::Context, r: Release) {
@@ -424,7 +435,7 @@ fn download(ctx: egui::Context, r: Release) {
                 save(&g.settings);
                 Status::Ready(r, path, sha256)
             }
-            Err(e) => Status::Failed(e),
+            Err(e) => Status::Failed(t!("Download failed: {error}", error = e)),
         };
         ctx.request_repaint();
     });
@@ -468,7 +479,7 @@ struct ApiAsset {
 
 async fn latest() -> Result<Option<Release>, String> {
     let resp = http().get(format!("https://api.github.com/repos/{REPO}/releases/latest")).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
-    // Private repository or no release yet.
+    // No release yet, or a private repository.
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -580,26 +591,35 @@ async fn fetch_setup(r: &Release, progress: impl Fn(f32)) -> Result<(PathBuf, St
     Ok((dst, want))
 }
 
-/// Close the app and let the setup replace it, then it starts again.
-fn restart_to_update(app: &mut SteamApp, ctx: &egui::Context, setup: &std::path::Path, expected_sha256: &str) {
-    if let Ok(mut g) = STATE.lock() {
-        g.settings.pending = None;
-        save(&g.settings);
+/// Let the setup of the update that is ready replace this copy, which exits
+/// now. The new one starts by itself. False if there is no such setup, which the
+/// window with the update says then.
+pub(crate) fn install() -> bool {
+    let mut g = STATE.lock().unwrap();
+    let Status::Ready(_, setup, sha256) = g.status.clone() else { return false };
+    g.settings.pending = None;
+    save(&g.settings);
+    drop(g);
+    let runs = run_setup(&setup, &sha256);
+    if !runs {
+        let mut g = STATE.lock().unwrap();
+        g.status = Status::Failed(t!("The update that was downloaded can't be installed. Try again to download it once more.").into());
+        g.open = true;
     }
-    if run_setup(setup, expected_sha256) {
-        app.exiting = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
+    runs
 }
 
 /// The update window: what's new, and install now or later.
 fn window(app: &mut SteamApp, ctx: &egui::Context) {
+    if ui::steam(&app.prefs.theme) && steam::window(app, ctx) {
+        return;
+    }
     let t = app.prefs.theme.clone();
     let status = STATE.lock().unwrap().status.clone();
     let (release, ready) = match &status {
-        Status::Available(r) | Status::Downloading(r, _) => (r.clone(), None),
-        Status::Ready(r, p, sha) => (r.clone(), Some((p.clone(), sha.clone()))),
-        Status::Checking | Status::UpToDate | Status::Failed(_) => {
+        Status::Available(r) | Status::Downloading(r, _) => (r.clone(), false),
+        Status::Ready(r, ..) => (r.clone(), true),
+        Status::Checking | Status::UpToDate(_) | Status::Failed(_) => {
             // The answer to "Check for updates…".
             let mut close = false;
             ui::widgets::modal(ctx, egui::Id::unique("update-check")).show(ctx, |ui| {
@@ -611,8 +631,8 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 let text = match &status {
                     Status::Checking => t!("Checking for updates…").to_string(),
-                    Status::UpToDate => t!("Your Aurora client is already up to date ({v}).", v = env!("CARGO_PKG_VERSION")),
-                    Status::Failed(e) => t!("Couldn't check for updates: {error}", error = e),
+                    Status::UpToDate(_) => t!("Your Aurora client is already up to date ({v}).", v = env!("CARGO_PKG_VERSION")),
+                    Status::Failed(e) => e.clone(),
                     _ => String::new(),
                 };
                 ui.add(egui::Label::new(w::text(text, 13.5, t.text_dim)).wrap());
@@ -657,7 +677,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
             if ui.link(w::text(t!("Release page"), 12.5, t.accent)).clicked() {
                 crate::links::open_http(&release.page);
             }
-            if let (None, Status::Available(r)) = (&ready, &status) {
+            if let (false, Status::Available(r)) = (ready, &status) {
                 ui.label(w::text("·", 12.5, t.text_faint));
                 if ui.link(w::text(t!("Skip this version"), 12.5, t.text_dim)).clicked() {
                     if let Ok(mut g) = STATE.lock() {
@@ -671,17 +691,18 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                match (&ready, &status) {
-                    (Some((setup, sha)), _) => {
+                match (ready, &status) {
+                    (true, _) => {
                         if w::button(ui, &t, Some(icons::REFRESH), t!("Restart and update"), w::Kind::Primary, w::Size::Md).clicked() {
-                            restart_to_update(app, ctx, setup, sha);
-                            close = true;
+                            // Closed first: it opens again if this comes to nothing.
+                            STATE.lock().unwrap().open = false;
+                            app.update_after_saves(ctx);
                         }
                         if w::button(ui, &t, None, t!("On next start"), w::Kind::Ghost, w::Size::Md).on_hover_text(t!("It installs the next time you open Aurora")).clicked() {
                             close = true;
                         }
                     }
-                    (None, Status::Available(r)) => {
+                    (false, Status::Available(r)) => {
                         if is_installed() {
                             if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Download and install"), w::Kind::Primary, w::Size::Md).clicked() {
                                 download(ctx.clone(), r.clone());
@@ -782,11 +803,11 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
         let line = match &status {
             Status::Idle => t!("Version {v}", v = env!("CARGO_PKG_VERSION")),
             Status::Checking => t!("Checking for updates…").to_string(),
-            Status::UpToDate => t!("You're up to date ({v})", v = env!("CARGO_PKG_VERSION")),
+            Status::UpToDate(_) => t!("You're up to date ({v})", v = env!("CARGO_PKG_VERSION")),
             Status::Available(r) => t!("Version {v} is available", v = r.version),
             Status::Downloading(r, f) => t!("Downloading {v}… {pct}%", v = r.version, pct = (f * 100.0) as u32),
             Status::Ready(r, _, _) => t!("Version {v} is ready to install", v = r.version),
-            Status::Failed(e) => t!("Couldn't check for updates: {error}", error = e),
+            Status::Failed(e) => e.clone(),
         };
         ui.label(w::text(line, 13.0, t.text_dim));
         if !is_installed() {
@@ -821,6 +842,26 @@ mod tests {
         assert_eq!(plain(line), "compact Workshop filters (#17)");
         assert_eq!(plain("**bold** and `code`"), "bold and code");
         assert_eq!(plain("no links here"), "no links here");
+    }
+
+    #[test]
+    fn a_restart_for_an_update_needs_its_setup() {
+        let ready = |status| super::STATE.lock().unwrap().status = status;
+        assert!(!super::install(), "nothing was downloaded");
+        let release = super::Release { version: "9.9.9".into(), notes: String::new(), page: String::new(), setup_url: String::new(), setup_name: String::new(), sums_url: None };
+        ready(super::Status::Ready(release, "/nowhere/Aurora-Setup.exe".into(), "0".repeat(64)));
+        assert!(!super::install(), "it has gone, so Aurora stays open");
+        let mut state = super::STATE.lock().unwrap();
+        assert!(matches!(state.status, super::Status::Failed(_)) && state.open, "and says why");
+        (state.status, state.open) = (super::Status::Idle, false);
+    }
+
+    #[test]
+    fn a_repository_without_a_release_is_no_error() {
+        let release = |version: &str| super::Release { version: version.into(), notes: String::new(), page: String::new(), setup_url: String::new(), setup_name: String::new(), sums_url: None };
+        assert!(matches!(super::up_to_date(None), super::Status::UpToDate(false)));
+        assert!(matches!(super::up_to_date(Some(&release("0.1.0"))), super::Status::UpToDate(false)), "older than this version");
+        assert!(matches!(super::up_to_date(Some(&release(env!("CARGO_PKG_VERSION")))), super::Status::UpToDate(true)));
     }
 
     #[test]

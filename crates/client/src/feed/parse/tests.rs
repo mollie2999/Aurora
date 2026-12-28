@@ -333,6 +333,8 @@ fn reads_community_cards() {
     assert_eq!(review.hours, "168.7 hrs on record");
     assert_eq!(review.when, "Posted: November 12");
     assert_eq!(review.text, "too hard\nstill playing");
+    // Letters of HTML with the tabs and the day, as the page counts them.
+    assert_eq!((review.markup, review.pictured), (88, false));
     assert_eq!((review.votes_up, review.funny, review.comments), (1579, 6, 8));
     assert_eq!(review.author, 76561197960266731);
 
@@ -462,6 +464,16 @@ fn reads_a_hub_in_another_language() {
     let shot = &posts[4];
     assert_eq!((shot.file_id, shot.votes_up, shot.comments, shot.title.as_str()), (903, 3599, 582, ""));
     assert_eq!(shot.images.len(), 1);
+}
+
+#[test]
+fn the_button_to_give_an_award_knows_artwork_in_every_language() {
+    let card = |n: u32| format!(r#"<div class="apphub_Card modalContentLink ugc" data-modal-content-url="https://steamcommunity.com/sharedfiles/filedetails/?id=5" data-appid="10" data-publishedfileid="5">
+        <div class="apphub_CardContentType">Иллюстрация</div><img class="apphub_CardContentPreviewImage" src="https://images.steamusercontent.com/ugc/1/A/" width="1024" height="1365">
+        <a href="javascript:void(0)" onClick="PublishedFileAward( '5', {n} )">Наградить</a></div>"#);
+    let kinds = [3, 5].map(|n| parse_explore(&card(n))[0].kind);
+    assert_eq!(kinds, [PostKind::Artwork, PostKind::Screenshot]);
+    assert_eq!(parse_explore(&card(3))[0].shape, (1024, 1365));
 }
 
 #[test]

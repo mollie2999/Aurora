@@ -31,7 +31,8 @@ pub fn drag_area(ui: &mut Ui, rect: Rect, can_maximize: bool) {
         return;
     }
     // One id per drag area (a window can have several, e.g. Friends & Chat).
-    let resp = ui.interact(rect, Id::unique(("window-drag", rect.min.x as i32, rect.min.y as i32)), Sense::click_and_drag());
+    // The Tab key passes it by: there is nothing to do or to see on it.
+    let resp = ui.interact(rect, Id::unique(("window-drag", rect.min.x as i32, rect.min.y as i32)), Sense::CLICK | Sense::DRAG);
     if resp.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
@@ -41,8 +42,36 @@ pub fn drag_area(ui: &mut Ui, rect: Rect, can_maximize: bool) {
 }
 
 pub fn toggle_maximized(ctx: &egui::Context) {
-    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
+    ctx.send_viewport_cmd(ViewportCommand::Maximized(!fills_screen(ctx)));
+}
+
+/// Whether the window is maximized or fullscreen. On Hyprland the system
+/// reports every window as maximized. The Steam interface looks different when
+/// it is, so there the width of the window has to agree.
+/// shortcut: a maximized window keeps its border on Hyprland, so up to 8 points
+/// may be missing. A border over 4 needs the state that `hyprctl` tells.
+pub fn fills_screen(ctx: &egui::Context) -> bool {
+    static HYPRLAND: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_lowercase().contains("hyprland")));
+    let reliable = !*HYPRLAND || !ui::steam_in(ctx);
+    ctx.input(|i| {
+        let v = i.viewport();
+        let whole = reliable || v.monitor_size.is_some_and(|m| i.content_rect().width() >= m.x - 8.0);
+        v.fullscreen == Some(true) || v.maximized == Some(true) && whole
+    })
+}
+
+/// Brings an open window to the front. On Wayland a program can only ask for
+/// that with a token of the desktop, but Hyprland takes the wish on its own
+/// socket. False where nothing could be done.
+pub fn to_front(ctx: &egui::Context, wayland: bool, id: egui::ViewportId, title: &str) -> bool {
+    ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    #[cfg(target_os = "linux")]
+    if wayland {
+        return crate::hyprland::is_available()
+            && crate::hyprland::bring_to_front(std::process::id(), title).inspect_err(|e| tracing::warn!("{e}")).is_ok();
+    }
+    let _ = (wayland, title);
+    true
 }
 
 fn trim_after_frame_id() -> Id {
@@ -287,11 +316,12 @@ fn button(ui: &mut Ui, t: &Theme, icon: &str, height: f32, close: bool) -> egui:
 
 /// Invisible handles on the window edges for resizing (not when maximized).
 pub fn resize_handles(ctx: &egui::Context) {
-    if system_frame(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(ctx) || fills_screen(ctx) {
         return;
     }
     let screen = ctx.content_rect();
-    let (e, c) = (8.0, 16.0);
+    // Steam's scroll bars end 4 points from the edge of the window.
+    let (e, c) = if ui::steam_in(ctx) { (4.0, 16.0) } else { (8.0, 16.0) };
     let (l, r, tp, b) = (screen.left(), screen.right(), screen.top(), screen.bottom());
     // Keep clear of the minimize / maximize / close buttons in the top-right.
     let buttons = 3.0 * 46.0 + 8.0;
@@ -314,11 +344,11 @@ pub fn resize_handles(ctx: &egui::Context) {
             .default_size(rect.size())
             .constrain(false)
             .show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::drag());
+                let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::DRAG);
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(cursor);
                 }
-                if resp.drag_started() {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
                     ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
                 }
             });
@@ -327,11 +357,14 @@ pub fn resize_handles(ctx: &egui::Context) {
 
 /// Subtle bottom-right resize corner grip for floating resizable windows.
 pub fn resize_grip(ctx: &egui::Context, t: &Theme) {
-    if system_frame(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(ctx) || fills_screen(ctx) {
         return;
     }
     let rect = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("window-resize-grip", ctx.viewport_id()))));
+    if ui::steam(t) {
+        return crate::steam::shell::grip(&p, rect.right_bottom());
+    }
     let stroke = egui::Stroke::new(1.5, t.text_faint.gamma_multiply(0.65));
     let br = rect.right_bottom();
     for offset in [4.5f32, 8.5, 12.5] {
@@ -355,11 +388,12 @@ pub fn border(ctx: &egui::Context, t: &Theme) {
 /// thin edge strips sit on top of the window's content.
 pub fn resize_edges(ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    if system_frame(&ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(&ctx) || fills_screen(&ctx) {
         return;
     }
     let screen = ctx.content_rect();
-    let (e, c) = (5.0, 12.0);
+    // As in [`resize_handles`]: clear of Steam's scroll bars, and as large as its grip.
+    let (e, c) = if ui::steam_in(&ctx) { (4.0, 16.0) } else { (5.0, 12.0) };
     let (l, r, tp, b) = (screen.left(), screen.right(), screen.top(), screen.bottom());
     let buttons = 3.0 * 46.0 + 8.0;
     let handles = [
@@ -371,11 +405,11 @@ pub fn resize_edges(ui: &mut Ui) {
         (Rect::from_min_size(egui::pos2(r - c, b - c), Vec2::splat(c)), ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
     ];
     for (i, (rect, dir, cursor)) in handles.into_iter().enumerate() {
-        let resp = ui.interact(rect, Id::unique(("resize-edge", ctx.viewport_id(), i)), Sense::drag());
+        let resp = ui.interact(rect, Id::unique(("resize-edge", ctx.viewport_id(), i)), Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ctx.set_cursor_icon(cursor);
         }
-        if resp.drag_started() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
         }
     }
@@ -385,6 +419,23 @@ pub fn resize_edges(ui: &mut Ui) {
 mod tests {
     use super::*;
     use egui::{Context, Event, PointerButton, Pos2, RawInput, ViewportInfo, pos2};
+
+    #[test]
+    fn the_first_tab_goes_to_something_that_can_be_seen() {
+        let ctx = Context::default();
+        let mut focused = false;
+        for i in 0..3 {
+            let tab = Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 440.0))), focused: true, events: if i == 1 { vec![tab] } else { vec![] }, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                drag_area(ui, Rect::from_min_size(Pos2::ZERO, vec2(700.0, 30.0)), false);
+                resize_handles(ui.ctx());
+                focused = ui.button("first").has_focus();
+            });
+            out.textures_delta.clear();
+        }
+        assert!(focused);
+    }
 
     #[test]
     fn system_frame_removes_our_own_chrome() {
@@ -534,5 +585,193 @@ mod tests {
         let _ = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
         let (_, _, cursor) = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
         assert_eq!(cursor, CursorIcon::ResizeVertical);
+    }
+
+    fn run_chrome_frame(
+        ctx: &Context,
+        size: Vec2,
+        events: Vec<Event>,
+        btn_pos: Pos2,
+    ) -> (bool, Vec<ViewportCommand>) {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            ViewportInfo {
+                maximized: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut clicked = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                drag_area(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(size.x, 56.0)), true);
+                let resp = ui.interact(
+                    Rect::from_center_size(btn_pos, vec2(120.0, 34.0)),
+                    Id::unique("chrome-test-btn"),
+                    Sense::click(),
+                );
+                clicked = resp.clicked();
+            });
+            resize_handles(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let cmds = out
+            .viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .map(|v| v.commands)
+            .unwrap_or_default();
+        (clicked, cmds)
+    }
+
+    #[test]
+    fn drag_and_resize_work_on_first_attempt_and_recover_after_synthetic_release() {
+        let ctx = Context::default();
+        let size = vec2(1000.0, 700.0);
+        let btn_pos = pos2(200.0, 300.0);
+
+        // Warm up once, then simulate losing focus mid-interaction and pointer leaving.
+        let _ = run_chrome_frame(&ctx, size, vec![], btn_pos);
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::WindowFocused(false),
+                Event::PointerGone,
+                Event::WindowFocused(true),
+            ],
+            btn_pos,
+        );
+
+        // First drag on the titlebar starts window drag immediately.
+        let drag_start = pos2(300.0, 24.0);
+        let drag_move = pos2(315.0, 24.0);
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(drag_start),
+                Event::PointerButton { pos: drag_start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        let (_, cmds) = run_chrome_frame(
+            &ctx,
+            size,
+            vec![Event::PointerMoved(drag_move)],
+            btn_pos,
+        );
+        assert!(cmds.contains(&ViewportCommand::StartDrag), "expected StartDrag on first titlebar drag, got {cmds:?}");
+
+        // Synthetic release (simulating eframe releasing Primary after StartDrag).
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![Event::PointerButton { pos: drag_move, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            btn_pos,
+        );
+
+        // Very next single click on a UI button succeeds on the first click.
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton { pos: btn_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        let (clicked, _) = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton { pos: btn_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        assert!(clicked, "UI button was not clicked on first attempt after titlebar drag");
+
+        // First drag on a resize edge starts BeginResize immediately.
+        let edge_start = pos2(500.0, 698.0);
+        let edge_move = pos2(500.0, 712.0);
+        let (_, cmds_press) = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(edge_start),
+                Event::PointerButton { pos: edge_start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        let (_, cmds_move) = run_chrome_frame(
+            &ctx,
+            size,
+            vec![Event::PointerMoved(edge_move)],
+            btn_pos,
+        );
+        assert!(
+            cmds_press.contains(&ViewportCommand::BeginResize(ResizeDirection::South))
+                || cmds_move.contains(&ViewportCommand::BeginResize(ResizeDirection::South)),
+            "expected BeginResize(South) on first edge drag, got press={cmds_press:?}, move={cmds_move:?}"
+        );
+
+        // Synthetic release after BeginResize, followed by immediate button click.
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![Event::PointerButton { pos: edge_move, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            btn_pos,
+        );
+        let _ = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton { pos: btn_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        let (clicked, _) = run_chrome_frame(
+            &ctx,
+            size,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton { pos: btn_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+            btn_pos,
+        );
+        assert!(clicked, "UI button was not clicked on first attempt after resize drag");
+    }
+
+    #[test]
+    fn double_click_titlebar_still_toggles_maximized() {
+        let ctx = Context::default();
+        let size = vec2(1000.0, 700.0);
+        let btn_pos = pos2(200.0, 300.0);
+        let title_pos = pos2(300.0, 24.0);
+
+        let _ = run_chrome_frame(&ctx, size, vec![Event::PointerMoved(title_pos)], btn_pos);
+        for _ in 0..2 {
+            let _ = run_chrome_frame(
+                &ctx,
+                size,
+                vec![Event::PointerButton { pos: title_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                btn_pos,
+            );
+            let (_, cmds) = run_chrome_frame(
+                &ctx,
+                size,
+                vec![Event::PointerButton { pos: title_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                btn_pos,
+            );
+            if cmds.contains(&ViewportCommand::Maximized(true)) {
+                return;
+            }
+        }
+        panic!("double-clicking titlebar drag_area did not emit ViewportCommand::Maximized(true)");
     }
 }

@@ -1,7 +1,8 @@
 //! Calling the engine interface of Valve's steamclient (loaded by `sys`).
 //!
-//! Slot numbers are for the pinned build only (see `layout`): Valve reorders
-//! these interfaces between builds, so nothing here may run on another one.
+//! Valve reorders these interfaces between builds, so nothing here may run on a
+//! file that `sys::check_build` doesn't accept. A slot used here for the first
+//! time has to be added to `sys::slots` too.
 
 use crate::sys::{self, Lib, class_name};
 use std::ffi::{c_char, c_int, c_void};
@@ -10,7 +11,7 @@ use std::path::Path;
 /// `IClientEngine` (CLIENTENGINE_INTERFACE_VERSION005) slots, recovered from
 /// this build's `CSteamClient` vtable: the three that open the `Steam3Master`
 /// IPC server, and the assert strings in slots 5 and 12.
-mod layout {
+pub mod layout {
     pub const CREATE_STEAM_PIPE: usize = 0;
     pub const CREATE_GLOBAL_USER: usize = 2;
     /// Getters shaped `(hUser, hPipe) -> object` (lookup under the engine lock).
@@ -47,7 +48,7 @@ fn engine(lib: &Lib) -> Result<*mut c_void, String> {
     }
     match class_name(e).as_deref() {
         Some(c) if c == sys::ENGINE_CLASS => Ok(e),
-        other => Err(format!("unexpected engine class {other:?}: not the pinned build")),
+        other => Err(format!("{}: unexpected engine class {other:?}", sys::UNSUPPORTED)),
     }
 }
 
@@ -82,7 +83,7 @@ fn hold() {
 /// `IClientUser` slots in this build, named from the ("IClientUser",
 /// "<method>") strings its IPC wrappers pass; signatures from how each one
 /// serializes its arguments and reply.
-mod user {
+pub mod user {
     pub const GETTER: usize = 8; // IClientEngine::GetIClientUser(hUser, hPipe)
     pub const LOG_ON: usize = 1; // EResult LogOn(CSteamID)
     pub const LOG_OFF: usize = 3; // void LogOff()
@@ -92,14 +93,14 @@ mod user {
 }
 
 /// `IClientFriends` slots in this build, named the same way as [`user`]'s.
-mod friends {
+pub mod friends {
     pub const GETTER: usize = 13; // IClientEngine::GetIClientFriends(hUser, hPipe)
     pub const GET_PERSONA_STATE: usize = 4; // EPersonaState GetPersonaState()
     pub const SET_PERSONA_STATE: usize = 5; // void SetPersonaState(EPersonaState)
 }
 
 /// `IClientUtils` slots in this build, named the same way as [`user`]'s.
-mod utils {
+pub mod utils {
     pub const GETTER: usize = 14; // IClientEngine::GetIClientUtils(hPipe)
     pub const SET_CURRENT_UI_MODE: usize = 34; // void SetCurrentUIMode(EUIMode)
     pub const GET_CURRENT_UI_MODE: usize = 35; // EUIMode GetCurrentUIMode()
@@ -371,6 +372,7 @@ pub fn serve(root: &Path) -> Result<(), String> {
 }
 
 pub fn probe(root: &Path) -> Result<(), String> {
+    sys::check_listed(&root.join(sys::ENGINE_FILE))?;
     let lib = Lib::open(root)?;
     let (e, pipe, user) = global_instance(&lib)?;
     for &i in layout::USER_GETTERS {

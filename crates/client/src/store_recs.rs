@@ -47,7 +47,17 @@ pub async fn load(conn: &Connection, language: &str) -> StoreRecommendations {
         .await
         .map(|r| r.tags.iter().map(|t| (t.tagid(), t.name().to_string())).collect())
         .unwrap_or_default();
-    StoreRecommendations { queues, friends, tags }
+    let preferences = conn.call::<_, CStoreGetStorePreferencesResponse>("Store.GetStorePreferences#1", &CStoreGetStorePreferencesRequest::default()).await;
+    let languages = preferences.ok().and_then(|r| r.preferences).map(|p| languages(p.primary_language.unwrap_or(-1), p.secondary_languages())).unwrap_or_default();
+    StoreRecommendations { queues, friends, tags, languages }
+}
+
+/// Steam's number of the main language and a bit for each other one.
+fn languages(main: i32, others: u64) -> Vec<String> {
+    let name = |n: usize| model::STEAM_LANGUAGES.get(n).map(|l| l.to_string());
+    let main = usize::try_from(main).ok();
+    let others = (0..64).filter(|n| others >> n & 1 == 1 && Some(*n) != main);
+    main.into_iter().chain(others).filter_map(name).collect()
 }
 
 async fn queues(conn: &Connection) -> Vec<(String, Vec<AppId>)> {
@@ -58,4 +68,17 @@ async fn queues(conn: &Connection) -> Vec<(String, Vec<AppId>)> {
         out.push((id.to_string(), queue(conn, kind).await));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::languages;
+
+    #[test]
+    fn the_main_language_comes_first() {
+        // French, and English and French among the others.
+        assert_eq!(languages(2, 0b101), ["french", "english"]);
+        assert_eq!(languages(-1, 0b1), ["english"]);
+        assert!(languages(-1, 1 << 63).is_empty());
+    }
 }

@@ -1,7 +1,15 @@
-//! Ordered Steam controller documents and the legacy bindings shared by the
-//! desktop editor and the game bridge.
+//! Steam's controller layouts: the document with its limits, what a command
+//! does, the layout ready to run ([`layout`]), the engine that runs it
+//! ([`engine`]) and the changes an editor makes ([`edit`]).
 use crate::{Obj, Value};
 use std::collections::HashMap;
+
+mod edit;
+pub mod engine;
+mod keys;
+pub mod layout;
+
+pub use keys::{all_keys, key_code, key_linux, key_name, key_steam};
 
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SETS: usize = 64;
@@ -9,6 +17,8 @@ pub const MAX_BINDINGS_PER_SET: usize = 256;
 pub const MAX_BINDINGS: usize = 2048;
 pub const MAX_ACTIONS: usize = 4096;
 pub const MAX_ACTIONS_PER_INPUT: usize = 64;
+/// Groups, activators and their settings of a file, all together. The largest of Steam's own files has 269.
+pub const MAX_PARTS: usize = 16_384;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LayoutError {
@@ -23,7 +33,11 @@ pub enum LayoutError {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct LayoutDocument(Obj);
+pub struct LayoutDocument {
+    root: Obj,
+    /// Steam's name of the language that texts of the file are wanted in.
+    language: &'static str,
+}
 
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -45,8 +59,13 @@ impl Count {
     }
 }
 
-/// Steam stores binding commands in ordered activators with duplicate keys.
-pub fn commands(input: &Obj) -> impl Iterator<Item = &str> {
+/// A text as a file can hold it: one that starts like a `#token` would be looked up in the texts of the file.
+fn plain_text(text: &str) -> &str {
+    text.trim().trim_start_matches('#').trim_start()
+}
+
+/// Every command of an input, whatever makes it act.
+fn commands(input: &Obj) -> impl Iterator<Item = &str> {
     input.obj("activators").into_iter().flat_map(Obj::iter).filter_map(|(_, act)| {
         act.as_obj()?.obj("bindings")
     }).flat_map(Obj::iter).filter_map(|(key, value)| {
@@ -60,85 +79,72 @@ impl LayoutDocument {
             return Err(LayoutError::Limit);
         }
         let root = crate::parse(text.strip_prefix('\u{feff}').unwrap_or(text))?;
-        let mappings = root.obj("controller_mappings").ok_or(LayoutError::MissingMappings)?;
-        let doc = Self(root.clone());
-        doc.validate(mappings)?;
+        root.obj("controller_mappings").ok_or(LayoutError::MissingMappings)?;
+        let doc = Self::of(root);
+        doc.validate(doc.mappings())?;
         // The canonical encoding must fit the same on-disk limit.
         if doc.write().len() > MAX_BYTES {
             return Err(LayoutError::Limit);
         }
-        Ok(Self(root))
+        Ok(doc)
+    }
+
+    fn of(root: Obj) -> Self {
+        Self { root, language: "english" }
+    }
+
+    /// Take the texts of the file in this language where it has them.
+    pub fn speak(&mut self, language: &'static str) {
+        self.language = language;
     }
 
     pub fn automatic() -> Self {
-        Self(Obj::default().with_obj("controller_mappings", Obj::default()
+        Self::of(Obj::default().with_obj("controller_mappings", Obj::default()
             .with("version", "3").with("controller_type", "controller_xboxone")))
     }
 
     pub fn write(&self) -> String {
-        crate::write(&self.0)
+        crate::write(&self.root)
     }
 
     pub fn mappings(&self) -> &Obj {
-        self.0.obj("controller_mappings").expect("validated layout root")
+        self.root.obj("controller_mappings").expect("validated layout root")
+    }
+
+    /// A text of the file, or what stands behind its `#token`: in the wanted language, in English, in any other.
+    pub fn said<'a>(&'a self, text: &'a str) -> Option<&'a str> {
+        let Some(token) = text.strip_prefix('#') else { return Some(text) };
+        let texts = self.mappings().obj("localization")?;
+        let named = [self.language, "english"].into_iter().filter_map(|lang| texts.obj(lang));
+        named.chain(texts.iter().filter_map(|(_, lang)| lang.as_obj())).find_map(|lang| lang.str(token).filter(|s| !s.is_empty()))
+    }
+
+    /// A text of the mappings such as `title` or `description`.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.said(self.mappings().str(key).filter(|text| !text.is_empty())?)
     }
 
     pub fn title(&self) -> Option<&str> {
-        let raw = self.mappings().str("title").filter(|title| !title.is_empty())?;
-        if let Some(token) = raw.strip_prefix('#') {
-            if let Some(loc) = self.mappings().obj("localization") {
-                if let Some(val) = loc
-                    .obj("english")
-                    .and_then(|lang| lang.str(token))
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(val);
-                }
-                for (_, lang_val) in loc.iter() {
-                    if let Some(val) = lang_val
-                        .as_obj()
-                        .and_then(|lang| lang.str(token))
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(val);
-                    }
-                }
-            }
-            return None;
-        }
-        Some(raw)
+        self.text("title")
+    }
+
+    fn mappings_mut(&mut self) -> &mut Obj {
+        let mut entries = self.root.0.iter_mut();
+        entries.find_map(|(k, v)| match v {
+            Value::Obj(o) if k.eq_ignore_ascii_case("controller_mappings") => Some(o),
+            _ => None,
+        }).expect("validated layout root")
     }
 
     pub fn set_title(&mut self, title: &str) {
-        let (_, Value::Obj(mappings)) = self
-            .0
-            .0
-            .iter_mut()
-            .find(|(k, v)| k.eq_ignore_ascii_case("controller_mappings") && v.as_obj().is_some())
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        let clean: String = title.chars().filter(|c| !c.is_control()).take(128).collect();
-        mappings.0.retain(|(key, _)| !key.eq_ignore_ascii_case("title"));
-        if !clean.trim().is_empty() {
-            mappings.0.push(("title".into(), Value::Str(clean.trim().to_string())));
-        }
+        self.set_text("title", title, 128);
     }
 
-    pub fn clear_binding(&mut self, input: Control) {
-        let (_, Value::Obj(mappings)) = self
-            .0
-            .0
-            .iter_mut()
-            .find(|(k, v)| k.eq_ignore_ascii_case("controller_mappings") && v.as_obj().is_some())
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        if let Some((_, Value::Obj(bindings))) = mappings.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("aurora_bindings")) {
-            bindings.0.retain(|(key, _)| !key.eq_ignore_ascii_case(input.name()));
-        }
+    /// Write a text of the mappings. An empty one goes.
+    pub fn set_text(&mut self, key: &str, text: &str, most: usize) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).take(most).collect();
+        let clean = plain_text(&clean);
+        self.mappings_mut().put(key, (!clean.is_empty()).then(|| Value::Str(clean.into())));
     }
 
     /// Collect all distinct `(action_set, action_name)` pairs defined or
@@ -174,14 +180,19 @@ impl LayoutDocument {
     fn validate(&self, m: &Obj) -> Result<(), LayoutError> {
         let mut groups = HashMap::new();
         let mut definitions = Count::default();
+        let mut parts = 0;
         let mut sets = 0;
         let mut references = 0;
         let mut expanded = Count::default();
         for (_, value) in m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("group")) {
             let Some(group) = value.as_obj() else { continue };
             let mut count = Count::default();
+            let size = |o: &Obj, key: &str| o.obj(key).map_or(0, |o| o.0.len());
+            parts += 1 + size(group, "settings") + size(group, "bindings");
             for (_, input) in group.obj("inputs").into_iter().flat_map(Obj::iter) {
                 let actions = input.as_obj().map_or(0, |input| commands(input).count());
+                let activators = input.as_obj().and_then(|input| input.obj("activators")).into_iter().flat_map(Obj::iter);
+                parts += activators.map(|(_, act)| 1 + act.as_obj().map_or(0, |act| size(act, "settings"))).sum::<usize>();
                 if actions > MAX_ACTIONS_PER_INPUT {
                     return Err(LayoutError::Limit);
                 }
@@ -195,6 +206,9 @@ impl LayoutDocument {
             }
             definitions.add(count);
             definitions.check(MAX_BINDINGS)?;
+            if parts > MAX_PARTS {
+                return Err(LayoutError::Limit);
+            }
             if let Some(id) = group.str("id") {
                 groups.insert(id, count);
             }
@@ -242,70 +256,7 @@ impl LayoutDocument {
             Some((Control::named(name)?, Output::parse(value.as_str()?)?))
         })
     }
-
-    pub fn set_binding(&mut self, input: Control, output: &Output) {
-        let (_, Value::Obj(mappings)) = self.0.0.iter_mut().find(|(k, v)| k.eq_ignore_ascii_case("controller_mappings") && v.as_obj().is_some()).unwrap() else {
-            unreachable!()
-        };
-        if mappings.obj("aurora_bindings").is_none() {
-            mappings.0.retain(|(key, _)| !key.eq_ignore_ascii_case("aurora_bindings"));
-            mappings.0.push(("aurora_bindings".into(), Value::Obj(Obj::default())));
-        }
-        let (_, Value::Obj(bindings)) = mappings.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("aurora_bindings")).unwrap() else {
-            unreachable!()
-        };
-        bindings.0.retain(|(key, _)| !key.eq_ignore_ascii_case(input.name()));
-        bindings.0.push((input.name().into(), Value::Str(output.encode())));
-    }
-
-    /// Compile Steam's simple legacy groups from the default preset. Aurora
-    /// overrides apply last. Native Steam Input presets use their own actions.
-    pub fn legacy_map(&self) -> LegacyMap {
-        let mut map = LegacyMap::default();
-        let m = self.mappings();
-        let groups: HashMap<_, _> = m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("group"))
-            .filter_map(|(_, v)| { let group = v.as_obj()?; Some((group.str("id")?, group)) }).collect();
-        let presets = || m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset")).filter_map(|(_, v)| v.as_obj());
-        let preset = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
-        for (id, raw) in preset.and_then(|p| p.obj("group_source_bindings")).into_iter().flat_map(Obj::iter) {
-            let mut words = raw.as_str().unwrap_or_default().split_whitespace();
-            let Some(source) = words.next() else { continue };
-            if words.next() != Some("active") {
-                continue;
-            }
-            let Some(group) = groups.get(id) else { continue };
-            if let Some(control) = Control::from_steam(source, "") {
-                let output = match group.str("mode") {
-                    Some("absolute_mouse" | "relative_mouse" | "mouse_joystick") => Some(Output::MouseMove),
-                    Some("joystick_move") if Control::stick(source).is_some() && group.obj("gameactions").is_none() => {
-                        let swap = group.path(&["settings"]).and_then(|s| s.str("output_joystick")) == Some("1");
-                        Some(Output::Pad(if swap { Control::RightStick } else { Control::LeftStick }))
-                    }
-                    _ => None,
-                };
-                if let Some(output) = output {
-                    map.0.insert(control, vec![output]);
-                }
-            }
-            for (name, raw) in group.obj("inputs").into_iter().flat_map(Obj::iter) {
-                let Some(control) = Control::from_steam(source, name) else { continue };
-                let Some(input) = raw.as_obj() else { continue };
-                let outputs: Vec<_> = commands(input).filter_map(Output::parse)
-                    .filter(|o| !matches!(o, Output::Native(..))).collect();
-                if !outputs.is_empty() {
-                    map.0.insert(control, outputs);
-                }
-            }
-        }
-        for (input, output) in self.overrides() {
-            map.0.insert(input, vec![output]);
-        }
-        map
-    }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LegacyMap(pub std::collections::BTreeMap<Control, Vec<Output>>);
 
 macro_rules! controls {
     ($($id:ident => ($name:literal, $source:literal, $input:literal)),+ $(,)?) => {
@@ -335,7 +286,7 @@ controls! {
     RB => ("RB", "switch", "right_bumper"),
     LT => ("LT", "left_trigger", "edge"),
     RT => ("RT", "right_trigger", "edge"),
-    L3 => ("L3", "left_joystick", "click"),
+    L3 => ("L3", "joystick", "click"),
     R3 => ("R3", "right_joystick", "click"),
     Start => ("Start", "switch", "button_escape"),
     Back => ("Back", "switch", "button_menu"),
@@ -343,16 +294,16 @@ controls! {
     Down => ("D-pad ↓", "dpad", "dpad_south"),
     Left => ("D-pad ←", "dpad", "dpad_west"),
     Right => ("D-pad →", "dpad", "dpad_east"),
-    L4 => ("L4", "switch", "button_back_left"),
-    R4 => ("R4", "switch", "button_back_right"),
-    L5 => ("L5", "switch", "button_back_left2"),
-    R5 => ("R5", "switch", "button_back_right2"),
-    LeftStick => ("Left stick", "left_joystick", ""),
+    L4 => ("L4", "switch", "button_back_left_upper"),
+    R4 => ("R4", "switch", "button_back_right_upper"),
+    L5 => ("L5", "switch", "button_back_left"),
+    R5 => ("R5", "switch", "button_back_right"),
+    LeftStick => ("Left stick", "joystick", ""),
     RightStick => ("Right stick", "right_joystick", ""),
-    LeftStickUp => ("LS ↑", "left_joystick", "dpad_north"),
-    LeftStickDown => ("LS ↓", "left_joystick", "dpad_south"),
-    LeftStickLeft => ("LS ←", "left_joystick", "dpad_west"),
-    LeftStickRight => ("LS →", "left_joystick", "dpad_east"),
+    LeftStickUp => ("LS ↑", "joystick", "dpad_north"),
+    LeftStickDown => ("LS ↓", "joystick", "dpad_south"),
+    LeftStickLeft => ("LS ←", "joystick", "dpad_west"),
+    LeftStickRight => ("LS →", "joystick", "dpad_east"),
     RightStickUp => ("RS ↑", "right_joystick", "dpad_north"),
     RightStickDown => ("RS ↓", "right_joystick", "dpad_south"),
     RightStickLeft => ("RS ←", "right_joystick", "dpad_west"),
@@ -368,12 +319,23 @@ impl Control {
             "LEFT_STICK" => Some(Self::L3), "RIGHT_STICK" => Some(Self::R3),
             "DPAD_UP" => Some(Self::Up), "DPAD_DOWN" => Some(Self::Down),
             "DPAD_LEFT" => Some(Self::Left), "DPAD_RIGHT" => Some(Self::Right),
-            _ => None,
+            other => Self::ALL.iter().copied().find(|c| c.xinput() == Some(other)),
         })
     }
 
-    fn stick(source: &str) -> Option<Self> {
-        Self::from_steam(source, "").filter(|c| matches!(c, Self::LeftStick | Self::RightStick))
+    /// Steam's name of the button of an Xbox controller.
+    fn xinput(self) -> Option<&'static str> {
+        Some(match self {
+            Self::A => "A", Self::B => "B", Self::X => "X", Self::Y => "Y",
+            Self::LB => "SHOULDER_LEFT", Self::RB => "SHOULDER_RIGHT", Self::LT => "TRIGGER_LEFT", Self::RT => "TRIGGER_RIGHT",
+            Self::L3 => "JOYSTICK_LEFT", Self::R3 => "JOYSTICK_RIGHT", Self::Start => "START", Self::Back => "SELECT",
+            Self::Up => "DPAD_UP", Self::Down => "DPAD_DOWN", Self::Left => "DPAD_LEFT", Self::Right => "DPAD_RIGHT",
+            Self::LeftStickUp => "LSTICK_UP", Self::LeftStickDown => "LSTICK_DOWN",
+            Self::LeftStickLeft => "LSTICK_LEFT", Self::LeftStickRight => "LSTICK_RIGHT",
+            Self::RightStickUp => "RSTICK_UP", Self::RightStickDown => "RSTICK_DOWN",
+            Self::RightStickLeft => "RSTICK_LEFT", Self::RightStickRight => "RSTICK_RIGHT",
+            Self::LeftStick | Self::RightStick | Self::Gyro | Self::L4 | Self::R4 | Self::L5 | Self::R5 => return None,
+        })
     }
 
     pub fn button(self) -> u16 {
@@ -386,7 +348,7 @@ impl Control {
     }
 
     pub fn pad_output(self) -> bool {
-        self.button() != 0 || matches!(self, Self::LT | Self::RT | Self::LeftStick | Self::RightStick)
+        self.xinput().is_some() || matches!(self, Self::LeftStick | Self::RightStick)
     }
 
     pub fn vector(self) -> bool {
@@ -394,6 +356,7 @@ impl Control {
     }
 }
 
+/// What a command does.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Output {
     Unassigned,
@@ -403,7 +366,25 @@ pub enum Output {
     Wheel(i8),
     MouseMove,
     Native(String, String),
+    /// Change to an action set. Sets and layers are counted from 1, in the order of the file.
+    Set(usize),
+    AddLayer(usize),
+    RemoveLayer(usize),
+    HoldLayer(usize),
+    /// Another group for a source while the command lasts.
+    Shift(layout::Source, String),
+    /// Move the pointer to a place of the screen, in 32767ths, and back when it ends.
+    Cursor(u16, u16, bool),
+    /// Turn the camera by degrees over milliseconds.
+    Turn(i32, u32),
+    /// Look down by the first angle, wait the milliseconds, look up by the second.
+    Horizon(i32, u32, i32),
+    Screenshot,
+    /// A command that Aurora does not carry out, as the file has it.
+    Other(String),
 }
+
+const MOUSE_BUTTONS: [(u8, &str); 5] = [(1, "LEFT"), (2, "RIGHT"), (3, "MIDDLE"), (4, "BACK"), (5, "FORWARD")];
 
 impl Output {
     pub fn parse(command: &str) -> Option<Self> {
@@ -419,13 +400,16 @@ impl Output {
             }
             "key_press" => key_code(value).map(Self::Key),
             "mouse_button" => match value.to_ascii_uppercase().as_str() {
-                "LEFT" | "1" => Some(Self::MouseButton(1)),
-                "RIGHT" | "2" => Some(Self::MouseButton(2)),
-                "MIDDLE" | "3" => Some(Self::MouseButton(3)),
-                "4" => Some(Self::MouseButton(4)),
-                "5" => Some(Self::MouseButton(5)),
                 "WHEEL_UP" => Some(Self::Wheel(1)),
                 "WHEEL_DOWN" => Some(Self::Wheel(-1)),
+                name => {
+                    let named = MOUSE_BUTTONS.iter().find(|(n, s)| *s == name || n.to_string() == name);
+                    named.map(|(n, _)| Self::MouseButton(*n))
+                }
+            },
+            "mouse_wheel" => match value.to_ascii_uppercase().as_str() {
+                "SCROLL_UP" => Some(Self::Wheel(1)),
+                "SCROLL_DOWN" => Some(Self::Wheel(-1)),
                 _ => None,
             },
             "mouse_move" if value.is_empty() => Some(Self::MouseMove),
@@ -433,19 +417,65 @@ impl Output {
                 let mut names = value.split_whitespace();
                 Some(Self::Native(names.next()?.into(), names.next()?.into()))
             }
+            "mode_shift" => {
+                let mut words = value.split_whitespace();
+                Some(Self::Shift(layout::Source::parse(words.next()?)?, words.next()?.into()))
+            }
+            "controller_action" => Self::controller_action(value),
             _ => None,
         }
     }
 
+    fn controller_action(value: &str) -> Option<Self> {
+        let mut words = value.split_whitespace();
+        let action = words.next()?.to_ascii_lowercase();
+        let mut number = || words.next()?.parse::<i32>().ok();
+        let mut place = || number().and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=MAX_SETS).contains(n));
+        Some(match action.as_str() {
+            "empty_binding" | "empty_sub_command" => Self::Unassigned,
+            "change_preset" => Self::Set(place()?),
+            "add_layer" => Self::AddLayer(place()?),
+            "remove_layer" => Self::RemoveLayer(place()?),
+            "hold_layer" => Self::HoldLayer(place()?),
+            "mouse_position" => {
+                let mut axis = || Some(number()?.clamp(0, 32767) as u16);
+                Self::Cursor(axis()?, axis()?, number().unwrap_or(0) != 0)
+            }
+            "dots_per_360_calibration_spin" => Self::Turn(number()?, number()?.max(0) as u32),
+            "camera_reset" => Self::Horizon(number()?, number()?.max(0) as u32, number()?),
+            "screenshot" => Self::Screenshot,
+            _ => return None,
+        })
+    }
+
+    /// Any command: one that Aurora does not know stays as it is written.
+    pub fn read(command: &str) -> Self {
+        Self::parse(command).unwrap_or_else(|| Self::Other(command.trim().into()))
+    }
+
+    /// The command in Steam's own form.
     pub fn encode(&self) -> String {
         match self {
-            Self::Unassigned => "unassigned".into(),
-            Self::Pad(c) => format!("pad {}", c.name()),
-            Self::Key(k) => format!("key_press VK_{k:02X}"),
-            Self::MouseButton(b) => format!("mouse_button {b}"),
-            Self::Wheel(n) => format!("mouse_button WHEEL_{}", if *n > 0 { "UP" } else { "DOWN" }),
+            Self::Unassigned => "controller_action empty_binding".into(),
+            Self::Pad(c) => c.xinput().map_or_else(|| format!("pad {}", c.name()), |name| format!("xinput_button {name}")),
+            Self::Key(k) => key_steam(*k).map_or_else(|| format!("key_press VK_{k:02X}"), |name| format!("key_press {name}")),
+            Self::MouseButton(b) => {
+                let name = MOUSE_BUTTONS.iter().find(|(n, _)| n == b).map_or("LEFT", |(_, name)| name);
+                format!("mouse_button {name}")
+            }
+            Self::Wheel(n) => format!("mouse_wheel SCROLL_{}", if *n > 0 { "UP" } else { "DOWN" }),
             Self::MouseMove => "mouse_move".into(),
             Self::Native(set, action) => format!("game_action {set} {action}"),
+            Self::Set(n) => format!("controller_action CHANGE_PRESET {n} 1 1"),
+            Self::AddLayer(n) => format!("controller_action add_layer {n} 0 0"),
+            Self::RemoveLayer(n) => format!("controller_action remove_layer {n} 0 0"),
+            Self::HoldLayer(n) => format!("controller_action hold_layer {n} 0 0"),
+            Self::Shift(source, group) => format!("mode_shift {} {group}", source.name()),
+            Self::Cursor(x, y, back) => format!("controller_action MOUSE_POSITION {x} {y} {}", u8::from(*back)),
+            Self::Turn(degrees, ms) => format!("controller_action dots_per_360_calibration_spin {degrees} {ms}"),
+            Self::Horizon(down, ms, up) => format!("controller_action camera_reset {down} {ms} {up}"),
+            Self::Screenshot => "controller_action SCREENSHOT".into(),
+            Self::Other(command) => command.clone(),
         }
     }
 
@@ -462,67 +492,27 @@ impl Output {
             Self::Wheel(_) => "Mouse: Wheel Down".into(),
             Self::MouseMove => "Relative Mouse".into(),
             Self::Native(set, action) => format!("{set} · {action}"),
+            other => other.encode(),
         }
     }
 }
 
-pub fn key_name(vk: u16) -> String {
-    match vk {
-        0x08 => "Backspace".into(),
-        0x09 => "Tab".into(),
-        0x0d => "Enter".into(),
-        0x10 => "Shift".into(),
-        0x11 => "Ctrl".into(),
-        0x12 => "Alt".into(),
-        0x1b => "Esc".into(),
-        0x20 => "Space".into(),
-        0x21 => "Page Up".into(),
-        0x22 => "Page Down".into(),
-        0x23 => "End".into(),
-        0x24 => "Home".into(),
-        0x25 => "Left".into(),
-        0x26 => "Up".into(),
-        0x27 => "Right".into(),
-        0x28 => "Down".into(),
-        0x2d => "Insert".into(),
-        0x2e => "Delete".into(),
-        0x30..=0x39 | 0x41..=0x5a => (vk as u8 as char).to_string(),
-        0x70..=0x87 => format!("F{}", vk - 0x6f),
-        0xba => ";".into(),
-        0xbb => "=".into(),
-        0xbc => ",".into(),
-        0xbd => "-".into(),
-        0xbe => ".".into(),
-        0xbf => "/".into(),
-        0xc0 => "`".into(),
-        0xdb => "[".into(),
-        0xdc => "\\".into(),
-        0xdd => "]".into(),
-        0xde => "'".into(),
-        _ => format!("VK_{vk:02X}"),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn key_code(key: &str) -> Option<u16> {
-    let uppercase = key.to_ascii_uppercase();
-    let name = uppercase.trim_start_matches("KEY_");
-    let code = match name.as_bytes() {
-        [c] if c.is_ascii_alphanumeric() => u16::from(*c),
-        _ => match name {
-            "BACKSPACE" => 0x08, "TAB" => 0x09, "ENTER" | "RETURN" => 0x0d,
-            "SHIFT" | "LSHIFT" => 0x10, "CTRL" | "LCTRL" | "CONTROL" => 0x11,
-            "ALT" | "LALT" => 0x12, "ESC" | "ESCAPE" => 0x1b, "SPACE" => 0x20,
-            "PAGEUP" | "PGUP" => 0x21, "PAGEDOWN" | "PGDN" => 0x22,
-            "END" => 0x23, "HOME" => 0x24,
-            "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
-            "INSERT" => 0x2d, "DELETE" => 0x2e,
-            "SEMICOLON" => 0xba, "EQUAL" | "EQUALS" => 0xbb, "COMMA" => 0xbc,
-            "MINUS" => 0xbd, "PERIOD" => 0xbe, "SLASH" => 0xbf, "BACKQUOTE" => 0xc0,
-            "LEFTBRACKET" => 0xdb, "BACKSLASH" => 0xdc, "RIGHTBRACKET" => 0xdd,
-            "APOSTROPHE" => 0xde,
-            _ if name.starts_with("F") => 0x6f + name[1..].parse::<u16>().ok().filter(|f| (1..=24).contains(f))?,
-            _ => u16::from_str_radix(name.strip_prefix("VK_")?, 16).ok()?,
-        },
-    };
-    (matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x87 | 0xba..=0xc0 | 0xdb..=0xde)).then_some(code)
+    #[test]
+    fn steams_commands_come_back_as_they_were_written() {
+        for command in [
+            "xinput_button SHOULDER_LEFT", "xinput_button LSTICK_UP", "key_press LEFT_CONTROL", "mouse_button FORWARD", "mouse_wheel SCROLL_DOWN",
+            "game_action InGame jump", "mode_shift right_joystick 59", "controller_action CHANGE_PRESET 2 1 1", "controller_action hold_layer 3 0 0",
+            "controller_action MOUSE_POSITION 16360 303 1", "controller_action camera_reset 180 66 90", "controller_action SCREENSHOT",
+        ] {
+            assert_eq!(Output::parse(command).map(|o| o.encode()).as_deref(), Some(command));
+        }
+        assert_eq!(Output::parse("xinput_button select"), Some(Output::Pad(Control::Back)), "Steam writes both cases");
+        assert_eq!(Output::parse("mouse_button 4"), Output::parse("mouse_button BACK"), "an older Aurora counted them");
+        assert_eq!(Output::read("controller_action set_led 1 2 3, , "), Output::Other("controller_action set_led 1 2 3, ,".into()));
+        assert_eq!(Output::parse("controller_action CHANGE_PRESET 999999"), None);
+    }
 }

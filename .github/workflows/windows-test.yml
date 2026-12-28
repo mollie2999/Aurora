@@ -14,6 +14,9 @@ on:
     branches: ["windows-test/**"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Newer rustup refuses a host tuple in rust-toolchain.toml's channel; this
 # picks the same GNU toolchain explicitly (it takes priority over the file).
 env:
@@ -44,7 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: SDL3 (reads PlayStation/Switch controllers for games)
         shell: pwsh

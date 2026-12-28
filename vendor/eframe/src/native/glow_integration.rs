@@ -231,6 +231,12 @@ impl Viewport {
         self.deferred_commands.append(&mut commands);
 
         if let Some(window) = &self.window {
+            let started_wm_drag = self.deferred_commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    egui::ViewportCommand::StartDrag | egui::ViewportCommand::BeginResize(_)
+                )
+            });
             egui_winit::process_viewport_commands(
                 egui_ctx,
                 &mut self.info,
@@ -238,6 +244,13 @@ impl Viewport {
                 window,
                 &mut self.actions_requested,
             );
+            if started_wm_drag && let Some(egui_winit) = &mut self.egui_winit {
+                super::winit_integration::release_primary_after_wm_drag(
+                    egui_ctx,
+                    egui_winit,
+                    self.ids.this,
+                );
+            }
         }
     }
 }
@@ -1008,7 +1021,35 @@ impl GlowWinitRunning<'_> {
         } = full_output;
         pending_deltas.append(textures_delta);
 
+        // Aurora: what a discarded pass put into the font atlas only arrives here, after an
+        // immediate viewport of the next pass has painted, and has uploaded newer glyphs. The old
+        // atlas would go over them and leave holes in every text, so the present one goes up.
+        let font_atlas = egui::TextureId::default();
+        if platform_output.num_completed_passes > 1
+            && glutin.viewports.len() > 1
+            && pending_deltas.set.contains_key(&font_atlas)
+        {
+            let image = integration.egui_ctx.fonts(|fonts| fonts.image());
+            let options = egui::epaint::TextureAtlas::texture_options();
+            pending_deltas.push(font_atlas, egui::epaint::ImageDelta::full(image, options));
+        }
+
         glutin.remove_viewports_not_in(&viewport_output);
+
+        // Aurora: a root window that hides itself in its very first pass
+        // (started in the tray) is never painted, so it never shows.
+        let starts_hidden = viewport_id == ViewportId::ROOT
+            && integration.is_first_frame()
+            && viewport_output.get(&ViewportId::ROOT).is_some_and(|output| {
+                output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::Visible(false)))
+            });
+        if starts_hidden {
+            integration.skip_first_show();
+        }
+        let is_visible = is_visible && !starts_hidden;
 
         let GlutinWindowContext {
             viewports,
@@ -1291,6 +1332,7 @@ impl GlowWinitRunning<'_> {
         //
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
+        let mut lost_focus = false;
 
         match event {
             winit::event::WindowEvent::Focused(focused) => {
@@ -1307,7 +1349,13 @@ impl GlowWinitRunning<'_> {
                     *focused
                 };
 
+                lost_focus = !focused;
                 glutin.focused_viewport = focused.then_some(viewport_id).flatten();
+                // Aurora: a covered window gets no frame on Wayland, and its info would keep the
+                // focus it had in its last one.
+                if let Some(viewport) = viewport_id.and_then(|id| glutin.viewports.get_mut(&id)) {
+                    viewport.info.focused = Some(focused);
+                }
             }
 
             // The reply to `Frame::request_activation_token`. Hold it for the app
@@ -1392,6 +1440,13 @@ impl GlowWinitRunning<'_> {
                     (&viewport.window, &mut viewport.egui_winit)
                 {
                     event_response = self.integration.on_window_event(window, egui_winit, event);
+                    if lost_focus {
+                        super::winit_integration::release_stuck_pointer_buttons(
+                            &self.integration.egui_ctx,
+                            egui_winit,
+                            viewport_id,
+                        );
+                    }
                 }
             } else {
                 log::trace!("Ignoring event: no viewport for {viewport_id:?}");

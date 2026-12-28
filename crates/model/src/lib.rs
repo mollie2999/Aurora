@@ -4,6 +4,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Voice chat: calls, who's in them, and audio settings.
+pub mod parental;
+pub mod voice;
+
 pub type AppId = u32;
 pub type SteamId = u64;
 pub type GroupChatId = u64;
@@ -90,6 +94,76 @@ pub fn account_id(steam_id: SteamId) -> u32 {
     (steam_id & 0xFFFF_FFFF) as u32
 }
 
+/// What Steam knows of a soundtrack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Album {
+    pub artist: String,
+    /// Hash of the picture on the front, for [`art::icon`].
+    pub cover: Option<String>,
+    /// Hashes of the other pictures.
+    pub pictures: Vec<String>,
+    /// In the order of the discs.
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track {
+    pub disc: u32,
+    pub number: u32,
+    pub name: String,
+    pub seconds: u32,
+}
+
+/// The product key that Steam keeps for an app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdKey {
+    /// The menu of the game offers to show it.
+    pub menu: bool,
+    /// Steam shows it before the game starts.
+    #[serde(default)]
+    pub start: bool,
+    /// It may be copied: the game takes a pasted one.
+    pub copy: bool,
+    /// The app that has the key, when it isn't this one.
+    pub of: Option<AppId>,
+    /// Steam's number for the only system the app is for, -1 for several.
+    pub system: i32,
+}
+
+/// A license agreement that has to be accepted before a game can be played.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agreement {
+    /// The name under which Steam remembers the answer ("377160_eula_0").
+    pub id: String,
+    pub url: String,
+    /// It goes up when the text changes, and Steam asks again.
+    pub version: u32,
+    /// Only in these countries. Empty: everywhere.
+    pub countries: Vec<String>,
+}
+
+/// Text that a log doesn't show.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Whether Steam lets the account give up an app, and how the account got it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Removal {
+    /// It was paid for, given or lent. Steam Support takes it off, if anybody.
+    #[default]
+    No,
+    /// It was added with a free license.
+    Free,
+    /// It came with a subscription, which is this app.
+    Subscription(AppId),
+}
+
 /// An app the logged-in account owns, resolved through PICS.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OwnedApp {
@@ -121,10 +195,31 @@ pub struct OwnedApp {
     /// "<hash>/header.jpg" (see [`art::remember`]).
     #[serde(default)]
     pub art: Vec<String>,
+    /// Where the logo stands on the library picture (`None`: Steam's usual place).
+    #[serde(default)]
+    pub logo: Option<LogoPlace>,
+    /// When the game first came out, Unix seconds.
+    #[serde(default)]
+    pub released: Option<u64>,
+    /// Metacritic score, 0 to 100.
+    #[serde(default)]
+    pub metacritic: Option<u8>,
+    /// Steam reviews: the class from 1 (overwhelmingly negative) to 9
+    /// (overwhelmingly positive), 0 without a score, and the percentage of
+    /// positive ones.
+    #[serde(default)]
+    pub reviews: (u8, u8),
     /// When the account acquired the app (the newest license containing it),
     /// Unix seconds. Package-level because Steam exposes license times per package.
     #[serde(default)]
     pub acquired_at: Option<u64>,
+    /// It comes only with the package that every account has: tools, demos and
+    /// free games that nobody added. See [`OwnedApp::listed`].
+    #[serde(default)]
+    pub everyone: bool,
+    /// Whether the account may give it up.
+    #[serde(default)]
+    pub removal: Removal,
     /// Steam's feature categories (1 multi-player, 2 single-player, 9 co-op,
     /// 22 achievements, 23 cloud, 28 full controller support, 30 workshop…).
     #[serde(default)]
@@ -135,10 +230,45 @@ pub struct OwnedApp {
     /// Steam Deck: 0 unknown, 1 unsupported, 2 playable, 3 verified.
     #[serde(default)]
     pub deck: u8,
+    /// SteamOS: 0 unknown, 1 unsupported, 2 compatible.
+    #[serde(default)]
+    pub steam_os: u8,
+    /// Store tag ids, the most used first (19 Action, 492 Indie…).
+    #[serde(default)]
+    pub tags: Vec<u32>,
+    /// Languages of the interface or the subtitles, as Steam writes them ("french").
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub agreements: Vec<Agreement>,
+    #[serde(default)]
+    pub album: Option<Album>,
+    /// Steam has a product key for it, which the player may need.
+    #[serde(default)]
+    pub cd_key: Option<CdKey>,
     /// The install script Steam runs on first launch, relative to the
     /// install folder (app info `extended/installscript`), when declared.
     #[serde(default)]
     pub install_script: Option<String>,
+    /// The Linux build is made for a newer Steam Linux Runtime than scout
+    /// (app info `config/app_mappings`), so it doesn't expect scout's libraries.
+    #[serde(default)]
+    pub newer_linux_runtime: bool,
+    /// Screenshots of the game can't be shared (app info `common/disable_user_media_upload`).
+    #[serde(default)]
+    pub no_media_upload: bool,
+}
+
+/// The place of a game's logo on its library picture, from its app info
+/// (`library_assets/logo_position`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoPlace {
+    /// The edge or corner it keeps to: "BottomLeft", "UpperLeft",
+    /// "CenterCenter", "UpperCenter" or "BottomCenter".
+    pub pin: String,
+    /// Its size in percent of the room for it.
+    pub width: f32,
+    pub height: f32,
 }
 
 /// A game's Steam Cloud setup, from its app info (`ufs`).
@@ -149,6 +279,9 @@ pub struct CloudConfig {
     pub max_files: u32,
     /// Auto-Cloud: folders the game saves into by itself.
     pub save_files: Vec<SaveRule>,
+    /// OS-specific root/path remappings (`ufs/rootoverrides`).
+    #[serde(default)]
+    pub root_overrides: Vec<RootOverride>,
 }
 
 /// One Auto-Cloud rule: files matching `pattern` under `root`/`path`.
@@ -159,6 +292,27 @@ pub struct SaveRule {
     pub path: String,
     pub pattern: String,
     pub recursive: bool,
+}
+
+/// OS-specific override for a Steam Cloud root (`ufs/rootoverrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RootOverride {
+    pub root: String,
+    pub os: String,
+    #[serde(default)]
+    pub os_compare: String,
+    pub use_instead: String,
+    #[serde(default)]
+    pub add_path: String,
+    #[serde(default)]
+    pub path_transforms: Vec<PathTransform>,
+}
+
+/// Prefix replacement inside a `RootOverride` (`pathtransforms`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PathTransform {
+    pub find: String,
+    pub replace: String,
 }
 
 /// What a Steam Cloud sync did, or found.
@@ -172,14 +326,59 @@ pub struct CloudReport {
     pub conflicts: Vec<CloudConflict>,
     /// Files that couldn't be synced, with the reason.
     pub errors: Vec<(String, String)>,
+    /// Files whose newest state only this PC has, because Steam takes no more for this game.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// Files here that Steam Cloud still has to get, those with a conflict included.
+    #[serde(default)]
+    pub waiting: u32,
+    /// Steam's number for the state of the cloud that this is about. Every
+    /// change of a file there gives a new one.
+    #[serde(default)]
+    pub change: u64,
+    /// How many files Steam has, second copies included, and how many it takes (0: not known).
     pub cloud_files: u32,
+    #[serde(default)]
+    pub max_files: u32,
     pub cloud_bytes: u64,
     pub quota_bytes: u64,
     /// Unix seconds.
     pub finished: u64,
-    /// Every file in the cloud, for the file list in Properties.
+    /// Every save in the cloud, for the file list in Properties.
     #[serde(default)]
     pub files: Vec<CloudFile>,
+    /// Computers that aren't done with their saves of this game. Steam only
+    /// tells when the game is about to start here.
+    #[serde(default)]
+    pub elsewhere: Vec<CloudElsewhere>,
+    /// Steam told, so an empty list means that there are none.
+    #[serde(default)]
+    pub asked: bool,
+}
+
+/// A computer whose last save of a game isn't in Steam Cloud yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudElsewhere {
+    pub machine: String,
+    pub state: CloudSession,
+    /// Unix seconds.
+    pub time: u64,
+    /// Steam's number for the kind of device: 1 a PC, 544 a Steam Deck.
+    pub device: i32,
+    /// It is Steam's own client on this computer.
+    #[serde(default)]
+    pub here: bool,
+}
+
+/// How far another computer is with its saves of a game.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloudSession {
+    #[default]
+    Unknown,
+    Running,
+    Uploading,
+    NotUploaded,
+    Suspended,
 }
 
 /// One file in a game's Steam Cloud.
@@ -221,6 +420,13 @@ pub struct DepotInfo {
     pub dlc_app: Option<AppId>,
     /// Shared depot owned by another app (e.g. redistributables).
     pub shared_install: bool,
+    /// The app a borrowed depot belongs to: Steam gives its key and its
+    /// manifests under that app.
+    #[serde(default)]
+    pub from_app: Option<AppId>,
+    /// The lossless files of a soundtrack.
+    #[serde(default)]
+    pub high_quality: bool,
     /// (branch, manifest gid, size in bytes)
     pub manifests: Vec<(String, u64, u64)>,
 }
@@ -275,11 +481,23 @@ pub struct WorkshopTagCategory {
     pub tags: Vec<(String, String)>,
 }
 
+/// What the store sells. Packages and bundles are numbered apart, so the
+/// number alone does not tell two of them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Article {
+    Package(u32),
+    /// Several packages with a discount.
+    Bundle(u32),
+}
+
 /// One line in the shopping cart.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CartLine {
     pub line_item_id: u64,
     pub package_id: u32,
+    /// Not 0 when the line is a bundle: it has no package then.
+    #[serde(default)]
+    pub bundle_id: u32,
     /// Formatted price as Steam shows it.
     pub price: String,
     /// Friend's account id when bought as a gift.
@@ -287,6 +505,12 @@ pub struct CartLine {
     /// A gift (Steam's "This is a gift"), with or without a recipient yet.
     #[serde(default)]
     pub is_gift: bool,
+}
+
+impl CartLine {
+    pub fn article(&self) -> Article {
+        if self.bundle_id != 0 { Article::Bundle(self.bundle_id) } else { Article::Package(self.package_id) }
+    }
 }
 
 /// Live state of one download, as shown on the Downloads page.
@@ -313,6 +537,12 @@ pub struct DownloadStatus {
     /// Bytes per second landing on disk (downloaded, reused or copied).
     #[serde(default)]
     pub disk_speed: u64,
+    /// When it finished or failed (Unix time).
+    #[serde(default)]
+    pub ended: Option<u64>,
+    /// The data comes from a cache server on the home network.
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 impl DownloadStatus {
@@ -375,6 +605,12 @@ impl OwnedApp {
     pub fn is_dlc(&self) -> bool {
         self.kind == "dlc"
     }
+
+    /// Whether Steam lists it in the library before it is installed: no DLC, and
+    /// of what every account has only the tools.
+    pub fn listed(&self) -> bool {
+        !self.is_dlc() && (!self.everyone || self.kind == "tool")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -388,6 +624,18 @@ pub struct LaunchOption {
     /// Beta branch this launch option applies to (`config.betakey`). Empty means default/any branch.
     #[serde(default)]
     pub beta_key: String,
+    /// What it is ("default", "option1", "server"…). Empty or "none": what `description` says.
+    #[serde(default)]
+    pub kind: String,
+    /// "32" or "64": only for a system of that kind. Empty means any.
+    #[serde(default)]
+    pub arch: String,
+    /// Only for who owns this DLC.
+    #[serde(default)]
+    pub dlc: Option<AppId>,
+    /// `description` in other languages, by Steam's name of the language.
+    #[serde(default)]
+    pub localized: Vec<(String, String)>,
 }
 
 impl LaunchOption {
@@ -528,18 +776,32 @@ impl Persona {
 
     /// Launch arguments that join them in their game, if Steam says how.
     pub fn join_args(&self) -> Option<String> {
+        self.join().map(|(_, connect)| connect)
+    }
+
+    /// The same, and whose game it is. That is 0 for the address of a server:
+    /// a running game is told the address then, and not who plays there.
+    pub fn join(&self) -> Option<(SteamId, String)> {
         if let Some(tokens) = self.connect.as_deref().and_then(|c| safe_connect_tokens(c).ok()).filter(|t| !t.is_empty()) {
-            return Some(tokens.join(" "));
+            return Some((self.steam_id, tokens.join(" ")));
         }
         if let Some(s) = self.server.as_deref().map(str::trim).filter(|s| is_safe_host_port(s)) {
-            return Some(format!("+connect {s}"));
+            return Some((0, format!("+connect {s}")));
         }
-        self.lobby.map(|l| format!("+connect_lobby {l}"))
+        self.lobby.map(|l| (self.steam_id, format!("+connect_lobby {l}")))
     }
 
     pub fn in_game(&self) -> bool {
         self.game_app_id.is_some() || self.game_name.is_some()
     }
+}
+
+/// A category of friends ("Raid team"), kept by Steam.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendCategory {
+    pub id: i32,
+    pub name: String,
+    pub members: Vec<SteamId>,
 }
 
 /// Safe `host` / `host:port` / `[ipv6]:port` token for `+connect`.
@@ -562,6 +824,26 @@ fn is_safe_connect_password(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '\\'))
 }
 
+/// "-connect=HOST" with "-port=N" and "-password=PW" if they are given
+/// (Bohemia's engines: Arma, DayZ), each once and in any order.
+fn dash_connect_tokens(tokens: &[&str]) -> Option<Vec<String>> {
+    let (mut host, mut port, mut password) = (None, None, None);
+    for t in tokens {
+        let (key, value) = t.split_once('=')?;
+        let slot = match key {
+            "-connect" if is_safe_host_port(value) => &mut host,
+            "-port" if is_u64_digits(value) && value.parse::<u16>().is_ok() => &mut port,
+            "-password" if is_safe_connect_password(value) => &mut password,
+            _ => return None,
+        };
+        if slot.replace(*t).is_some() {
+            return None;
+        }
+    }
+    host?;
+    Some([host, port, password].into_iter().flatten().map(String::from).collect())
+}
+
 /// Validate an untrusted remote join/invite `connect` string into argv tokens.
 /// Empty or whitespace-only strings return `Ok(Vec::new())`.
 pub fn safe_connect_tokens(connect: &str) -> Result<Vec<String>, &'static str> {
@@ -580,7 +862,7 @@ pub fn safe_connect_tokens(connect: &str) -> Result<Vec<String>, &'static str> {
         ["+connect", addr, "+password", pw] if is_safe_host_port(addr) && is_safe_connect_password(pw) => {
             Ok(vec!["+connect".into(), (*addr).into(), "+password".into(), (*pw).into()])
         }
-        _ => Err("unsafe connect arguments"),
+        _ => dash_connect_tokens(&tokens).ok_or("unsafe connect arguments"),
     }
 }
 
@@ -590,6 +872,9 @@ pub struct ProfileInfo {
     pub steam_id: SteamId,
     /// Full URL of the profile background image.
     pub background: Option<String>,
+    /// The same background as a video (MP4), for the ones that move.
+    #[serde(default)]
+    pub background_video: Option<String>,
     /// Full URL of the avatar frame (PNG).
     pub avatar_frame: Option<String>,
     pub real_name: String,
@@ -612,6 +897,9 @@ pub struct ProfileInfo {
     /// The mini profile's background image.
     #[serde(default)]
     pub mini_background: Option<String>,
+    /// That one as a video (MP4).
+    #[serde(default)]
+    pub mini_background_video: Option<String>,
     /// The profile's Steam theme ("Summer", "DarkMode"…; "" for the default).
     #[serde(default)]
     pub theme: String,
@@ -744,6 +1032,8 @@ pub struct Notification {
     /// Unix seconds.
     pub time: u64,
     pub read: bool,
+    /// Where Steam wants it to show, see [`NotifyPrefs`].
+    pub targets: u32,
     /// Details Steam attached, when present.
     pub app_id: Option<AppId>,
     pub from: Option<SteamId>,
@@ -766,6 +1056,61 @@ pub struct Notifications {
     pub pending_friends: u32,
     /// Things waiting for confirmation in the Steam Mobile app.
     pub confirmations: u32,
+}
+
+/// Where the account wants each kind of notification: the kind of
+/// [`Notification`] and the sum of its places.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyPrefs(pub Vec<(i32, u32)>);
+
+impl NotifyPrefs {
+    /// The list behind the bell.
+    pub const FEED: u32 = 1;
+    /// The Steam Mobile app.
+    pub const MOBILE: u32 = 2;
+    /// A pop-up of the client.
+    pub const TOAST: u32 = 8;
+
+    pub fn targets(&self, kind: i32) -> Option<u32> {
+        self.0.iter().find(|p| p.0 == kind).map(|p| p.1)
+    }
+
+    /// Turns one place on or off for a kind. As in Steam, what shows anywhere
+    /// is in the feed too. False when Steam has not named this kind.
+    pub fn toggle(&mut self, kind: i32, target: u32) -> bool {
+        let Some((_, targets)) = self.0.iter_mut().find(|p| p.0 == kind) else { return false };
+        *targets ^= target;
+        if *targets != 0 {
+            *targets |= Self::FEED;
+        }
+        true
+    }
+}
+
+/// The emails of Steam's store and community that the account refuses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmailOptOut {
+    /// All of them.
+    pub all: bool,
+    pub kinds: std::collections::BTreeSet<EmailKind>,
+}
+
+/// What an email of Steam is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EmailKind {
+    WishlistSale,
+    SeasonalPromo,
+    WishlistRelease,
+    CuratorConnect,
+    CreatorRelease,
+    LibraryEvent,
+    Award,
+    PartnerMessage,
+    YearInReview,
+    WishlistDemo,
+    CreatorDemo,
+    SeasonPass,
+    Roadmap,
 }
 
 /// Who can see a part of your profile: 1 only you, 2 friends, 3 everyone.
@@ -833,6 +1178,21 @@ pub struct ProfileEdit {
     /// The featured badge (a community badge's id; 0 = none).
     #[serde(default)]
     pub favorite_badge: u32,
+}
+
+impl ProfileEdit {
+    /// This copy came from `before`, and Steam has `now` meanwhile: take over what
+    /// was not changed here.
+    pub fn follow(&mut self, before: &Self, now: &Self) {
+        macro_rules! follow {
+            ($($field:ident)*) => { $(if self.$field == before.$field { self.$field.clone_from(&now.$field); })* }
+        }
+        // A state or a city means nothing without its country.
+        if (&self.country, &self.state, &self.city) == (&before.country, &before.state, &before.city) {
+            (self.country, self.state, self.city) = (now.country.clone(), now.state.clone(), now.city.clone());
+        }
+        follow!(persona_name real_name custom_url summary location_text privacy hide_awards theme themes backgrounds mini_backgrounds frames animated_avatars equipped background_full favorite_badge);
+    }
 }
 
 /// Which part of the profile a save was for.
@@ -907,6 +1267,9 @@ pub struct ProfilePage {
     pub workshop: Vec<PageWorkshop>,
     #[serde(default)]
     pub awards: Vec<PageAwards>,
+    /// What this account may do with the comments.
+    #[serde(default)]
+    pub wall: ProfileWall,
     #[serde(default)]
     pub collectors: Vec<PageCollector>,
     #[serde(default)]
@@ -1192,6 +1555,19 @@ pub struct Comments {
     pub total: u32,
 }
 
+/// Whether a profile takes a comment from the account that looks at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProfileWall {
+    /// Not said, or not to be trusted: the field is offered.
+    #[default]
+    Unknown,
+    /// Steam's page has no comments at all.
+    Closed,
+    /// They can be read only.
+    ReadOnly,
+    Open,
+}
+
 /// A review on a profile (its Reviews page).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserReview {
@@ -1225,6 +1601,14 @@ pub struct AppReview {
     pub early_access: bool,
     /// The player got the game for free.
     pub free: bool,
+}
+
+/// A vote on somebody's review. Only "funny" can be taken back (`false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVote {
+    Helpful,
+    NotHelpful,
+    Funny(bool),
 }
 
 /// A game's reviews: the summary and one or more pages of reviews.
@@ -1286,6 +1670,12 @@ impl Default for ReviewFilter {
     }
 }
 
+/// Steam's names of its languages, each at the place of its number.
+pub const STEAM_LANGUAGES: [&str; 32] = [
+    "english", "german", "french", "italian", "koreana", "spanish", "schinese", "tchinese", "russian", "thai", "japanese", "portuguese", "polish", "danish", "dutch", "finnish", "norwegian",
+    "swedish", "hungarian", "czech", "romanian", "turkish", "brazilian", "bulgarian", "greek", "arabic", "ukrainian", "latam", "vietnamese", "sc_schinese", "indonesian", "malay",
+];
+
 /// The store's picks for you, from Steam's personal sources.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoreRecommendations {
@@ -1295,6 +1685,9 @@ pub struct StoreRecommendations {
     pub friends: Vec<(AppId, u32)>,
     /// Your favourite tags, best first: (tag id, name).
     pub tags: Vec<(u32, String)>,
+    /// The languages you want the store to look for, the main one first, as in [`STEAM_LANGUAGES`].
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 /// One page (10) of a profile's reviews.
@@ -1322,6 +1715,8 @@ pub struct UserGroup {
 pub struct CardSet {
     /// e.g. "The Witcher 2 Badge".
     pub title: String,
+    /// The name of the game.
+    pub game: String,
     /// The badge reached so far (`None` before the first craft).
     pub badge: Option<CardBadge>,
     /// e.g. "29 hrs on record".
@@ -1329,6 +1724,48 @@ pub struct CardSet {
     /// e.g. "No card drops remaining" (only on your own profile).
     pub drops: String,
     pub cards: Vec<Card>,
+    /// What the first craft gives, while there is no badge: its name and, as its level, the XP.
+    pub first: Option<CardBadge>,
+    /// The badge of the next level (only on your own profile), and the words over it.
+    pub next: Option<CardBadge>,
+    pub progress: String,
+    /// What can be crafted now: one level, and as many as there are cards for.
+    pub craft: Vec<Craft>,
+}
+
+/// A button of a badge's page that makes its cards into the badge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Craft {
+    /// The words on it, in the language of the page.
+    pub label: String,
+    pub series: u32,
+    pub levels: u32,
+}
+
+/// A badge that was just made, and what Steam gave with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crafted {
+    pub name: String,
+    pub icon: String,
+    /// e.g. "Stardew Valley Badge".
+    pub game: String,
+    pub xp: String,
+    /// Unix seconds.
+    pub time: u64,
+    pub gifts: Vec<CraftGift>,
+    /// The Steam level that was reached with it.
+    pub level: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CraftGift {
+    /// What kind of thing it is, over the box ("" for none).
+    pub label: String,
+    pub title: String,
+    pub about: String,
+    pub image: String,
+    /// 2 to 6 for what is given seldom.
+    pub rarity: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1349,6 +1786,8 @@ pub struct Card {
     pub count: u32,
     /// e.g. "1 of 8, Series 1".
     pub series: String,
+    /// Its page in the Market, which Steam names for the missing cards of your own set.
+    pub market: String,
 }
 
 /// A badge on a profile.
@@ -1361,6 +1800,13 @@ pub struct Badge {
     /// e.g. "Unlocked Oct 14 @ 10:06am".
     pub unlocked: String,
     pub url: String,
+    /// The words on the button when the next level can be crafted.
+    pub craft: String,
+    /// On your own profile: the lines at the right of the title (hours, card
+    /// drops), how many cards are there, and their pictures.
+    pub notes: Vec<String>,
+    pub progress: String,
+    pub cards: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1372,17 +1818,22 @@ pub struct Badges {
     /// 0..1 progress to the next level.
     pub progress: f32,
     pub items: Vec<Badge>,
+    pub order: BadgeOrder,
+    /// Steam lists 150 at a time. With more than those: this page (from 1), how
+    /// many there are, and e.g. "Showing 1-150 of 3,090 badges".
+    pub page: u32,
+    pub pages: u32,
+    pub showing: String,
 }
 
-/// A library collection from the official Steam client (synced by Steam).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SteamCollection {
-    /// "favorite", "hidden", or Steam's id for one you made ("uc-…").
-    pub id: String,
-    pub name: String,
-    pub games: Vec<AppId>,
-    /// Built from filters in Steam (its games aren't listed).
-    pub dynamic: bool,
+/// How Steam sorts the badges of a profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BadgeOrder {
+    /// What can be crafted, then what is complete.
+    #[default]
+    Completed,
+    Name,
+    Rarity,
 }
 
 /// A Steam download region with the download speed (and connection time)
@@ -1474,6 +1925,38 @@ pub struct GuardDevice {
     /// Unix time it was authorized.
     pub since: Option<u64>,
     pub ip: String,
+}
+
+/// A computer, phone or browser that is signed in to your account: one of the
+/// sign-ins that Steam remembers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignedInDevice {
+    /// Steam's number for this sign-in.
+    pub id: u64,
+    pub name: String,
+    pub kind: DeviceKind,
+    /// The sign-in that Aurora uses now.
+    pub this: bool,
+    pub first_seen: Option<DeviceUse>,
+    pub last_seen: Option<DeviceUse>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeviceKind {
+    #[default]
+    Unknown,
+    /// The official client, or Aurora.
+    Client,
+    Browser,
+    Mobile,
+}
+
+/// When and where a [`SignedInDevice`] was used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceUse {
+    pub time: u64,
+    /// City, region and country, as far as Steam knows them.
+    pub place: String,
 }
 
 /// One row of your purchase history (store purchases, gifts, wallet and
@@ -1646,6 +2129,22 @@ pub struct FamilyInvite {
     pub inviter: SteamId,
     pub role: FamilyRole,
     pub awaiting_2fa: bool,
+    /// Goes back to Steam with the code from its email.
+    pub invite_id: u64,
+}
+
+/// How far you are in a family once you have accepted its invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FamilyOutcome {
+    Done,
+    /// Waiting for approval in the Steam Mobile app.
+    ConfirmOnPhone,
+    /// Waiting for the code that Steam has sent by email.
+    ConfirmByEmail,
+    /// Accepted before: a confirmation request is waiting.
+    AlreadyAccepted,
+    /// Steam asked for a confirmation this app doesn't know.
+    ConfirmOther,
 }
 
 /// Outcome of a Steam Family management action.
@@ -1656,7 +2155,7 @@ pub enum FamilyActionDone {
     Invited { needs_2fa: bool },
     InviteCancelled,
     InviteResent,
-    Joined { needs_2fa: bool },
+    Joined(FamilyOutcome),
     Removed,
     Left,
     Deleted,
@@ -1847,6 +2346,15 @@ pub struct Achievement {
     pub global_percent: f32,
 }
 
+/// A game's achievements in the order of its page: the ones you have, newest
+/// first, then the ones you don't, most common first and hidden ones last.
+pub fn achievements_by_state(list: &[Achievement]) -> (Vec<&Achievement>, Vec<&Achievement>) {
+    let (mut unlocked, mut locked): (Vec<_>, Vec<_>) = list.iter().partition(|a| a.unlocked);
+    unlocked.sort_by_key(|a| std::cmp::Reverse(a.unlock_time));
+    locked.sort_by(|a, b| a.hidden.cmp(&b.hidden).then(b.global_percent.total_cmp(&a.global_percent)));
+    (unlocked, locked)
+}
+
 /// A game on someone's profile, with their playtime.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerGame {
@@ -1935,13 +2443,39 @@ pub fn currency_country(code: i32) -> Option<&'static str> {
     })
 }
 
-/// The `cc` to load the store with: your wallet's country, like Steam's own
-/// client, so a VPN doesn't change the currency. The IP country (from
-/// sign-in) is only a fallback for accounts without a wallet. `None` = not
-/// known yet.
-pub fn store_country(wallet_currency: Option<i32>, ip_country: &str) -> Option<String> {
-    let wallet = wallet_currency.and_then(currency_country).map(str::to_string);
-    wallet.or_else(|| Some(ip_country.to_lowercase()).filter(|c| !c.is_empty()))
+/// The countries where Steam's store prices are in euros, as the store itself
+/// answered for each country code in December 2026.
+const EURO_STORES: &str = "ad al at ax ba be bg cy cz de dk ee es fi fo fr gf gi gp gr hr hu ie it lt lu lv mc me mk mq mt nc nl pf pt re \
+    ro rs se si sj sk sm va";
+
+/// The `cc` to load the store with: the country Steam names for your wallet, so
+/// a VPN or a trip doesn't change the prices. Until Steam has named it (`""`),
+/// the wallet's currency decides. Many countries share the euro, and games and
+/// prices differ a little between them: there the IP country (from sign-in)
+/// counts when its store is in euros. The dollar is shared too, but a game can
+/// cost five times as much in one country as in another, so a dollar wallet
+/// gets the American store. Without a wallet the IP country is all there is.
+/// `None` = not known yet.
+pub fn store_country(wallet_country: &str, wallet_currency: Option<i32>, ip_country: &str) -> Option<String> {
+    let known = |c: &str| Some(c.to_lowercase()).filter(|c| !c.is_empty());
+    let ip = known(ip_country);
+    let euro = ip.clone().filter(|ip| wallet_currency == Some(3) && EURO_STORES.split(' ').any(|c| c == ip));
+    known(wallet_country).or(euro).or_else(|| wallet_currency.and_then(currency_country).map(str::to_string)).or(ip)
+}
+
+#[cfg(test)]
+mod achievement_tests {
+    use super::*;
+
+    #[test]
+    fn unlocked_newest_first_then_locked_common_first_hidden_last() {
+        let a = |name: &str, unlock_time, global_percent, hidden| Achievement { name: name.into(), unlocked: unlock_time > 0, unlock_time, global_percent, hidden, ..Default::default() };
+        let list = [a("rare", 0, 1.0, false), a("old", 5, 90.0, false), a("secret", 0, 80.0, true), a("new", 9, 2.0, true), a("common", 0, 60.0, false)];
+        let (unlocked, locked) = achievements_by_state(&list);
+        let names = |l: Vec<&Achievement>| l.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(unlocked), ["new", "old"]);
+        assert_eq!(names(locked), ["common", "rare", "secret"]);
+    }
 }
 
 #[cfg(test)]
@@ -1971,13 +2505,37 @@ mod store_country_tests {
     #[test]
     fn wallet_beats_the_vpn_country() {
         // KZT wallet, signed in through a Dutch VPN.
-        assert_eq!(store_country(Some(37), "NL").as_deref(), Some("kz"));
+        assert_eq!(store_country("", Some(37), "NL").as_deref(), Some("kz"));
+        // Euro and dollar wallets whose country Steam has named, on a trip.
+        assert_eq!(store_country("FR", Some(3), "DE").as_deref(), Some("fr"));
+        assert_eq!(store_country("US", Some(1), "TR").as_deref(), Some("us"));
+        assert_eq!(store_country("AR", Some(1), "US").as_deref(), Some("ar"));
         // No wallet: the IP country.
-        assert_eq!(store_country(None, "NL").as_deref(), Some("nl"));
+        assert_eq!(store_country("", None, "NL").as_deref(), Some("nl"));
         // Unknown currency code: the IP country.
-        assert_eq!(store_country(Some(0), "DE").as_deref(), Some("de"));
+        assert_eq!(store_country("", Some(0), "DE").as_deref(), Some("de"));
         // Nothing yet: wait.
-        assert_eq!(store_country(None, ""), None);
+        assert_eq!(store_country("", None, ""), None);
+    }
+
+    #[test]
+    fn a_shared_currency_before_steam_names_the_country() {
+        // Dying Light (239140) is sold in France and missing in Germany.
+        assert_eq!(store_country("", Some(3), "FR").as_deref(), Some("fr"));
+        assert_eq!(store_country("", Some(3), "DE").as_deref(), Some("de"));
+        // Euro wallet in a country with other prices.
+        assert_eq!(store_country("", Some(3), "CH").as_deref(), Some("de"));
+        // Dollar prices differ too much to guess from the connection.
+        for ip in ["AR", "TR", "PK", "FR", "US", ""] {
+            assert_eq!(store_country("", Some(1), ip).as_deref(), Some("us"), "{ip}");
+        }
+        // The country isn't known yet, or isn't a code at all.
+        assert_eq!(store_country("", Some(3), "").as_deref(), Some("de"));
+        assert_eq!(store_country("", Some(3), "fr gf").as_deref(), Some("de"));
+        assert!(EURO_STORES.split(' ').all(|c| c.len() == 2));
+        for own in ["us", "gb", "ch", "pl", "no", "ua", "jp", "ca"] {
+            assert!(!EURO_STORES.contains(own), "{own}");
+        }
     }
 }
 
@@ -2137,15 +2695,22 @@ pub struct ChatMedia {
 }
 
 /// One chat message in a 1:1 conversation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// The other person in the conversation.
     pub friend: SteamId,
     /// Who wrote it (the friend, or you).
     pub from: SteamId,
+    /// The message in plain text.
     pub text: String,
+    /// The message with Steam's markup, see [`chat::rich`].
+    #[serde(default)]
+    pub raw: String,
     /// Unix seconds.
     pub time: u64,
+    /// Tells messages of the same second apart. It is 0 for the first one.
+    #[serde(default)]
+    pub ordinal: u32,
     /// A game invite (Steam's `[gameinvite]`, or an older Aurora
     /// "steam://run" link), shown as a card with a Join button.
     #[serde(default)]
@@ -2157,6 +2722,48 @@ pub struct ChatMessage {
     /// Embedded media/link previews parsed from BBCode and URLs.
     #[serde(default)]
     pub media: Vec<ChatMedia>,
+    #[serde(default)]
+    pub reactions: Vec<MessageReaction>,
+}
+
+impl ChatMessage {
+    /// A message out of its markup.
+    pub fn new(friend: SteamId, from: SteamId, raw: &str, (time, ordinal): (u64, u32)) -> Self {
+        let chat::ParsedChat { text, invite, group_invite, media } = chat::parse_message(raw);
+        Self { friend, from, text, raw: raw.to_owned(), time, ordinal, invite, group_invite, media, reactions: Vec::new() }
+    }
+}
+
+/// Somebody whom one can add as a friend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoundUser {
+    pub steam_id: SteamId,
+    pub name: String,
+    /// Where their picture is.
+    pub avatar: String,
+    /// The real name and the place, on lines of their own, if they show them.
+    pub details: String,
+    /// Why a search found them, if not by the name: an older one, or their address.
+    pub matched: String,
+}
+
+/// A page of the people whose name fits `text`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeopleSearch {
+    pub text: String,
+    /// The first page is 1.
+    pub page: u32,
+    /// How many there are on all pages.
+    pub total: u32,
+    pub people: Vec<FoundUser>,
+}
+
+/// A link that makes a friend of whoever uses it. It works once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendInvite {
+    pub link: String,
+    /// When it stops working, in seconds since 1970.
+    pub expires: u64,
 }
 
 /// Reference to a group chat invitation embedded in a message.
@@ -2237,6 +2844,26 @@ impl ChatRoleActions {
         }
     }
 
+    pub fn has(&self, right: ChatRight) -> bool {
+        *self.clone().of(right)
+    }
+
+    /// The field of a right.
+    pub fn of(&mut self, right: ChatRight) -> &mut bool {
+        match right {
+            ChatRight::Channels => &mut self.can_create_rename_delete_channel,
+            ChatRight::Kick => &mut self.can_kick,
+            ChatRight::Ban => &mut self.can_ban,
+            ChatRight::Invite => &mut self.can_invite,
+            ChatRight::Details => &mut self.can_change_tagline_avatar_name,
+            ChatRight::Chat => &mut self.can_chat,
+            ChatRight::EditRoles => &mut self.can_change_group_roles,
+            ChatRight::AssignRoles => &mut self.can_change_user_roles,
+            ChatRight::MentionAll => &mut self.can_mention_all,
+            ChatRight::Broadcast => &mut self.can_set_watching_broadcast,
+        }
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.can_create_rename_delete_channel |= other.can_create_rename_delete_channel;
         self.can_kick |= other.can_kick;
@@ -2250,6 +2877,48 @@ impl ChatRoleActions {
         self.can_mention_all |= other.can_mention_all;
         self.can_set_watching_broadcast |= other.can_set_watching_broadcast;
     }
+}
+
+/// The rights of a role that Steam's client lets one change. It leaves out
+/// "View History".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChatRight {
+    /// Create, rename, order and delete channels.
+    Channels,
+    Kick,
+    Ban,
+    Invite,
+    /// The name, the tagline and the picture of the group.
+    Details,
+    Chat,
+    /// Make roles and change what they may do.
+    EditRoles,
+    /// Give roles to members.
+    AssignRoles,
+    MentionAll,
+    Broadcast,
+}
+
+/// A change that one makes to a group chat or to how it tells of messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupChange {
+    CreateRole { name: String },
+    RenameRole { role: u64, name: String },
+    DeleteRole { role: u64 },
+    /// `ordinal`: 0 is the highest role.
+    MoveRole { role: u64, ordinal: u32 },
+    SetRight { role: u64, right: ChatRight, on: bool },
+    GiveRole { steam_id: SteamId, role: u64 },
+    TakeRole { steam_id: SteamId, role: u64 },
+    MoveChannel { chat_id: ChatRoomId, after: ChatRoomId },
+    RevokeInvite { steam_id: SteamId },
+    /// `chat_id`: only for this channel, where 0 is the level of the group.
+    /// The levels are those of [`ChatGroup::notifies`].
+    Notify { chat_id: Option<ChatRoomId>, level: i32 },
+    /// Whether unread messages are marked although nothing tells of them.
+    MarkUnread(bool),
+    /// Whether every member may write to me.
+    AllowDirectMessages(bool),
 }
 
 /// One text or voice channel inside a group chat.
@@ -2267,6 +2936,9 @@ pub struct ChatRoomChannel {
     pub time_first_unread: u32,
     pub time_last_mention: u32,
     pub unread_muted: bool,
+    /// 0 for that of the group, see [`ChatGroup::notifies`].
+    #[serde(default)]
+    pub desktop_notification_level: i32,
     /// Locally tracked unread messages arriving while this channel isn't open.
     pub unread: usize,
 }
@@ -2327,6 +2999,9 @@ pub struct ChatGroup {
     pub time_last_group_ack: u32,
     pub unread_muted: bool,
     pub desktop_notification_level: i32,
+    /// Members who are no friends may write to me.
+    #[serde(default)]
+    pub direct_messages_allowed: bool,
     pub full_loaded: bool,
     pub virtualized_members: bool,
 }
@@ -2407,6 +3082,171 @@ impl ChatGroup {
         perms
     }
 
+    pub fn role(&self, role: u64) -> Option<&ChatRole> {
+        self.roles.iter().find(|r| r.role_id == role)
+    }
+
+    /// What a role may do. `None` for one that Steam did not describe.
+    pub fn rights(&self, role: u64) -> Option<&ChatRoleActions> {
+        self.role_actions.iter().find(|a| a.role_id == role)
+    }
+
+    /// The roles from the highest one to that of everybody.
+    pub fn sorted_roles(&self) -> Vec<&ChatRole> {
+        let mut roles: Vec<_> = self.roles.iter().collect();
+        roles.sort_by_key(|r| (r.role_id == self.default_role_id, r.ordinal));
+        roles
+    }
+
+    pub fn is_owner(&self, account: u32) -> bool {
+        account != 0 && self.owner_id == account_to_steam_id(account)
+    }
+
+    /// Whether I may do something to a member who is there: nobody can to the owner.
+    pub fn may_act_on(&self, me_account: u32, right: ChatRight, member: SteamId) -> bool {
+        member != self.owner_id && member != account_to_steam_id(me_account) && self.effective_permissions(me_account).has(right)
+    }
+
+    /// The highest of my roles that has `right`, by its ordinal.
+    fn highest(&self, me_account: u32, right: ChatRight) -> Option<u32> {
+        let mine = if self.my_role_ids.is_empty() { self.members.iter().find(|m| m.account_id == me_account).map(|m| &m.role_ids) } else { Some(&self.my_role_ids) };
+        mine?.iter().filter(|r| self.rights(**r).is_some_and(|a| a.has(right))).filter_map(|r| self.role(*r)).map(|r| r.ordinal).min()
+    }
+
+    /// Whether a role stands below my highest one with `right`. The owner is over all of them.
+    fn below(&self, me_account: u32, right: ChatRight, role: u64) -> bool {
+        self.is_owner(me_account) || self.rights(role).and(self.role(role)).zip(self.highest(me_account, right)).is_some_and(|(r, mine)| mine < r.ordinal)
+    }
+
+    /// Whether I may change this role, as Steam decides it.
+    pub fn may_edit_role(&self, me_account: u32, role: u64) -> bool {
+        self.below(me_account, ChatRight::EditRoles, role)
+    }
+
+    /// Whether I may give this role to a member or take it back. In the chat of
+    /// a community group that is done on the group's page, and everybody has
+    /// the default role.
+    pub fn may_assign_role(&self, me_account: u32, role: u64) -> bool {
+        self.clan_id == 0 && role != self.default_role_id && self.below(me_account, ChatRight::AssignRoles, role)
+    }
+
+    /// Whether a role can go one place up or down.
+    pub fn may_move_role(&self, me_account: u32, role: u64) -> (bool, bool) {
+        let order = self.sorted_roles();
+        let Some(at) = order.iter().position(|r| r.role_id == role) else { return (false, false) };
+        if self.clan_id != 0 || role == self.default_role_id || !self.may_edit_role(me_account, role) {
+            return (false, false);
+        }
+        let ordinal = order[at].ordinal;
+        let up = ordinal > 0 && at > 0 && (self.is_owner(me_account) || self.highest(me_account, ChatRight::EditRoles).is_some_and(|mine| ordinal > mine + 1));
+        (up, order.get(at + 1).is_some_and(|next| next.role_id != self.default_role_id))
+    }
+
+    /// Whether nobody could change the roles after `change` any more. The owner
+    /// always can. A group whose members are known only in part counts as if
+    /// the others could not.
+    pub fn loses_last_manager(&self, change: &GroupChange) -> bool {
+        let role = match change {
+            GroupChange::SetRight { role, right: ChatRight::EditRoles, on: false } | GroupChange::DeleteRole { role } | GroupChange::TakeRole { role, .. } => *role,
+            _ => return false,
+        };
+        let manages = |g: &Self, role: u64| g.rights(role).is_some_and(|a| a.can_change_group_roles);
+        if self.owner_id != 0 || !manages(self, role) {
+            return false;
+        }
+        let mut after = self.clone();
+        after.apply(change);
+        !after.members.iter().any(|m| m.role_ids.iter().any(|r| manages(&after, *r)))
+    }
+
+    /// What a change that Steam has taken does to what is known of the group.
+    /// A new role comes from Steam with its number.
+    pub fn apply(&mut self, change: &GroupChange) {
+        match change {
+            GroupChange::CreateRole { .. } | GroupChange::RevokeInvite { .. } => {}
+            GroupChange::RenameRole { role, name } => {
+                if let Some(r) = self.roles.iter_mut().find(|r| r.role_id == *role) {
+                    r.name.clone_from(name);
+                }
+            }
+            GroupChange::DeleteRole { role } => {
+                self.roles.retain(|r| r.role_id != *role);
+                self.role_actions.retain(|a| a.role_id != *role);
+                self.my_role_ids.retain(|r| r != role);
+                self.members.iter_mut().for_each(|m| m.role_ids.retain(|r| r != role));
+            }
+            GroupChange::MoveRole { role, ordinal } => {
+                let mut order: Vec<u64> = self.sorted_roles().iter().map(|r| r.role_id).filter(|r| r != role).collect();
+                order.insert((*ordinal as usize).min(order.len()), *role);
+                for r in &mut self.roles {
+                    r.ordinal = order.iter().position(|o| *o == r.role_id).unwrap_or(0) as u32;
+                }
+            }
+            GroupChange::SetRight { role, right, on } => {
+                if let Some(a) = self.role_actions.iter_mut().find(|a| a.role_id == *role) {
+                    *a.of(*right) = *on;
+                }
+            }
+            GroupChange::GiveRole { steam_id, role } | GroupChange::TakeRole { steam_id, role } => {
+                let give = matches!(change, GroupChange::GiveRole { .. });
+                let account = steam_id_to_account(*steam_id);
+                for m in self.members.iter_mut().filter(|m| m.account_id == account) {
+                    m.role_ids.retain(|r| r != role);
+                    m.role_ids.extend(give.then_some(*role));
+                }
+            }
+            GroupChange::MoveChannel { chat_id, after } => {
+                self.sort_rooms();
+                let Some(at) = self.rooms.iter().position(|r| r.id == *chat_id) else { return };
+                let room = self.rooms.remove(at);
+                let to = self.rooms.iter().position(|r| r.id == *after).map_or(0, |p| p + 1);
+                self.rooms.insert(to, room);
+                self.rooms.iter_mut().zip(0..).for_each(|(r, n)| r.sort_order = n);
+            }
+            // As in Steam, "every message" also shows again that something is unread.
+            GroupChange::Notify { chat_id: None, level } => {
+                self.desktop_notification_level = *level;
+                self.unread_muted &= *level != 4;
+            }
+            GroupChange::Notify { chat_id: Some(chat), level } => {
+                if let Some(r) = self.channel_mut(*chat) {
+                    r.desktop_notification_level = *level;
+                    r.unread_muted &= *level != 4;
+                }
+            }
+            GroupChange::MarkUnread(on) => self.unread_muted = !on,
+            GroupChange::AllowDirectMessages(on) => self.direct_messages_allowed = *on,
+        }
+    }
+
+    /// The level that counts for the group: 1 none, 2 when I am named, 3 also
+    /// for "@all" and "@online", 4 every message. Steam has one for those who
+    /// never chose: 4, or 3 in the chat of a community group.
+    pub fn notification_level(&self) -> i32 {
+        match self.desktop_notification_level {
+            0 if self.clan_id != 0 => 3,
+            // "Mute" of Aurora's own look saves these two together. Steam never does.
+            0 | 4 if self.unread_muted => 1,
+            0 => 4,
+            level => level,
+        }
+    }
+
+    /// Whether something tells of this message.
+    pub fn notifies(&self, m: &GroupMessage) -> bool {
+        let channel = self.channel(m.chat_id);
+        if channel.is_some_and(|c| c.unread_muted) {
+            return false;
+        }
+        let own = channel.map_or(0, |c| c.desktop_notification_level);
+        match if own == 0 { self.notification_level() } else { own } {
+            1 => false,
+            2 => m.named_me,
+            3 => m.mentioned_me,
+            _ => true,
+        }
+    }
+
     pub fn display_name(&self, resolve: impl Fn(SteamId) -> Option<String>, me: SteamId) -> String {
         if !self.name.trim().is_empty() {
             return self.name.clone();
@@ -2443,22 +3283,47 @@ pub struct GroupServerMessage {
     pub account_id_param: u32,
 }
 
-/// One emoji/sticker reaction summary on a group chat message.
+/// One emoticon/sticker reaction summary on a chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageReaction {
+    /// 1 for an emoticon, 2 for a sticker.
     pub reaction_type: i32,
+    /// ":name:" for an emoticon, the bare name for a sticker.
     pub reaction: String,
     pub count: u32,
     pub reacted: bool,
 }
 
+impl MessageReaction {
+    /// Somebody adds a reaction to `list` or takes it back. One's own comes
+    /// twice, as the answer and as a notice, and counts once.
+    pub fn count(list: &mut Vec<Self>, reaction_type: i32, reaction: &str, mine: bool, add: bool) {
+        match list.iter_mut().find(|r| r.reaction_type == reaction_type && r.reaction == reaction) {
+            Some(r) => {
+                if !mine || r.reacted != add {
+                    r.count = if add { r.count.saturating_add(1) } else { r.count.saturating_sub(1) };
+                }
+                if mine {
+                    r.reacted = add;
+                }
+                list.retain(|r| r.count > 0);
+            }
+            None if add => list.push(Self { reaction_type, reaction: reaction.to_owned(), count: 1, reacted: mine }),
+            None => {}
+        }
+    }
+}
+
 /// One message in a group chat channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GroupMessage {
     pub group_id: GroupChatId,
     pub chat_id: ChatRoomId,
     pub from: SteamId,
     pub text: String,
+    /// The message with Steam's markup, see [`chat::rich`].
+    #[serde(default)]
+    pub raw: String,
     pub time: u64,
     pub ordinal: u32,
     #[serde(default)]
@@ -2471,10 +3336,23 @@ pub struct GroupMessage {
     pub server_msg: Option<GroupServerMessage>,
     #[serde(default)]
     pub reactions: Vec<MessageReaction>,
+    /// By name, or with "@all" or "@online".
     #[serde(default)]
     pub mentioned_me: bool,
+    /// By name.
+    #[serde(default)]
+    pub named_me: bool,
     #[serde(default)]
     pub media: Vec<ChatMedia>,
+}
+
+/// Somebody who was invited to a group chat and has not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInvited {
+    pub steam_id: SteamId,
+    /// Who invited them.
+    pub actor: SteamId,
+    pub time: u32,
 }
 
 /// An active invite link for a group chat.
@@ -2496,12 +3374,16 @@ pub struct GroupBanInfo {
 }
 
 /// "Come play with me": which game, and how to join the inviter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameInvite {
     pub app_id: AppId,
     /// Launch arguments that join the inviter (`+connect_lobby 123`,
     /// `+invite 456 …`); empty to just start the game.
     pub connect: String,
+    /// Remote Play Together: the game runs on the inviter's computer, and this
+    /// is what Valve's programs need to connect to it (`a=1&b=2`).
+    #[serde(default)]
+    pub remoteplay: Option<String>,
 }
 
 impl GameInvite {
@@ -2514,21 +3396,43 @@ impl GameInvite {
         if self.connect.is_empty() {
             return format!("steam://run/{}", self.app_id);
         }
-        let mut args = String::new();
-        for b in self.connect.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'+' | b':' => args.push(b as char),
-                _ => args.push_str(&format!("%{b:02X}")),
-            }
-        }
-        format!("steam://run/{}//{args}", self.app_id)
+        format!("steam://run/{}//{}", self.app_id, percent_encoded(&self.connect, b"-_.+:"))
     }
+
+    /// Where Valve's programs connect to `inviter`, after `steam://` or
+    /// `https://s.team/`. `None` when it isn't about Remote Play Together.
+    ///
+    /// The friend's own words are at the end of it. What an address can't hold,
+    /// such as a space, is encoded: a program that gets it can't take a part of
+    /// it for something else.
+    pub fn remote_play_path(&self, inviter: SteamId) -> Option<String> {
+        let field = percent_encoded(self.remoteplay.as_ref()?, b"-._~!*+,;=:@/?%&");
+        Some(format!("remoteplay/connect/{inviter}?appid={}&{field}", self.app_id))
+    }
+}
+
+/// `text` with every byte as `%XX` that is no letter or digit of ASCII and not in `keep`.
+fn percent_encoded(text: &str, keep: &[u8]) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || keep.contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Steam chat markup ("BBCode") to plain text plus any embedded game or
 /// group-chat invite.
 pub mod chat {
     use super::{ChatMedia, ChatMediaKind, GameInvite, GroupInviteRef};
+
+    mod emoticons;
+    mod markup;
+    pub use emoticons::{Emoticons, Owned, recent};
+    pub use markup::{Card, CardOf, Part, about_url, emoticon_name, emoticon_urls, escape, plain, rich, sticker_urls, store_app};
 
     const MAX_CHAT_MEDIA: usize = 8;
 
@@ -2753,33 +3657,61 @@ pub mod chat {
         });
     }
 
-    /// `name="value"` (or `name=value`) from inside a tag.
+    /// `name="value"` (or `name=value`) from inside a tag. The value that belongs to
+    /// the tag itself, as in "url=https://…", has the name of the tag.
     fn attr(tag: &str, name: &str) -> Option<String> {
-        let mut from = 0;
-        while let Some(i) = tag[from..].find(name).map(|i| i + from) {
-            from = i + name.len();
-            let starts_word = tag[..i].chars().last().is_none_or(|c| c.is_whitespace());
-            let Some(v) = tag[from..].strip_prefix('=') else { continue };
-            if !starts_word {
-                continue;
+        let mut rest = tag.trim_start();
+        while let Some(end) = rest.find(|c: char| c == '=' || c.is_whitespace()) {
+            let (key, after) = rest.split_at(end);
+            rest = after.trim_start();
+            if let Some(after) = after.strip_prefix('=') {
+                let (value, left) = value(after);
+                if key == name {
+                    return Some(value);
+                }
+                rest = left.trim_start();
             }
-            return Some(match v.strip_prefix('"') {
-                Some(q) => q.split('"').next().unwrap_or("").to_string(),
-                None => v.split(char::is_whitespace).next().unwrap_or("").to_string(),
-            });
         }
         None
     }
 
+    /// The value at the start of `s`, in quotation marks or up to a space, and what
+    /// follows it. A backslash takes its meaning from the next character and is
+    /// itself no part of the value.
+    fn value(s: &str) -> (String, &str) {
+        let quoted = s.starts_with('"');
+        let mut chars = s[usize::from(quoted)..].chars();
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => value.extend(chars.next()),
+                '"' if quoted => break,
+                c if !quoted && c.is_whitespace() => break,
+                c => value.push(c),
+            }
+        }
+        (value, chars.as_str())
+    }
+
+    /// The most that is taken of [`GameInvite::remoteplay`]. How long Steam makes
+    /// it is not known. This leaves room and still fits into any command line.
+    const LONGEST_REMOTE_PLAY: usize = 2048;
+
     fn invite_from(tag: &str) -> Option<GameInvite> {
         let app_id = attr(tag, "appid")?.parse().ok()?;
+        // Steam takes it from this tag alone.
+        let remoteplay = attr(tag, "remoteplay").filter(|field| !field.is_empty() && tag.to_ascii_lowercase().starts_with("gameinvite"));
+        // Without this part it would ask to start one's own copy of the game.
+        if remoteplay.as_ref().is_some_and(|field| field.len() > LONGEST_REMOTE_PLAY || field.contains(char::is_control)) {
+            return None;
+        }
         let mut connect = attr(tag, "connect").unwrap_or_default();
         if connect.is_empty() {
             if let Some(lobby) = attr(tag, "lobbyid").filter(|l| !l.is_empty() && l != "0") {
                 connect = format!("+connect_lobby {lobby}");
             }
         }
-        Some(GameInvite { app_id, connect })
+        Some(GameInvite { app_id, connect, remoteplay })
     }
 
     fn group_invite_from(tag: &str) -> Option<GroupInviteRef> {
@@ -2814,6 +3746,7 @@ pub mod chat {
         let mut media = Vec::new();
         let mut open_url: Option<(Option<String>, usize)> = None;
         let mut open_img: Option<(Option<String>, String)> = None;
+        let mut giphy = None;
         let mut rest = raw;
         while let Some(c) = rest.chars().next() {
             // Steam escapes a literal "[" as "\[".
@@ -2828,56 +3761,57 @@ pub mod chat {
                 continue;
             }
             if c == '[' {
-                if let Some(end) = rest.find(']') {
-                    let tag = &rest[1..end];
+                // Another word in brackets was typed by somebody.
+                if let Some((name, tag)) = markup::tag_at(rest) {
+                    let after = &rest[tag.len() + 2..];
                     let closing = tag.starts_with('/');
-                    let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or("");
-                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                        let lower_name = name.to_ascii_lowercase();
-                        match lower_name.as_str() {
-                            "gameinvite" | "lobbyinvite" if !closing => invite = invite.or_else(|| invite_from(tag)),
-                            "invite" | "inviteurl" if !closing => group_invite = group_invite.or_else(|| group_invite_from(tag)),
-                            "emoticon" => out.push(':'),
-                            "sticker" if !closing => out.push_str(&format!("[{}]", attr(tag, "type").unwrap_or_else(|| "sticker".into()))),
-                            "img" if !closing => {
-                                let src = tag
-                                    .strip_prefix(name)
-                                    .and_then(|t| t.trim_start().strip_prefix('='))
-                                    .map(|v| v.trim().trim_matches('"').to_string())
-                                    .filter(|v| !v.is_empty())
-                                    .or_else(|| attr(tag, "src"));
-                                open_img = Some((src, String::new()));
-                            }
-                            "img" if closing => {
-                                if let Some((src, inner)) = open_img.take() {
-                                    let url = src.filter(|s| !s.is_empty()).unwrap_or(inner);
-                                    push_media_classified(&mut media, &url, None, true);
-                                }
-                            }
-                            "url" if !closing => {
-                                let href = tag
-                                    .strip_prefix(name)
-                                    .and_then(|t| t.trim_start().strip_prefix('='))
-                                    .map(|v| v.trim().trim_matches('"').to_string())
-                                    .filter(|v| !v.is_empty())
-                                    .or_else(|| attr(tag, "href"));
-                                open_url = Some((href, out.len()));
-                            }
-                            "url" if closing => {
-                                if let Some((href_opt, start)) = open_url.take() {
-                                    let label = out[start..].trim().to_string();
-                                    let href = href_opt.unwrap_or_else(|| label.clone());
-                                    if label.is_empty() && !href.is_empty() && is_safe_http_url(&href) {
-                                        out.push_str(&href);
-                                    }
-                                    push_media_classified(&mut media, &href, Some(label), false);
-                                }
-                            }
-                            _ => {}
+                    let own = || attr(tag, tag.get(..name.len())?).filter(|v| !v.is_empty());
+                    match &name[..] {
+                        "gameinvite" | "lobbyinvite" if !closing => invite = invite.or_else(|| invite_from(tag)),
+                        "invite" | "inviteurl" if !closing => group_invite = group_invite.or_else(|| group_invite_from(tag)),
+                        "emoticon" => out.push(':'),
+                        "sticker" if !closing => out.push_str(&format!("[{}]", attr(tag, "type").unwrap_or_else(|| "sticker".into()))),
+                        "img" if !closing => {
+                            let src = own().or_else(|| attr(tag, "src"));
+                            // For a page with a picture Steam names the picture apart. Its own
+                            // copy is as good, and tells no other server who looks at it.
+                            let small = attr(tag, "thumbnail_src").filter(|small| {
+                                let own = url_host(small).is_some_and(is_trusted_media_host);
+                                own || is_safe_http_url(small) && !src.as_deref().is_some_and(has_image_extension)
+                            });
+                            giphy = attr(tag, "giphy_search").map(|search| format!("/giphy {search}"));
+                            open_img = Some((small.or(src), String::new()));
                         }
-                        rest = &rest[end + 1..];
-                        continue;
+                        "img" if closing => {
+                            if let Some((src, inner)) = open_img.take() {
+                                let url = src.filter(|s| !s.is_empty()).unwrap_or(inner);
+                                push_media_classified(&mut media, &url, giphy.take(), true);
+                            }
+                        }
+                        "url" if !closing => {
+                            open_url = Some((own().or_else(|| attr(tag, "href")), out.len()));
+                        }
+                        "url" if closing => {
+                            if let Some((href_opt, start)) = open_url.take() {
+                                let label = out[start..].trim().to_string();
+                                let href = href_opt.unwrap_or_else(|| label.clone());
+                                if label.is_empty() && !href.is_empty() && is_safe_http_url(&href) {
+                                    out.push_str(&href);
+                                }
+                                push_media_classified(&mut media, &href, Some(label), false);
+                            }
+                        }
+                        // Its words stay out, or they would become a link again.
+                        "filteredurl" if !closing => {
+                            out.push_str(markup::REMOVED);
+                            rest = after.split_once("[/filteredurl]").map_or(after, |(_, after)| after);
+                            continue;
+                        }
+                        "og" | "publishedfile" | "tradeofferlink" if !closing && after.starts_with("[/") => out.push_str(&attr(tag, "url").unwrap_or_default()),
+                        _ => {}
                     }
+                    rest = after;
+                    continue;
                 }
             }
             if let Some((_, buf)) = &mut open_img {
@@ -2912,6 +3846,8 @@ pub mod chat {
             }
             push_media_classified(&mut media, &url, None, false);
         }
+        let hidden = markup::hidden_links(&rich(raw), false);
+        media.retain(|m| !hidden.contains(&m.url));
         ParsedChat { text, invite, group_invite, media }
     }
 
@@ -2921,14 +3857,15 @@ pub mod chat {
         (parsed.text, parsed.invite)
     }
 
-    /// Convert `@all`, `@here`, and `@name` tokens into Steam `[mention=...]` BBCode.
+    /// Convert typed text to markup: `@all`, `@here`, and `@name` tokens become Steam
+    /// `[mention=...]` BBCode, and what looks like a tag is escaped.
     pub fn encode_mentions(raw: &str, members: &[(u32, &str)]) -> String {
         let mut sorted: Vec<(u32, &str)> = members.iter().copied().filter(|(_, n)| !n.trim().is_empty()).collect();
         sorted.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
         let mut out = String::with_capacity(raw.len());
         let mut rest = raw;
         while let Some(at) = rest.find('@') {
-            out.push_str(&rest[..at]);
+            out.push_str(&escape(&rest[..at]));
             let after = &rest[at + 1..];
             let preceded_ok = rest[..at].chars().last().is_none_or(|c| c.is_whitespace());
             if !preceded_ok {
@@ -2937,8 +3874,7 @@ pub mod chat {
                 continue;
             }
             let kw = ["all", "here"].into_iter().find(|k| {
-                after.len() >= k.len()
-                    && after[..k.len()].eq_ignore_ascii_case(k)
+                after.get(..k.len()).is_some_and(|word| word.eq_ignore_ascii_case(k))
                     && after[k.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
             });
             if let Some(k) = kw {
@@ -2947,20 +3883,19 @@ pub mod chat {
                 continue;
             }
             let matched = sorted.iter().find(|(_, name)| {
-                after.len() >= name.len()
-                    && after[..name.len()].eq_ignore_ascii_case(name)
+                after.get(..name.len()).is_some_and(|word| word.eq_ignore_ascii_case(name))
                     && after[name.len()..].chars().next().is_none_or(|c| c.is_whitespace() || ",.!?;:)]}".contains(c))
             });
             if let Some((acct, name)) = matched {
                 let exact = &after[..name.len()];
-                out.push_str(&format!("[mention={acct}]@{exact}[/mention]"));
+                out.push_str(&format!("[mention={acct}]@{}[/mention]", escape(exact)));
                 rest = &after[name.len()..];
             } else {
                 out.push('@');
                 rest = after;
             }
         }
-        out.push_str(rest);
+        out.push_str(&escape(rest));
         out
     }
 
@@ -2988,7 +3923,7 @@ pub mod chat {
                 }
             }
         }
-        Some(GameInvite { app_id, connect: String::from_utf8_lossy(&bytes).into_owned() })
+        Some(GameInvite { app_id, connect: String::from_utf8_lossy(&bytes).into_owned(), remoteplay: None })
     }
 
     #[cfg(test)]
@@ -2999,9 +3934,38 @@ pub mod chat {
         fn steam_invites() {
             let (text, inv) = parse(r#"[gameinvite  appid="570" connect="+invite 30095787509687845 -launchsource2"][/gameinvite]"#);
             assert_eq!(text, "");
-            assert_eq!(inv, Some(GameInvite { app_id: 570, connect: "+invite 30095787509687845 -launchsource2".into() }));
+            assert_eq!(inv, Some(GameInvite { app_id: 570, connect: "+invite 30095787509687845 -launchsource2".into(), remoteplay: None }));
             let (_, inv) = parse(r#"[lobbyinvite appid="477160" lobbyid="109775241000000001"][/lobbyinvite]"#);
             assert_eq!(inv.unwrap().connect, "+connect_lobby 109775241000000001");
+        }
+
+        #[test]
+        fn remote_play_invites() {
+            let field = |text: &str| parse(&format!(r#"[gameinvite appid="620" connect="" remoteplay="{text}"][/gameinvite]"#)).1.map(|invite| invite.remoteplay);
+            let sent = "session=1a2B%2F3&transport=sdr&restricted_countries=XA,XB";
+            assert_eq!(field(sent), Some(Some(sent.into())));
+            // An ordinary invitation, as Steam reads it.
+            assert_eq!(field(""), Some(None));
+            assert_eq!(parse(r#"[gameinvite appid="620" connect=""][/gameinvite]"#).1, Some(GameInvite { app_id: 620, ..Default::default() }));
+            // One that can't be handed over is none, and not an ordinary one either.
+            for bad in ["a=1\n&b=2", "a=1\0", "a=1\u{1b}[2J", "a=\u{85}1"] {
+                assert_eq!(field(bad), None, "{bad:?}");
+            }
+            // Neither from inside another value nor from another tag.
+            let ordinary = |raw: &str| assert_eq!(parse(raw).1, Some(GameInvite { app_id: 620, connect: "+connect_lobby 5 remoteplay=evil appid=7".into(), remoteplay: None }), "{raw}");
+            ordinary(r#"[gameinvite connect="+connect_lobby 5 remoteplay=evil appid=7" appid="620"][/gameinvite]"#);
+            ordinary(r#"[lobbyinvite appid="620" connect="+connect_lobby 5 remoteplay=evil appid=7" remoteplay="a=1"][/lobbyinvite]"#);
+            assert_eq!(parse(r#"[GameInvite appid="620" connect="x remoteplay=evil" remoteplay="a=1"][/GameInvite]"#).1.unwrap().remoteplay, Some("a=1".into()));
+            assert!(field(&"a".repeat(LONGEST_REMOTE_PLAY)).is_some());
+            assert_eq!(field(&"a".repeat(LONGEST_REMOTE_PLAY + 1)), None);
+
+            let path = |text: &str| GameInvite { app_id: 620, remoteplay: Some(text.into()), ..Default::default() }.remote_play_path(76561197960265729).unwrap();
+            assert_eq!(path(sent), format!("remoteplay/connect/76561197960265729?appid=620&{sent}"));
+            // Steam's programs may take these apart where they stand as they are.
+            assert_eq!(path("a=1 2\" -shutdown '$x' \\é"), "remoteplay/connect/76561197960265729?appid=620&a=1%202%22%20-shutdown%20%27%24x%27%20%5C%C3%A9");
+            assert_eq!(GameInvite::default().remote_play_path(1), None);
+            // A chat that was kept by an earlier version.
+            assert_eq!(serde_json::from_str::<GameInvite>(r#"{"app_id":10,"connect":""}"#).unwrap(), GameInvite { app_id: 10, ..Default::default() });
         }
 
         #[test]
@@ -3021,14 +3985,21 @@ pub mod chat {
 
             let encoded = encode_mentions("hi @Ferris and @all! email@test.com", &[(42, "Ferris")]);
             assert_eq!(encoded, "hi [mention=42]@Ferris[/mention] and [mention=all]@all[/mention]! email@test.com");
+
+            assert_eq!(encode_mentions("@a日本 @é", &[(42, "Ferris")]), "@a日本 @é");
+
+            // Brackets that somebody typed stay text, also in a name.
+            let encoded = encode_mentions(r"[b] @[Clan] Ferris [spoiler]\o/", &[(42, "[Clan] Ferris")]);
+            assert_eq!(encoded, r"\[b] [mention=42]@\[Clan] Ferris[/mention] \[spoiler]\\o/");
+            assert_eq!(parse_message(&encoded).text, r"[b] @[Clan] Ferris [spoiler]\o/");
         }
 
         #[test]
         fn links() {
-            let me = GameInvite { app_id: 10, connect: "+connect_lobby 1234 -x \"a b\"".into() };
+            let me = GameInvite { app_id: 10, connect: "+connect_lobby 1234 -x \"a b\"".into(), remoteplay: None };
             assert_eq!(me.link(), "steam://run/10//+connect_lobby%201234%20-x%20%22a%20b%22");
             assert_eq!(parse(&format!("Join me! {}", me.link())).1, Some(me));
-            let plain = GameInvite { app_id: 477160, connect: String::new() };
+            let plain = GameInvite { app_id: 477160, ..Default::default() };
             assert_eq!(plain.link(), "steam://run/477160");
             assert_eq!(parse("Play it with me! steam://run/477160 now").1, Some(plain));
         }
@@ -3039,10 +4010,11 @@ pub mod chat {
             assert_eq!(parse(r"a \[b] c").0, "a [b] c");
             assert_eq!(parse("[url=https://x.y]link[/url]").0, "link");
             assert_eq!(parse("1 [ 2").0, "1 [ 2");
+            assert_eq!(parse("a [word] in [b]brackets[/b]").0, "a [word] in [b]brackets[/b]");
             assert_eq!(parse("no tags").1, None);
             let (text, inv) = parse("Сыграем в Human Fall Flat? steam://run/477160");
             assert_eq!(text, "Сыграем в Human Fall Flat? steam://run/477160");
-            assert_eq!(inv, Some(GameInvite { app_id: 477160, connect: String::new() }));
+            assert_eq!(inv, Some(GameInvite { app_id: 477160, ..Default::default() }));
         }
 
         #[test]
@@ -3073,6 +4045,12 @@ pub mod chat {
             assert_eq!(p_img.media.len(), 1);
             assert_eq!(p_img.media[0].kind, ChatMediaKind::Image);
             assert!(p_img.media[0].trusted);
+
+            let seen = |raw: &str| parse_message(raw).media.into_iter().map(|m| (m.url, m.label, m.trusted)).collect::<Vec<_>>();
+            assert_eq!(seen(r#"[img src="https://giphy.com/gifs/x1" thumbnail_src="https://media.giphy.com/media/x1/giphy.gif" giphy_search="two cats"][/img]"#), [("https://media.giphy.com/media/x1/giphy.gif".into(), Some("/giphy two cats".into()), false)]);
+            // Steam's own copy of a picture comes first, and no other address.
+            assert_eq!(seen(r#"[img src="https://i.example/a.png" thumbnail_src="https://images.steamusercontent.com/p/a"][/img]"#), [("https://images.steamusercontent.com/p/a".into(), None, true)]);
+            assert_eq!(seen(r#"[img src="https://i.example/a.png" thumbnail_src="https://other.example/a.png"][/img]"#), [("https://i.example/a.png".into(), None, false)]);
 
             let p_ext = parse_message("look https://example.com/pic.jpg.");
             assert_eq!(p_ext.media.len(), 1);
@@ -3130,10 +4108,13 @@ pub mod art {
         }
     }
 
+    fn known(id: AppId, file: &str) -> Option<String> {
+        PATHS.read().ok()?.as_ref()?.get(&(id, file.to_string())).cloned()
+    }
+
     /// The newer address when app info gave one, else the classic one.
     fn url(id: AppId, file: &str) -> String {
-        let known = PATHS.read().ok().and_then(|m| m.as_ref()?.get(&(id, file.to_string())).cloned());
-        match known {
+        match known(id, file) {
             Some(path) => format!("{ASSETS}/{id}/{path}"),
             None => format!("{CDN}/{id}/{file}"),
         }
@@ -3143,7 +4124,9 @@ pub mod art {
         url(id, "header.jpg")
     }
     pub fn capsule(id: AppId) -> String {
-        url(id, "library_600x900.jpg")
+        // The covers of the newest games have another name.
+        let newest = known(id, "library_600x900.jpg").is_none() && known(id, "library_capsule.jpg").is_some();
+        url(id, if newest { "library_capsule.jpg" } else { "library_600x900.jpg" })
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")
@@ -3152,14 +4135,14 @@ pub mod art {
         url(id, "logo.png")
     }
     pub fn icon(id: AppId, hash: &str) -> String {
-        format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{id}/{hash}.jpg")
+        format!("https://shared.akamai.steamstatic.com/community_assets/images/apps/{id}/{hash}.jpg")
     }
     pub fn avatar_full(hash: Option<&str>) -> String {
         avatar(hash).replace("_medium.jpg", "_full.jpg")
     }
     /// Community item images (profile backgrounds, frames).
     pub fn community_item(path: &str) -> String {
-        format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/{path}")
+        format!("https://shared.fastly.steamstatic.com/community_assets/images/{path}")
     }
     /// Group chat icon from its SHA bytes.
     pub fn group_chat_avatar(sha: &[u8]) -> Option<String> {
@@ -3207,6 +4190,11 @@ mod trade_url_tests {
         assert_eq!(ok_srv.join_args().as_deref(), Some("+connect 192.168.1.5:27015"));
         let ok_v6 = Persona { server: Some("[2001:db8::1]:27015".into()), ..Default::default() };
         assert_eq!(ok_v6.join_args().as_deref(), Some("+connect [2001:db8::1]:27015"));
+        // A server is joined by its address, a lobby or what the game says through the friend.
+        let at = |connect: Option<&str>, server: Option<&str>| super::Persona { steam_id: 7, connect: connect.map(Into::into), server: server.map(Into::into), lobby: Some(42), ..Default::default() }.join().unwrap();
+        assert_eq!(at(None, Some("1.2.3.4:27015")), (0, "+connect 1.2.3.4:27015".into()));
+        assert_eq!(at(Some("+connect 1.2.3.4:27015"), Some("1.2.3.4:27015")), (7, "+connect 1.2.3.4:27015".into()));
+        assert_eq!(at(None, None), (7, "+connect_lobby 42".into()));
 
         for bad in [
             "1.2.3.4:27015 --gpu-launcher=/bin/sh",
@@ -3224,6 +4212,7 @@ mod trade_url_tests {
             "LD_PRELOAD=/tmp/x.so /bin/sh %command%",
             "%command%",
             "+connect 1.2.3.4:27015 +password %COMMAND%",
+            "-connect=1.2.3.4 -password=%COMMAND%",
             "--gpu-launcher=/bin/sh",
             "+exec autoexec.cfg",
         ] {
@@ -3278,13 +4267,40 @@ pub struct RecentPlayer {
     pub played_at: String,
 }
 
-/// Compare names as lowercase text, with no allocation for ASCII names.
+/// The letter that an accented lowercase one is sorted with.
+fn base_letter(c: char) -> char {
+    match c {
+        'à'..='æ' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'œ' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => 's',
+        'ţ' | 'ť' | 'ț' => 't',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ё' => 'е',
+        c => c,
+    }
+}
+
+/// Compare names as lowercase text, with an accented letter beside its base
+/// letter. No allocation, except for names that differ in accents alone.
 pub fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         a.bytes().map(|c| c.to_ascii_lowercase())
             .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
     } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
+        fn letters(s: &str) -> impl Iterator<Item = char> {
+            s.chars().flat_map(char::to_lowercase).map(base_letter)
+        }
+        letters(a).cmp(letters(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
     }
 }
 
@@ -3296,5 +4312,150 @@ pub fn contains_ignore_case(text: &str, lowercase_query: &str) -> bool {
         text.as_bytes().windows(lowercase_query.len()).any(|w| w.eq_ignore_ascii_case(lowercase_query.as_bytes()))
     } else {
         text.to_lowercase().contains(lowercase_query)
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn accented_names_are_sorted_with_their_base_letter() {
+        let mut names = ["Zelda", "Étoile", "été", "Ete", "Œuvre", "Horreur", "Épopée", "Ёлка", "Жук", "Егерь", "Öoo", "ete"];
+        names.sort_by(|a, b| super::cmp_ignore_case(a, b));
+        assert_eq!(names, ["Épopée", "Ete", "ete", "été", "Étoile", "Horreur", "Öoo", "Œuvre", "Zelda", "Егерь", "Ёлка", "Жук"]);
+    }
+}
+
+#[cfg(test)]
+mod group_role_tests {
+    use super::*;
+
+    const EVERYBODY: u64 = 9;
+
+    /// Three roles over that of everybody: the first may change roles, the second
+    /// may give them, the third may kick.
+    fn group(owner: u32, me: u32, mine: &[u64]) -> ChatGroup {
+        let role = |role_id, ordinal| ChatRole { role_id, name: role_id.to_string(), ordinal };
+        let member = |account_id, role_ids: &[u64]| ChatGroupMember { steam_id: account_to_steam_id(account_id), account_id, role_ids: role_ids.into(), ..Default::default() };
+        ChatGroup {
+            owner_id: if owner == 0 { 0 } else { account_to_steam_id(owner) },
+            default_role_id: EVERYBODY,
+            roles: vec![role(EVERYBODY, 3), role(3, 2), role(1, 0), role(2, 1)],
+            role_actions: vec![
+                ChatRoleActions { role_id: EVERYBODY, can_chat: true, ..Default::default() },
+                ChatRoleActions { role_id: 1, can_change_group_roles: true, can_change_user_roles: true, ..Default::default() },
+                ChatRoleActions { role_id: 2, can_change_user_roles: true, ..Default::default() },
+                ChatRoleActions { role_id: 3, can_kick: true, ..Default::default() },
+            ],
+            my_role_ids: mine.into(),
+            members: vec![member(me, mine), member(20, &[3, EVERYBODY]), member(30, &[EVERYBODY])],
+            ..Default::default()
+        }
+    }
+
+    fn order(g: &ChatGroup) -> Vec<u64> {
+        g.sorted_roles().iter().map(|r| r.role_id).collect()
+    }
+
+    #[test]
+    fn a_role_is_changed_from_above() {
+        let may = |g: &ChatGroup| order(g).into_iter().map(|r| (g.may_edit_role(10, r), g.may_assign_role(10, r))).collect::<Vec<_>>();
+        let (yes, no) = (true, false);
+        assert_eq!(order(&group(10, 10, &[EVERYBODY])), [1, 2, 3, EVERYBODY], "that of everybody is the last one");
+        assert_eq!(may(&group(10, 10, &[EVERYBODY])), [(yes, yes), (yes, yes), (yes, yes), (yes, no)], "the owner; nobody loses the role of everybody");
+        assert_eq!(may(&group(20, 10, &[1, EVERYBODY])), [(no, no), (yes, yes), (yes, yes), (yes, no)], "not one's own highest role");
+        assert_eq!(may(&group(20, 10, &[2, EVERYBODY])), [(no, no), (no, no), (no, yes), (no, no)]);
+        assert_eq!(may(&group(20, 10, &[3, EVERYBODY])), [(no, no); 4]);
+        let clan = ChatGroup { clan_id: 5, ..group(10, 10, &[1]) };
+        assert_eq!(may(&clan), [(yes, no); 4], "a community group gives its roles on its page");
+    }
+
+    #[test]
+    fn roles_move_within_what_one_may_change() {
+        let may = |g: &ChatGroup| order(g).into_iter().map(|r| g.may_move_role(10, r)).collect::<Vec<_>>();
+        assert_eq!(may(&group(10, 10, &[])), [(false, true), (true, true), (true, false), (false, false)]);
+        assert_eq!(may(&group(20, 10, &[1])), [(false, false), (false, true), (true, false), (false, false)], "not up beside one's own");
+        assert_eq!(may(&group(20, 10, &[3])), [(false, false); 4]);
+        let mut g = group(10, 10, &[]);
+        g.apply(&GroupChange::MoveRole { role: 3, ordinal: 1 });
+        assert_eq!(order(&g), [1, 3, 2, EVERYBODY]);
+        g.apply(&GroupChange::DeleteRole { role: 3 });
+        assert_eq!((order(&g), g.rights(3), g.members[1].role_ids.len()), (vec![1, 2, EVERYBODY], None, 1));
+    }
+
+    #[test]
+    fn somebody_can_always_change_the_roles() {
+        let take_right = GroupChange::SetRight { role: 1, right: ChatRight::EditRoles, on: false };
+        let take_role = GroupChange::TakeRole { steam_id: account_to_steam_id(10), role: 1 };
+        let delete = GroupChange::DeleteRole { role: 1 };
+        let g = group(0, 10, &[1, EVERYBODY]);
+        for change in [&take_right, &take_role, &delete] {
+            assert!(g.loses_last_manager(change), "{change:?}");
+            assert!(!group(30, 10, &[1]).loses_last_manager(change), "the owner is left");
+        }
+        // Another member with the role is left only where the role stays.
+        let mut two = g.clone();
+        two.apply(&GroupChange::GiveRole { steam_id: account_to_steam_id(20), role: 1 });
+        assert_eq!([&take_right, &take_role, &delete].map(|c| two.loses_last_manager(c)), [true, false, true]);
+        // And one with another role that has the right.
+        let mut other = two.clone();
+        other.apply(&GroupChange::SetRight { role: 3, right: ChatRight::EditRoles, on: true });
+        assert_eq!([&take_right, &take_role, &delete].map(|c| other.loses_last_manager(c)), [false; 3]);
+        // Nothing else is refused.
+        for change in [GroupChange::SetRight { role: 1, right: ChatRight::AssignRoles, on: false }, GroupChange::DeleteRole { role: 3 }, GroupChange::SetRight { role: 1, right: ChatRight::EditRoles, on: true }] {
+            assert!(!g.loses_last_manager(&change), "{change:?}");
+        }
+    }
+
+    #[test]
+    fn a_right_counts_for_who_has_the_role() {
+        let mut g = group(20, 10, &[EVERYBODY]);
+        assert!(!g.may_act_on(10, ChatRight::Kick, account_to_steam_id(30)));
+        g.apply(&GroupChange::SetRight { role: EVERYBODY, right: ChatRight::Kick, on: true });
+        assert!(g.may_act_on(10, ChatRight::Kick, account_to_steam_id(30)));
+        assert!(!g.may_act_on(10, ChatRight::Kick, g.owner_id) && !g.may_act_on(10, ChatRight::Kick, account_to_steam_id(10)));
+        let all = ChatRoleActions::all();
+        for right in [ChatRight::Channels, ChatRight::Kick, ChatRight::Ban, ChatRight::Invite, ChatRight::Details, ChatRight::Chat, ChatRight::EditRoles, ChatRight::AssignRoles, ChatRight::MentionAll, ChatRight::Broadcast] {
+            let mut one = ChatRoleActions::default();
+            *one.of(right) = true;
+            assert!(all.has(right) && one.has(right) && one != ChatRoleActions::default());
+        }
+    }
+
+    #[test]
+    fn channels_go_after_another_one() {
+        let room = |id, sort_order| ChatRoomChannel { id, sort_order, ..Default::default() };
+        let mut g = ChatGroup { rooms: vec![room(1, 1), room(2, 2), room(3, 4)], ..Default::default() };
+        let ids = |g: &ChatGroup| g.rooms.iter().map(|r| (r.id, r.sort_order)).collect::<Vec<_>>();
+        g.apply(&GroupChange::MoveChannel { chat_id: 1, after: 2 });
+        assert_eq!(ids(&g), [(2, 0), (1, 1), (3, 2)]);
+        g.apply(&GroupChange::MoveChannel { chat_id: 3, after: 0 });
+        assert_eq!(ids(&g), [(3, 0), (2, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn a_level_says_which_messages_are_told() {
+        let mut g = ChatGroup { rooms: vec![ChatRoomChannel { id: 1, ..Default::default() }, ChatRoomChannel { id: 2, ..Default::default() }], ..Default::default() };
+        let plain = GroupMessage { chat_id: 1, ..Default::default() };
+        let all = GroupMessage { mentioned_me: true, ..plain.clone() };
+        let named = GroupMessage { named_me: true, ..all.clone() };
+        let told = |g: &ChatGroup, chat_id| [&plain, &all, &named].map(|m| g.notifies(&GroupMessage { chat_id, ..(*m).clone() }));
+        assert_eq!(told(&g, 1), [true; 3], "who never chose hears of every message");
+        assert_eq!(told(&ChatGroup { clan_id: 5, ..g.clone() }, 1), [false, true, true]);
+        for (level, expected) in [(1, [false; 3]), (2, [false, false, true]), (3, [false, true, true]), (4, [true; 3])] {
+            g.apply(&GroupChange::Notify { chat_id: None, level });
+            assert_eq!(told(&g, 1), expected, "level {level}");
+        }
+        // One channel has its own level.
+        g.apply(&GroupChange::Notify { chat_id: Some(2), level: 1 });
+        assert_eq!((told(&g, 1), told(&g, 2)), ([true; 3], [false; 3]));
+        g.apply(&GroupChange::Notify { chat_id: Some(2), level: 0 });
+        assert_eq!(told(&g, 2), [true; 3]);
+        // The mark for unread messages is another matter, except for a group that Aurora muted.
+        g.apply(&GroupChange::MarkUnread(false));
+        assert_eq!((told(&g, 1), g.notification_level()), ([false; 3], 1));
+        g.apply(&GroupChange::Notify { chat_id: None, level: 3 });
+        assert_eq!((told(&g, 1), g.unread_muted), ([false, true, true], true));
+        g.apply(&GroupChange::Notify { chat_id: None, level: 4 });
+        assert_eq!((told(&g, 1), g.unread_muted), ([true; 3], false));
     }
 }

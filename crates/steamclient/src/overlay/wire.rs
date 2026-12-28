@@ -58,6 +58,22 @@ pub const MOD_SHIFT: u8 = 1;
 pub const MOD_CTRL: u8 = 2;
 pub const MOD_ALT: u8 = 4;
 
+/// A menu of the controller layout while a finger or a stick is on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Menu {
+    pub radial: bool,
+    /// The names of the entries show, not only the one that is chosen.
+    pub labels: bool,
+    pub selected: Option<u32>,
+    /// Where the finger is, -1 to 1 to the right and up.
+    pub at: [f32; 2],
+    /// Its middle in hundredths of the screen.
+    pub place: [f32; 2],
+    pub scale: f32,
+    pub opacity: f32,
+    pub items: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromGame {
     /// First message: who we are and the back buffer's size.
@@ -76,6 +92,8 @@ pub enum FromGame {
     ScreenshotChunk(Vec<u8>),
     /// Finish streaming a captured RGB screenshot.
     ScreenshotEnd,
+    /// The menus of the controller layout that are open now.
+    Menus(Vec<Menu>),
 }
 
 /// One texture change, in egui's terms (`TexturesDelta`).
@@ -142,6 +160,7 @@ const FRAME: u8 = 10;
 const SET_OPEN: u8 = 11;
 const CONFIG: u8 = 12;
 const TAKE_SCREENSHOT: u8 = 13;
+const MENUS: u8 = 14;
 
 struct W(Vec<u8>);
 
@@ -200,6 +219,14 @@ impl<'a> R<'a> {
     }
     fn str(&mut self) -> io::Result<String> {
         Ok(String::from_utf8_lossy(self.bytes()?).into_owned())
+    }
+    fn menu(&mut self) -> io::Result<Menu> {
+        let (radial, labels) = (self.u8()? != 0, self.u8()? != 0);
+        let selected = Some(self.u32()?).filter(|n| *n != u32::MAX);
+        let (at, place) = ([self.f32()?, self.f32()?], [self.f32()?, self.f32()?]);
+        let (scale, opacity) = (self.f32()?, self.f32()?);
+        let items = 0..self.count(4)?;
+        Ok(Menu { radial, labels, selected, at, place, scale, opacity, items: items.map(|_| self.str()).collect::<io::Result<_>>()? })
     }
     /// A count of items at least `min` bytes each (guards huge allocations).
     fn count(&mut self, min: usize) -> io::Result<usize> {
@@ -292,6 +319,20 @@ impl FromGame {
             FromGame::ScreenshotEnd => {
                 w.u8(SCREENSHOT_END);
             }
+            FromGame::Menus(menus) => {
+                w.u8(MENUS);
+                w.u32(menus.len() as u32);
+                for m in menus {
+                    w.u8(m.radial as u8);
+                    w.u8(m.labels as u8);
+                    w.u32(m.selected.unwrap_or(u32::MAX));
+                    for v in [m.at[0], m.at[1], m.place[0], m.place[1], m.scale, m.opacity] {
+                        w.f32(v);
+                    }
+                    w.u32(m.items.len() as u32);
+                    m.items.iter().for_each(|item| w.str(item));
+                }
+            }
         }
         w.0
     }
@@ -332,6 +373,11 @@ impl FromGame {
             }
             SCREENSHOT_CHUNK => FromGame::ScreenshotChunk(r.bytes()?.to_vec()),
             SCREENSHOT_END => FromGame::ScreenshotEnd,
+            MENUS => {
+                // 34 bytes: a menu without entries.
+                let menus = 0..r.count(34)?;
+                FromGame::Menus(menus.map(|_| r.menu()).collect::<io::Result<_>>()?)
+            }
             _ => return Err(bad()),
         })
     }
@@ -508,6 +554,11 @@ mod tests {
             FromGame::ScreenshotStart { width: 2, height: 1 },
             FromGame::ScreenshotChunk(vec![1, 2, 3, 4, 5, 6]),
             FromGame::ScreenshotEnd,
+            FromGame::Menus(vec![
+                Menu { radial: true, labels: true, selected: Some(2), at: [0.5, -1.0], place: [50.0, 60.0], scale: 1.0, opacity: 0.9, items: vec!["Map".into(), String::new()] },
+                Menu { radial: false, labels: false, selected: None, at: [0.0; 2], place: [1.0, 2.0], scale: 2.0, opacity: 0.5, items: vec![] },
+            ]),
+            FromGame::Menus(vec![]),
             FromGame::Input {
                 modifiers: MOD_SHIFT | MOD_CTRL,
                 events: vec![

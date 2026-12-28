@@ -10,6 +10,9 @@
 //! a game without library art) are remembered too, so the fallback art
 //! shows at once on later starts instead of after another failed request.
 //!
+//! AVIF pictures are saved as PNG: nothing else here can read them. Without the
+//! program that turns them into PNG they are not downloaded.
+//!
 //! In memory, a picture is kept only as its GPU texture (no decoded or
 //! downloaded copy), and only while it's on screen: a texture unused for
 //! [`UNUSED_FOR`] is dropped and comes back from the disk cache when needed.
@@ -21,6 +24,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use video::proxy::{PROXIES, Proxies};
 
 /// Pictures older than this are checked again (in the background).
 const FRESH_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -34,6 +38,8 @@ const UNUSED_FOR: Duration = Duration::from_secs(5);
 /// Failed in-memory entries expire after this TTL so transient errors can retry,
 /// and the failed-entry set is capped to avoid unbounded growth in long sessions.
 const FAILED_TTL: Duration = Duration::from_secs(120);
+/// AVIF pictures that are turned into PNG at once: each one is a process.
+static CONVERTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const MAX_FAILED_ENTRIES: usize = 2048;
 /// Cap retained in-memory `Entry::Ready` bytes (e.g. animated WebP/GIF) so
 /// long sessions do not grow unboundedly.
@@ -59,8 +65,9 @@ fn maybe_schedule_trim(rt: &tokio::runtime::Handle, dir: &PathBuf) {
 enum Entry {
     Pending,
     Ready(Bytes, Option<String>, std::time::Instant),
-    /// `disk_cached`: true for persistent 403/404/410 `.missing` markers; false
-    /// for transient failures that should auto-retry after `FAILED_TTL`.
+    /// `disk_cached`: true for persistent 403/404/410 `.missing` markers and for
+    /// pictures that can't be read here; false for transient failures that should
+    /// auto-retry after `FAILED_TTL`.
     Failed { err: String, at: std::time::Instant, disk_cached: bool },
 }
 
@@ -253,10 +260,13 @@ impl BytesLoader for ImageCache {
                 Fresh(Vec<u8>, Option<String>),
                 Stale(Vec<u8>, Meta),
                 KnownMissing(String),
+                Unreadable,
                 Miss,
             }
+            let avif = uri.split(['?', '#']).next().is_some_and(|path| path.ends_with(".avif"));
             let disk = tokio::task::spawn_blocking(move || {
-                if let Ok(bytes) = std::fs::read(&probe_path) {
+                // One that was saved as AVIF is of no use.
+                if let Some(bytes) = std::fs::read(&probe_path).ok().filter(|b| !video::avif::is_avif(b)) {
                     let meta = read_meta(&probe_path);
                     if age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
                         DiskHit::Fresh(bytes, meta.mime)
@@ -268,6 +278,8 @@ impl BytesLoader for ImageCache {
                     if age(&missing).is_some_and(|a| a < FRESH_FOR) {
                         let status = std::fs::read_to_string(&missing).unwrap_or_default();
                         DiskHit::KnownMissing(status)
+                    } else if avif && !video::avif::supported() {
+                        DiskHit::Unreadable
                     } else {
                         DiskHit::Miss
                     }
@@ -283,6 +295,10 @@ impl BytesLoader for ImageCache {
                 }
                 DiskHit::KnownMissing(status) => {
                     done(Entry::Failed { err: format!("HTTP {}", status.trim()), at: std::time::Instant::now(), disk_cached: true });
+                    return;
+                }
+                DiskHit::Unreadable => {
+                    done(Entry::Failed { err: ui::widgets::UNREADABLE_IMAGE.into(), at: std::time::Instant::now(), disk_cached: true });
                     return;
                 }
                 DiskHit::Stale(bytes, meta) => {
@@ -304,13 +320,7 @@ impl BytesLoader for ImageCache {
                 }
             }
             match req.send().await {
-                Ok(resp) if resp.remote_addr().is_some_and(|a| {
-                    if is_trusted_https_steam_cdn_url(resp.url()) {
-                        !is_allowed_trusted_cdn_ip(a.ip())
-                    } else {
-                        !is_public_ip(a.ip())
-                    }
-                }) => {
+                Ok(resp) if resp.remote_addr().is_some_and(|a| refuses_peer(resp.url(), a, &PROXIES)) => {
                     if let Some(addr) = resp.remote_addr() {
                         tracing::warn!("image_cache: blocked response from non-public IP {addr} for {uri}");
                     }
@@ -330,9 +340,14 @@ impl BytesLoader for ImageCache {
                 }
                 Ok(resp) if resp.status().is_success() => {
                     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
-                    let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
-                    match read_image_bytes(resp).await {
+                    let mut meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
+                    let read = read_image_bytes(resp).await;
+                    let avif = read.as_ref().is_ok_and(|b| video::avif::is_avif(b));
+                    match if avif { from_avif(read.unwrap_or_default()).await } else { read } {
                         Ok(bytes) => {
+                            if avif {
+                                meta.mime = Some("image/png".into());
+                            }
                             let shared = Bytes::from(bytes);
                             let mime = meta.mime.clone();
                             done(Entry::Ready(shared.clone(), mime, std::time::Instant::now()));
@@ -350,7 +365,7 @@ impl BytesLoader for ImageCache {
                             .await;
                             maybe_schedule_trim(&rt_handle, &cache_dir);
                         }
-                        Err(e) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }),
+                        Err(e) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: avif }),
                         Err(_) => {}
                     }
                 }
@@ -580,6 +595,20 @@ fn is_allowed_trusted_cdn_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether a picture that came from `peer` is dropped. Through a proxy the
+/// peer is the proxy, often one on this computer. The picture's address and
+/// the redirects are checked before the request all the same, but the proxy
+/// looks the name up: we can't see where it leads.
+fn refuses_peer(url: &reqwest::Url, peer: std::net::SocketAddr, proxies: &Proxies) -> bool {
+    if proxies.contains(peer) {
+        false
+    } else if is_trusted_https_steam_cdn_url(url) {
+        !is_allowed_trusted_cdn_ip(peer.ip())
+    } else {
+        !is_public_ip(peer.ip())
+    }
+}
+
 fn validate_parsed_image_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("unsupported image scheme".into());
@@ -610,8 +639,12 @@ fn validate_parsed_image_url(url: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+/// The addresses of a picture's host, or of one of `proxies`, which may be private.
+fn resolve_public_addrs(host: &str, proxies: &Proxies) -> Result<Vec<std::net::SocketAddr>, String> {
     use std::net::ToSocketAddrs;
+    if let Some(found) = proxies.resolve(host) {
+        return found.map_err(|e| e.to_string());
+    }
     let mut out = Vec::new();
     for addr in (host, 0).to_socket_addrs().map_err(|e| e.to_string())? {
         if !is_public_ip(addr.ip()) {
@@ -632,7 +665,7 @@ fn resolve_public_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String>
 /// hosts still go through `resolve_public_addrs` as defense in depth.
 fn resolve_trusted_cdn_addrs(host: &str) -> Result<Vec<std::net::SocketAddr>, String> {
     if !is_trusted_steam_cdn_host(host) {
-        return resolve_public_addrs(host);
+        return resolve_public_addrs(host, &PROXIES);
     }
     use std::net::ToSocketAddrs;
     let mut out = Vec::new();
@@ -655,7 +688,7 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host, &PROXIES))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -706,7 +739,7 @@ fn is_trusted_https_steam_cdn_url(url: &reqwest::Url) -> bool {
         && url.host_str().is_some_and(is_trusted_steam_cdn_host)
 }
 
-fn build_http_client() -> reqwest::Client {
+fn http_client_builder() -> reqwest::ClientBuilder {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             tracing::warn!("image_cache: blocked redirect (too many redirects) to {}", attempt.url());
@@ -735,8 +768,10 @@ fn build_http_client() -> reqwest::Client {
         .timeout(Duration::from_secs(30))
         .redirect(redirect)
         .dns_resolver(Arc::new(PublicDnsResolver))
-        .build()
-        .unwrap_or_default()
+}
+
+fn build_http_client() -> reqwest::Client {
+    http_client_builder().build().unwrap_or_default()
 }
 
 fn build_trusted_https_client() -> reqwest::Client {
@@ -772,6 +807,11 @@ fn validate_image_url(uri: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(uri).map_err(|e| e.to_string())?;
     validate_parsed_image_url(&url)?;
     Ok(url)
+}
+
+async fn from_avif(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let _turn = CONVERTING.acquire().await;
+    tokio::task::spawn_blocking(move || video::avif::to_png(&bytes)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{}: {e}", ui::widgets::UNREADABLE_IMAGE))
 }
 
 async fn read_image_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -816,6 +856,12 @@ mod tests {
             assert!(validate_image_url(bad).is_err(), "must reject SSRF url {bad}");
         }
         assert!(validate_image_url("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/440/header.jpg").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_avif_that_cannot_be_read_is_final() {
+        let error = from_avif(b"\0\0\0\x14ftypavif and nothing more".to_vec()).await.unwrap_err();
+        assert!(error.starts_with(ui::widgets::UNREADABLE_IMAGE), "{error}");
     }
 
     #[tokio::test]
@@ -882,11 +928,49 @@ mod tests {
 
         assert!(validate_image_url("http://2130706433/a.png").is_err());
         assert!(validate_image_url("http://0177.0.0.1/a.png").is_err());
-        assert!(resolve_public_addrs("127.0.0.1").is_err());
-        assert!(resolve_public_addrs("169.254.169.254").is_err());
-        assert!(resolve_public_addrs("198.18.0.1").is_err());
+        assert!(resolve_public_addrs("127.0.0.1", &PROXIES).is_err());
+        assert!(resolve_public_addrs("169.254.169.254", &PROXIES).is_err());
+        assert!(resolve_public_addrs("198.18.0.1", &PROXIES).is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
+    }
+
+    #[tokio::test]
+    async fn pictures_arrive_through_a_local_proxy() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = proxy.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = sock.read(&mut req).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npicture").unwrap();
+            String::from_utf8_lossy(&req[..n]).into_owned()
+        });
+        let http = http_client_builder().proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap()).build().unwrap();
+        // 192.0.2.1 is reserved for examples: nothing but the proxy answers for it.
+        let resp = http.get("http://192.0.2.1/a.jpg").send().await.unwrap();
+        let (url, peer) = (resp.url().clone(), resp.remote_addr().unwrap());
+        assert_eq!(peer, addr);
+        let proxies = |host: &str| Proxies::new([format!("http://{host}:{}", addr.port())].into_iter());
+        let (given, named) = (proxies("127.0.0.1"), proxies("localhost"));
+        assert!(!refuses_peer(&url, peer, &given));
+        // A proxy given by name is known by its address once it was looked up.
+        assert!(refuses_peer(&url, peer, &named));
+        assert!(resolve_public_addrs("localhost", &given).is_err());
+        assert!(resolve_public_addrs("localhost", &named).is_ok());
+        assert!(!refuses_peer(&url, peer, &named));
+        assert_eq!(read_image_bytes(resp).await.unwrap(), b"picture");
+        let request = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
+        assert!(request.starts_with("GET http://192.0.2.1/a.jpg"), "not asked as a proxy: {request}");
+
+        // Without a proxy, or from another address than the proxy's, the check stays.
+        let cdn = reqwest::Url::parse("https://shared.fastly.steamstatic.com/a.jpg").unwrap();
+        for url in [&url, &cdn] {
+            assert!(refuses_peer(url, peer, &Proxies::default()));
+            for proxies in [&given, &named] {
+                assert!(refuses_peer(url, "127.0.0.1:1".parse().unwrap(), proxies));
+            }
+        }
     }
 
     #[test]
@@ -928,5 +1012,29 @@ mod tests {
             let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_emoticon_stays_once_it_is_there_and_is_read_once() {
+        use crate::builtin::emoticons::{Kind, texture};
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ImageCache::install(&ctx, tokio::runtime::Handle::current());
+        let url = model::chat::emoticon_urls("test_blink", false).remove(0);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(18, 18, image::Rgba([10, 200, 120, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        std::fs::write(dir().join(ImageCache::key(&url)), png.into_inner()).unwrap();
+        let mut seen = Vec::new();
+        for n in 0..200 {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(n as f64 / 60.0), ..Default::default() }, |_| {
+                seen.push(texture(&ctx, Kind::Emoticon, "test_blink", egui::Vec2::splat(20.0), false, true).0.is_some());
+            });
+            out.textures_delta.clear();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let first = seen.iter().position(|there| *there).expect("it is on disk");
+        assert!(seen[first..].iter().all(|there| *there), "{seen:?}");
+        let kept: usize = ctx.loaders().bytes.lock().iter().map(|l| l.byte_size()).sum();
+        assert_eq!(kept, 0, "only the texture is kept");
     }
 }

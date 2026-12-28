@@ -1,6 +1,7 @@
 //! A snapshot of the session built purely from [`Event`]s.
 
 use crate::{Event, Guard};
+use model::voice::{AudioDevice, VoiceEvent};
 use model::{
     AppId, ChatGroup, ChatMessage, ChatRoomId, GroupBanInfo, GroupChatId, GroupInviteInfo, GroupInviteLink, GroupMessage, OwnedApp, Persona,
     PersonaState, ProfileInfo, Relationship, SteamId, steam_id_to_account,
@@ -30,21 +31,29 @@ pub struct State {
     pub wallet: Option<(i64, i32)>,
     /// Wallet money not released yet (recent Market sales, refunds), in cents.
     pub wallet_pending: i64,
+    /// The wallet's country; empty until Steam has named it.
+    pub wallet_country: String,
     pub profiles: crate::read_cache::ReadCache<SteamId, ProfileInfo, 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
-    /// Market prices by (app, market hash name).
-    pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 128>,
+    /// Market prices by (app, market hash name), all in [`State::wallet_currency`].
+    pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 4096>,
     pub my_listings: Option<Result<model::MyListings, String>>,
+    /// Why the last request for them failed. The list from before stays in `my_listings`.
+    pub my_listings_error: Option<String>,
     pub profile_edit: Option<Result<model::ProfileEdit, String>>,
     /// Location lists by (country, state).
     pub locations: HashMap<(Option<String>, Option<String>), Vec<(String, String)>>,
     /// Names of games not in your library.
     pub app_names: HashMap<AppId, String>,
     pub email: Option<(String, bool)>,
+    /// Steam said that the account is limited: it bought nothing yet.
+    pub limited: bool,
     /// Last Steam Cloud result per game, and games syncing right now.
     pub cloud: HashMap<AppId, model::CloudReport>,
     pub cloud_syncing: std::collections::HashSet<AppId>,
+    /// Those of `cloud_syncing` whose saves are on their way up.
+    pub cloud_sending: std::collections::HashSet<AppId>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
     /// Games whose install script is running before they start: the step.
@@ -67,22 +76,64 @@ pub struct State {
     pub ignored_apps: std::collections::HashSet<AppId>,
     /// Your Steam Points Shop balance, when loaded.
     pub points_balance: Option<u64>,
+    /// The community items of the games that were asked about: the number of
+    /// each by its number among those of its game.
+    pub owned_items: HashMap<AppId, HashMap<u32, u64>>,
+    /// The games whose emoticons and backgrounds the account may buy with points.
+    pub reward_apps: Option<std::collections::HashSet<AppId>>,
     /// Games you follow in the store.
     pub followed_apps: std::collections::HashSet<AppId>,
+    /// Games marked as private (`None`: unknown, Steam hasn't said).
+    pub private_apps: Option<std::collections::HashSet<AppId>>,
     /// Your own review of each game looked up (`None`: none written).
     pub my_reviews: HashMap<AppId, Result<Option<model::UserReview>, String>>,
+    /// What your friends wrote about each game that was looked at.
+    pub friend_reviews: HashMap<AppId, Result<Vec<model::AppReview>, String>>,
+    /// Your votes on reviews since the start of Aurora. Steam's lists don't say how you voted before.
+    pub review_votes: HashMap<u64, model::ReviewVote>,
     /// The store's personal picks for this account (after sign-in).
     pub store_recs: Option<model::StoreRecommendations>,
     pub groups: HashMap<SteamId, Result<Vec<model::UserGroup>, String>>,
     /// Card collections by (profile, game, foil).
     pub card_sets: HashMap<(SteamId, AppId, bool), Result<model::CardSet, String>>,
+    /// What the bell lists and counts: `sent_notifications` without the kinds
+    /// that the account keeps out of its feed.
     pub notifications: Option<model::Notifications>,
+    /// All of them, as Steam sent them.
+    pub sent_notifications: Option<model::Notifications>,
+    /// Where each kind of notification shows (`None`: unknown, Steam hasn't said).
+    pub notify_prefs: Option<model::NotifyPrefs>,
+    pub email_opt_out: Option<Result<model::EmailOptOut, String>>,
+    /// Aurora can make and take voice calls.
+    pub voice_ready: bool,
+    /// The voice call you're in and who's ringing you.
+    pub voice: model::voice::VoiceState,
+    /// What the chats with friends tell of calls, with the times. Steam does not
+    /// keep these lines.
+    pub call_lines: HashMap<SteamId, Vec<(u64, model::voice::CallLine)>>,
+    pub voice_settings: model::voice::VoiceSettings,
+    /// Microphones and speakers, once asked for.
+    pub voice_devices: (Vec<AudioDevice>, Vec<AudioDevice>),
+    /// The microphone test, and how loud the microphone is while it records.
+    pub mic_test: (model::voice::MicTest, f32),
     pub support_tickets: Option<Result<Vec<model::SupportTicket>, String>>,
     pub account_security: Option<Result<model::AccountSecurity, String>>,
+    pub devices: Option<Result<Vec<model::SignedInDevice>, String>>,
+    /// The other computers that are signed in to the account, as far as a page
+    /// has asked for them.
+    pub remote_pcs: Vec<crate::client_comm::Pc>,
     /// Purchase history loaded so far (pages appended).
     pub purchases: Option<Result<model::PurchasePage, String>>,
     pub licenses: Option<Result<Vec<model::License>, String>>,
     pub family: Option<Result<model::FamilyStatus, String>>,
+    /// What the family plays and asks for, once a page has asked.
+    pub family_activity: model::parental::FamilyActivity,
+    /// Family View and the limits of a child. Games that they close are not in `apps`.
+    pub parental: model::parental::Parental,
+    /// How many minutes the running game may still run.
+    pub playtime_left: Option<u32>,
+    /// Who in the family plays which game, as Steam last said.
+    pub family_running: HashMap<AppId, Vec<SteamId>>,
     /// Sequence number and outcome of the most recent family management action.
     pub family_action: Option<(u64, Result<model::FamilyActionDone, String>)>,
     pub support_messages: HashMap<String, Result<Vec<model::SupportMessage>, String>>,
@@ -92,8 +143,15 @@ pub struct State {
     pub inventory_apps: HashMap<SteamId, Result<Vec<model::InventoryApp>, String>>,
     /// Games on profiles (yours and friends'), or why they're hidden.
     pub player_games: crate::read_cache::ReadCache<SteamId, Result<Vec<model::PlayerGame>, String>, 32>,
+    /// One's own games, with those that the limits of the account close. They are
+    /// not in `player_games`.
+    pub all_my_games: Vec<model::PlayerGame>,
+    /// Every app in the library of the friends that a filter of the library asks for.
+    pub friend_apps: HashMap<SteamId, Result<std::collections::HashSet<AppId>, String>>,
     /// Your achievements per game: (unlocked, total).
     pub achievements: HashMap<AppId, (u32, u32)>,
+    /// The last request for the progress in many games got no answer.
+    pub achievement_progress_failed: bool,
     /// Game server details asked for with "View server info".
     pub servers: HashMap<String, Result<crate::a2s::ServerInfo, String>>,
     /// Cached A2S_PLAYER lists keyed by `"ip:port"`.
@@ -106,15 +164,51 @@ pub struct State {
     pub session_coplay: Vec<(SteamId, AppId, u64)>,
     /// A game's achievement list, once loaded.
     pub achievement_list: crate::read_cache::ReadCache<AppId, Result<Vec<model::Achievement>, String>, 64>,
+    /// What the pages of the games opened so far show.
+    pub game_pages: HashMap<AppId, crate::game_page::GamePage>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
+    /// The games that download next. An update that waits for its hours, or for
+    /// the player, is only in `download_requests`.
     pub download_queue: Vec<AppId>,
+    /// What was asked for each game of the queue.
+    pub download_requests: Vec<crate::download::InstallRequest>,
+    /// The whole queue. The limits of the account keep closed games out of those two.
+    pub sent_queue: Vec<crate::download::InstallRequest>,
+    /// All downloads are paused, and the queue waits with them.
+    pub downloads_held: bool,
+    /// Proton versions and runtimes that Steam lists for Linux.
+    pub tools: Vec<crate::tools::Tool>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
+    /// Wishlists of other people, in their order. One that is hidden is empty.
+    pub user_wishlists: crate::read_cache::ReadCache<SteamId, Result<Vec<(AppId, u64)>, String>, 64>,
     pub cart: Option<Vec<model::CartLine>>,
-    pub license_count: usize,
+    /// The packages the account has a license of. A game can come in several.
+    pub packages: std::collections::HashSet<u32>,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     pub friends: HashMap<SteamId, Relationship>,
+    /// Steam has sent the list of friends, which may be empty.
+    pub friends_loaded: bool,
+    /// Groups the account is in, is invited to or has asked to join. Their names
+    /// and pictures are in `personas`, for those that invite it.
+    pub clans: HashMap<SteamId, crate::community_actions::ClanRelationship>,
+    /// When that list last changed.
+    pub clans_changed: Option<std::time::Instant>,
+    /// Members, online and in a game, of the groups that invite the account.
+    pub clan_counts: HashMap<SteamId, (u32, u32, u32)>,
     pub personas: HashMap<SteamId, Persona>,
+    /// Your categories of friends, by name.
+    pub friend_categories: Vec<model::FriendCategory>,
+    /// The emoticons, stickers and chat effects you own, once Steam has sent them.
+    pub emoticons: Option<model::chat::Emoticons>,
+    /// How the pictures for chats fare, by the number of the upload.
+    pub chat_uploads: HashMap<u64, crate::ChatUpload>,
+    /// Who gave a reaction in a group, the first few, once it was asked for.
+    pub reactors: HashMap<crate::GroupReaction, Vec<SteamId>>,
+    /// What Steam said to reports of messages, by their number.
+    pub chat_reports: HashMap<u64, Result<(), i32>>,
+    /// Where others can offer this account a trade, once it was asked for.
+    pub trade_offer_url: Option<String>,
     /// Conversations by friend, oldest message first.
     pub chats: crate::read_cache::ReadCache<SteamId, Vec<ChatMessage>, 128>,
     /// Unread message counts by friend.
@@ -133,10 +227,14 @@ pub struct State {
     pub group_invite_links: HashMap<GroupChatId, Result<Vec<GroupInviteLink>, String>>,
     /// Ban lists per group.
     pub group_bans: HashMap<GroupChatId, Result<Vec<GroupBanInfo>, String>>,
+    /// Who was invited and has not answered, per group.
+    pub group_invited: HashMap<GroupChatId, Result<Vec<model::GroupInvited>, String>>,
     /// Member search results for large/virtualized groups.
     pub group_member_search: HashMap<GroupChatId, Vec<Persona>>,
     pub launching: Option<AppId>,
     pub playing: Option<AppId>,
+    /// Everything that Aurora has started and that runs: SteamVR goes on behind its games.
+    pub running: std::collections::HashSet<AppId>,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -147,6 +245,14 @@ pub struct State {
     pub guard_error: Option<String>,
     /// Community pages loaded so far (Workshop items, guides, discussions).
     pub hub: crate::hub::Cache,
+    /// The Workshop items that the account subscribes to, for the games whose list was asked for.
+    pub subscriptions: HashMap<AppId, Vec<crate::workshop::Subscribed>>,
+    /// Why Steam didn't send the list of a game the last time. The one that came before stays.
+    pub subscription_errors: HashMap<AppId, String>,
+    /// How often subscriptions have changed. A list that was asked for before is out of date.
+    pub subscription_changes: u32,
+    /// The Workshop, the Market and Steam's forums, as far as they were opened.
+    pub web_pages: crate::web_pages::Cache,
     /// Online, offline mode, or reconnecting.
     pub link: crate::Link,
     /// Play time recorded while not connected: game -> (seconds in all,
@@ -167,6 +273,8 @@ pub struct State {
 pub struct TransferProgress {
     pub done_bytes: u64,
     pub total_bytes: u64,
+    /// The library folder that gets the game, in a move.
+    pub to: Option<std::path::PathBuf>,
 }
 
 impl TransferProgress {
@@ -198,6 +306,22 @@ fn now() -> u64 {
 }
 
 impl State {
+    /// An update of this game has made room before its end, so its files are of
+    /// two builds.
+    pub fn half_updated(&self, id: AppId) -> bool {
+        self.download_requests.iter().any(|r| r.app_id == id && r.fetched.0 > 0)
+    }
+
+    /// The `cc` of the store with this account's prices; `None` until known.
+    pub fn store_country(&self) -> Option<String> {
+        model::store_country(&self.wallet_country, self.wallet.map(|(_, currency)| currency), &self.country)
+    }
+
+    /// The currency code of prices: the wallet's, and dollars without one.
+    pub fn wallet_currency(&self) -> i32 {
+        self.wallet.map(|w| w.1).filter(|c| *c > 0).unwrap_or(1)
+    }
+
     pub fn apply(&mut self, e: &Event) {
         match e {
             Event::Connecting => {
@@ -215,8 +339,26 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 if self.steam_id != *steam_id {
+                    self.call_lines.clear();
                     self.family = None;
                     self.family_action = None;
+                    self.family_running.clear();
+                    self.private_apps = None;
+                    self.packages.clear();
+                    self.notify_prefs = None;
+                    self.email_opt_out = None;
+                    self.devices = None;
+                    self.remote_pcs.clear();
+                    self.friend_categories.clear();
+                    self.emoticons = None;
+                    self.trade_offer_url = None;
+                    self.friends_loaded = false;
+                    self.clans.clear();
+                    self.friend_apps.clear();
+                    self.friend_reviews.clear();
+                    self.review_votes.clear();
+                    self.wallet_country.clear();
+                    self.limited = false;
                 }
                 self.phase = Phase::LoggedIn;
                 self.steam_id = *steam_id;
@@ -228,35 +370,62 @@ impl State {
             }
             Event::Level(l) => self.level = Some(*l),
             Event::Wallet { balance, currency, pending } => {
+                let before = self.wallet_currency();
                 self.wallet = Some((*balance, *currency));
+                if self.wallet_currency() != before {
+                    self.market_prices.clear();
+                }
                 self.wallet_pending = *pending;
             }
+            Event::WalletCountry(c) => self.wallet_country = c.clone(),
             Event::Profile(p) => {
                 self.profiles.insert(p.steam_id, p.clone());
             }
             Event::Inventory(inv) => {
                 self.inventories.insert((inv.steam_id, inv.app_id, inv.context_id), inv.clone());
             }
+            // Asked for with another wallet: by the account before, or before this one was known.
+            Event::MarketPrice { result: Ok(price), .. } if price.currency != self.wallet_currency() => {}
             Event::MarketPrice { app_id, hash_name, result } => {
-                // Keep order-book numbers from an earlier full load.
+                // Keep what only a full load has, whichever came first.
                 let mut result = result.clone();
                 if let (Ok(new), Some(Ok(old))) = (&mut result, self.market_prices.get(&(*app_id, hash_name.clone()))) {
                     new.lowest_sell = new.lowest_sell.or(old.lowest_sell);
                     new.highest_buy = new.highest_buy.or(old.highest_buy);
                     new.sell_count = new.sell_count.or(old.sell_count);
                     new.buy_count = new.buy_count.or(old.buy_count);
+                    new.median = new.median.take().or_else(|| old.median.clone());
+                    new.volume = new.volume.or(old.volume);
+                    new.fee_rules = new.fee_rules.or(old.fee_rules);
+                    for (new, old) in [(&mut new.sell_ladder, &old.sell_ladder), (&mut new.buy_ladder, &old.buy_ladder)] {
+                        if new.is_empty() {
+                            new.clone_from(old);
+                        }
+                    }
+                    if new.history.is_empty() {
+                        new.history.clone_from(&old.history);
+                    }
                 }
                 if let Ok(Some(r)) = result.as_ref().map(|p| p.fee_rules) {
                     self.fee_rules = r;
                 }
                 self.market_prices.insert((*app_id, hash_name.clone()), result);
             }
-            Event::MyListings(r) => self.my_listings = Some(r.clone()),
+            Event::MarketPricesDone { .. } => {}
+            Event::MyListings(r) => {
+                // A failed reload leaves the list from before.
+                self.my_listings_error = r.as_ref().err().cloned();
+                if r.is_ok() || !matches!(self.my_listings, Some(Ok(_))) {
+                    self.my_listings = Some(r.clone());
+                }
+            }
+            // What is there stays when it could not be asked for once more.
+            Event::ProfileEdit(Err(_)) if matches!(self.profile_edit, Some(Ok(_))) => {}
             Event::ProfileEdit(r) => self.profile_edit = Some(r.clone()),
             Event::Locations { country, state, result: Ok(l) } => {
                 self.locations.insert((country.clone(), state.clone()), l.clone());
             }
-            Event::Locations { .. } | Event::ProfileSaved { .. } => {}
+            Event::Locations { .. } | Event::ProfileSaved { .. } | Event::Broadcast { .. } | Event::CdKey { .. } | Event::AgreementText { .. } => {}
             Event::Comments { steam_id, result } => {
                 self.comments.insert(*steam_id, result.clone());
             }
@@ -277,8 +446,12 @@ impl State {
                 self.aliases.insert(me, Ok(Vec::new()));
             }
             Event::AliasesCleared(Err(_)) => {}
-            Event::Badges { steam_id, result } => {
-                self.badges.insert(*steam_id, result.clone());
+            // What a profile shows is the first page as Steam sorts it. The other
+            // pages are for the one who turned to them.
+            Event::Badges { steam_id, order, page, result } => {
+                if (*order, *page) == (Default::default(), 1) {
+                    self.badges.insert(*steam_id, result.clone());
+                }
             }
             Event::Reviews { steam_id, page, result } => {
                 self.reviews.insert((*steam_id, *page), result.clone());
@@ -303,7 +476,22 @@ impl State {
             Event::PointsBalance(Ok(pts)) => {
                 self.points_balance = Some(*pts);
             }
-            Event::PointsBalance(Err(_)) => {}
+            // An older number would be wrong after a purchase.
+            Event::PointsBalance(Err(_)) => self.points_balance = None,
+            Event::OwnedItems { apps, result: Ok(items) } => {
+                for app in apps {
+                    self.owned_items.insert(*app, items.iter().filter(|i| i.0 == *app).map(|i| (i.1, i.2)).collect());
+                }
+            }
+            Event::RewardApps(Ok(apps)) => self.reward_apps = Some(apps.iter().copied().collect()),
+            Event::OwnedItems { .. } | Event::RewardApps(_) | Event::RewardBought { .. } | Event::Gift { .. } | Event::RewardEquipped { .. } | Event::BadgeCrafted { .. } => {}
+            // Steam sends the new licenses too; until they are read the game would still be listed.
+            Event::GameGivenUp { app_id, result: Ok(()) } => {
+                if let Some(apps) = &mut self.apps {
+                    apps.remove(app_id);
+                }
+            }
+            Event::GameGivenUp { .. } => {}
             Event::AppIgnored { app_id, ignored, result } => {
                 if result.is_ok() && *ignored {
                     self.ignored_apps.insert(*app_id);
@@ -322,6 +510,14 @@ impl State {
                 }
             }
             Event::AppFollowed { .. } | Event::WishlistChanging { .. } => {}
+            Event::PrivateApps(ids) => self.private_apps = ids.as_ref().map(|ids| ids.iter().copied().collect()),
+            Event::PrivateAppsChanging { app_ids, private } => {
+                if let Some(apps) = &mut self.private_apps {
+                    for id in app_ids {
+                        if *private { apps.insert(*id) } else { apps.remove(id) };
+                    }
+                }
+            }
             Event::StoreRecommendations(r) => self.store_recs = Some(r.clone()),
             Event::TradeOfferSent { .. } => {}
             Event::Groups { steam_id, result } => {
@@ -341,9 +537,10 @@ impl State {
             Event::WorkshopTags { .. } => {}
             Event::RelaunchForSteamDrm { .. } => {}
             Event::AppNames(list) => self.app_names.extend(list.iter().cloned()),
+            Event::LimitedAccount(limited) => self.limited = *limited,
             Event::Email { address, validated } => self.email = Some((address.clone(), *validated)),
             Event::Regions(_) => {}
-            Event::SteamCollections(_) | Event::SteamCollectionsSaved { .. } => {}
+            Event::SteamCollections(_) | Event::SteamCollectionsSaved { .. } | Event::PlayNext(_) => {}
             Event::ShaderCompile { app_id, done, total } => {
                 self.shader_compiling.insert(*app_id, (*done, *total));
             }
@@ -358,24 +555,50 @@ impl State {
                     self.install_script.remove(app_id);
                 }
             },
-            Event::CloudSyncing { app_id } => {
+            Event::CloudSyncing { app_id, sends } => {
                 self.cloud_syncing.insert(*app_id);
+                if *sends {
+                    self.cloud_sending.insert(*app_id);
+                }
             }
             Event::CloudReport { report, held_launch } => {
                 self.cloud_syncing.remove(&report.app_id);
+                self.cloud_sending.remove(&report.app_id);
                 if held_launch.is_some() && self.launching == Some(report.app_id) {
                     self.launching = None;
                 }
-                self.cloud.insert(report.app_id, report.clone());
+                let mut report = report.clone();
+                // Only a start hears of other computers. What it heard holds until the cloud changes.
+                if let Some(old) = self.cloud.get(&report.app_id).filter(|old| !report.asked && old.change == report.change) {
+                    report.elsewhere = old.elsewhere.clone();
+                }
+                self.cloud.insert(report.app_id, report);
             }
             Event::Notifications(n) => {
                 let mut notifications = n.clone();
                 notifications.items.sort_by_key(|n| std::cmp::Reverse(n.time));
-                self.notifications = Some(notifications);
+                self.sent_notifications = Some(notifications);
+                self.fill_feed();
             }
             Event::NotificationsArrived(_) => {}
+            Event::NotifyPrefs(prefs) => {
+                self.notify_prefs = prefs.clone();
+                self.fill_feed();
+            }
+            Event::EmailOptOut(r) => self.email_opt_out = Some(r.clone()),
             Event::SupportTickets(r) => self.support_tickets = Some(r.clone()),
             Event::AccountSecurity(r) => self.account_security = Some(r.clone()),
+            Event::Devices(r) => self.devices = Some(r.clone()),
+            Event::DeviceSignedOut { id, result } => {
+                if let (Ok(()), Some(Ok(devices))) = (result, &mut self.devices) {
+                    devices.retain(|d| d.id != *id);
+                }
+            }
+            Event::RemotePcs(pcs) => {
+                self.remote_pcs = pcs.clone();
+                self.forget_remote_games();
+            }
+            Event::RemotePcAsked { .. } => {}
             Event::Purchases { more, result } => match (more, &mut self.purchases, result) {
                 (true, Some(Ok(page)), Ok(next)) => {
                     page.rows.extend(next.rows.iter().cloned());
@@ -389,6 +612,7 @@ impl State {
                     self.family = Some(result.clone());
                 }
             }
+            Event::FamilyRunning(running) => self.family_running = running.clone(),
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
                 if self.phase == Phase::LoggedIn
                     && self.steam_id == *steam_id
@@ -429,31 +653,92 @@ impl State {
                 self.inventory_apps.insert(*steam_id, result.clone());
             }
             Event::PlayerGames { steam_id, result } => {
-                self.player_games.insert(*steam_id, result.clone());
+                if !failed_after(self.player_games.get(steam_id), result) {
+                    self.player_games.insert(*steam_id, result.clone());
+                    if *steam_id == self.steam_id && let Ok(all) = result {
+                        self.all_my_games = all.clone();
+                        self.show_my_games();
+                    }
+                }
             }
-            Event::Achievements { app_id, result } => {
+            Event::FriendApps { steam_id, result } => {
+                if !failed_after(self.friend_apps.get(steam_id), result) {
+                    self.friend_apps.insert(*steam_id, result.clone().map(|apps| apps.into_iter().collect()));
+                }
+            }
+            // Asked for by an account that has signed out since.
+            Event::Achievements { steam_id, .. } | Event::AchievementProgress { steam_id, .. } | Event::GamePage { steam_id, .. } | Event::FriendReviews { steam_id, .. } if *steam_id != self.steam_id => {}
+            Event::FriendReviews { app_id, result, .. } => {
+                self.friend_reviews.insert(*app_id, result.clone());
+            }
+            Event::ReviewVoted { review, vote, result: Ok(()) } => {
+                // One vote at a time, as on Steam's pages.
+                self.review_votes.insert(*review, *vote);
+            }
+            Event::ReviewVoted { .. } => {}
+            Event::Achievements { app_id, result, .. } => {
                 if let Ok(list) = result {
                     let unlocked = list.iter().filter(|a| a.unlocked).count() as u32;
                     self.achievements.insert(*app_id, (unlocked, list.len() as u32));
                 }
-                self.achievement_list.insert(*app_id, result.clone());
+                // A failed update leaves the list from before.
+                if result.is_ok() || !matches!(self.achievement_list.get(app_id), Some(Ok(_))) {
+                    self.achievement_list.insert(*app_id, result.clone());
+                }
             }
+            Event::GamePage { app_id, part, .. } => self.game_pages.entry(*app_id).or_default().apply(part.clone()),
             Event::AchievementUnlocks { .. } | Event::GameAchievementsUnlocked { .. } => {}
-            Event::AchievementProgress(list) => {
-                for (app, unlocked, total) in list {
+            Event::AchievementProgress { result, .. } => {
+                self.achievement_progress_failed = result.is_err();
+                for (app, unlocked, total) in result.iter().flatten() {
                     self.achievements.insert(*app, (*unlocked, *total));
                 }
             }
-            Event::Licenses { count } => self.license_count = *count,
+            Event::Licenses(packages) => self.packages = packages.iter().copied().collect(),
             Event::Apps(apps) => {
+                let known: std::collections::HashSet<AppId> = apps.iter().map(|a| a.app_id).collect();
+                self.downloads.retain(|id, _| known.contains(id) || !self.parental.blocks_app(*id));
                 for a in apps.iter() {
                     for path in &a.art {
                         model::art::remember(a.app_id, path);
                     }
                 }
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
+                self.show_my_games();
+                self.show_queue();
             }
-            Event::Friends(list) => self.friends = list.iter().copied().collect(),
+            Event::Friends(list) => {
+                self.friends = list.iter().copied().collect();
+                self.friends_loaded = true;
+            }
+            Event::Clans(list) => {
+                let before = std::mem::replace(&mut self.clans, list.iter().copied().collect());
+                let changed: std::collections::HashSet<SteamId> = before.keys().chain(self.clans.keys()).filter(|id| before.get(id) != self.clans.get(id)).copied().collect();
+                if !changed.is_empty() {
+                    self.clans_changed = Some(std::time::Instant::now());
+                    self.hub.place_changed(&changed);
+                }
+            }
+            Event::ClanCounts { clan, members, online, in_game } => _ = self.clan_counts.insert(*clan, (*members, *online, *in_game)),
+            Event::FriendCategories(list) => {
+                self.friend_categories = list.clone();
+                self.friend_categories.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
+            }
+            Event::FriendCategoryChanged { id, name, add, remove } => {
+                let list = &mut self.friend_categories;
+                let at = list.iter().position(|c| c.id == *id).unwrap_or_else(|| {
+                    list.push(model::FriendCategory { id: *id, ..Default::default() });
+                    list.len() - 1
+                });
+                let category = &mut list[at];
+                if let Some(name) = name {
+                    category.name = name.clone();
+                }
+                category.members.retain(|m| !remove.contains(m) && !add.contains(m));
+                category.members.extend(add);
+                list.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
+            }
+            Event::FriendCategoryDeleted(id) => self.friend_categories.retain(|c| c.id != *id),
             Event::Personas(list) => {
                 for p in list {
                     let mut p = p.clone();
@@ -475,23 +760,33 @@ impl State {
             }
             Event::Message(m) => {
                 let chat = self.chats.get_or_default(m.friend);
-                // The server echoes our own messages; skip exact duplicates.
-                if !chat.iter().rev().take(5).any(|c| c.from == m.from && c.text == m.text && c.invite == m.invite && c.time.abs_diff(m.time) < 5) {
+                // Steam echoes our own messages. The time and the ordinal are the name of a message.
+                if !chat.iter().rev().any(|c| (c.time, c.ordinal) == (m.time, m.ordinal)) {
                     chat.push(m.clone());
                 }
                 if m.from != self.steam_id {
                     *self.unread.entry(m.friend).or_default() += 1;
                     self.typing.remove(&m.friend);
+                } else if let Some(e) = &mut self.emoticons {
+                    e.used_in(&m.raw, m.time);
                 }
             }
+            Event::MessageReaction { friend, timestamp, ordinal, reaction_type, reaction, reactor, is_add } => {
+                let mine = *reactor == self.steam_id;
+                if let Some(m) = self.chats.get_mut(friend).and_then(|chat| chat.iter_mut().find(|m| (m.time, m.ordinal) == (*timestamp as u64, *ordinal))) {
+                    model::MessageReaction::count(&mut m.reactions, *reaction_type, reaction, mine, *is_add);
+                }
+                self.reaction_used(*reaction_type, reaction, mine && *is_add);
+            }
+            Event::Emoticons(e) => self.emoticons = Some(e.clone()),
             Event::Typing { from } => {
                 self.typing.insert(*from, now());
             }
             Event::History { friend, messages } => {
                 let chat = self.chats.get_or_default(*friend);
-                let newest_loaded = messages.last().map(|m| m.time).unwrap_or(0);
+                let newest_loaded = messages.last().map(|m| (m.time, m.ordinal));
                 let mut merged = messages.clone();
-                merged.extend(chat.iter().filter(|m| m.time > newest_loaded).cloned());
+                merged.extend(chat.iter().filter(|m| Some((m.time, m.ordinal)) > newest_loaded).cloned());
                 *chat = merged;
             }
             Event::ChatGroups(list) => {
@@ -517,9 +812,8 @@ impl State {
                 entry.name = g.name.clone();
                 entry.tagline = g.tagline.clone();
                 entry.avatar_url = g.avatar_url.clone();
-                if g.owner_id != 0 {
-                    entry.owner_id = g.owner_id;
-                }
+                // Nobody owns it once the owner has left.
+                entry.owner_id = g.owner_id;
                 entry.clan_id = g.clan_id;
                 entry.app_id = g.app_id;
                 if g.default_role_id != 0 {
@@ -555,10 +849,11 @@ impl State {
                     entry.active_member_count = *n;
                 }
             }
-            Event::ChatGroupRemoved(id) => {
+            Event::ChatGroupRemoved { group_id: id, .. } => {
                 self.chat_groups.remove(id);
                 self.group_invite_links.remove(id);
                 self.group_bans.remove(id);
+                self.group_invited.remove(id);
                 self.group_member_search.remove(id);
                 self.group_messages.retain(|(gid, _), _| gid != id);
                 self.group_more_history.retain(|(gid, _), _| gid != id);
@@ -595,15 +890,21 @@ impl State {
                     chat.push(m.clone());
                     chat.sort_by_key(|x| (x.time, x.ordinal));
                 }
+                if m.from == self.steam_id && let Some(e) = &mut self.emoticons {
+                    e.used_in(&m.raw, m.time);
+                }
+                let blocked = self.is_blocked(m.from);
                 if let Some(g) = self.chat_groups.get_mut(&m.group_id) {
                     let group_muted = g.unread_muted;
                     if let Some(ch) = g.channel_mut(m.chat_id) {
+                        // As in Steam, what blocked people write is read, unless something else waits already.
+                        let read = m.from == self.steam_id || blocked && ch.unread_badge() == 0;
                         ch.time_last_message = ch.time_last_message.max(m.time as u32);
                         ch.accountid_last_message = steam_id_to_account(m.from);
                         if !m.text.is_empty() {
                             ch.last_message = m.text.clone();
                         }
-                        if m.from == self.steam_id {
+                        if read {
                             ch.time_last_ack = ch.time_last_ack.max(m.time as u32);
                             ch.unread = 0;
                         } else if is_new && m.server_msg.is_none() && !group_muted && !ch.unread_muted {
@@ -624,35 +925,13 @@ impl State {
             Event::GroupMessageReaction { group_id, chat_id, timestamp, ordinal, reaction_type, reaction, reactor, is_add } => {
                 if let Some(list) = self.group_messages.get_mut(&(*group_id, *chat_id)) {
                     if let Some(msg) = list.iter_mut().find(|m| m.time as u32 == *timestamp && m.ordinal == *ordinal) {
-                        let mine = *reactor == self.steam_id;
-                        if let Some(r) = msg.reactions.iter_mut().find(|r| r.reaction_type == *reaction_type && r.reaction == *reaction) {
-                            if *is_add {
-                                if !mine || !r.reacted {
-                                    r.count = r.count.saturating_add(1);
-                                }
-                                if mine {
-                                    r.reacted = true;
-                                }
-                            } else {
-                                if !mine || r.reacted {
-                                    r.count = r.count.saturating_sub(1);
-                                }
-                                if mine {
-                                    r.reacted = false;
-                                }
-                            }
-                            msg.reactions.retain(|r| r.count > 0);
-                        } else if *is_add {
-                            msg.reactions.push(model::MessageReaction {
-                                reaction_type: *reaction_type,
-                                reaction: reaction.clone(),
-                                count: 1,
-                                reacted: mine,
-                            });
-                        }
+                        model::MessageReaction::count(&mut msg.reactions, *reaction_type, reaction, *reactor == self.steam_id, *is_add);
                     }
                 }
+                self.reaction_used(*reaction_type, reaction, *is_add && *reactor == self.steam_id);
+                self.reactors.remove(&crate::GroupReaction { chat_id: *chat_id, message: (*timestamp, *ordinal), reaction: reaction.clone() });
             }
+            Event::Reactors { reaction, people } => _ = self.reactors.insert(reaction.clone(), people.clone()),
             Event::GroupAck { group_id, chat_id, timestamp } => {
                 if let Some(ch) = self.chat_groups.get_mut(group_id).and_then(|g| g.channel_mut(*chat_id)) {
                     ch.time_last_ack = ch.time_last_ack.max(*timestamp);
@@ -675,7 +954,8 @@ impl State {
                     } else {
                         if let Some(existing) = g.members.iter_mut().find(|m| m.steam_id == member.steam_id) {
                             *existing = member.clone();
-                        } else {
+                        } else if *change == 1 {
+                            // Of somebody who was only invited Steam tells too.
                             g.members.push(member.clone());
                             g.active_member_count = g.active_member_count.max(g.members.len() as u32);
                         }
@@ -698,6 +978,7 @@ impl State {
                                 ch.time_first_unread = prev.time_first_unread;
                                 ch.time_last_mention = prev.time_last_mention;
                                 ch.unread_muted = prev.unread_muted;
+                                ch.desktop_notification_level = prev.desktop_notification_level;
                                 ch.unread = prev.unread;
                             }
                             ch
@@ -719,6 +1000,19 @@ impl State {
             Event::GroupBanList { group_id, result } => {
                 self.group_bans.insert(*group_id, result.clone());
             }
+            Event::GroupInvited { group_id, result } => {
+                self.group_invited.insert(*group_id, result.clone());
+            }
+            Event::GroupChanged { group_id, change, result: Ok(()) } => {
+                if let Some(g) = self.chat_groups.get_mut(group_id) {
+                    g.apply(change);
+                }
+                if let (model::GroupChange::RevokeInvite { steam_id }, Some(Ok(list))) = (change, self.group_invited.get_mut(group_id)) {
+                    list.retain(|i| i.steam_id != *steam_id);
+                }
+            }
+            // The window that asked shows why.
+            Event::GroupChanged { .. } | Event::GroupPictureSet { .. } | Event::GroupLinkMade { .. } => {}
             Event::GroupMemberSearch { group_id, results } => {
                 self.group_member_search.insert(*group_id, results.clone());
             }
@@ -732,6 +1026,7 @@ impl State {
                     self.launching = None;
                 }
                 self.playing = Some(*app_id);
+                self.running.insert(*app_id);
                 self.game_lobby = None;
                 self.game_connect = None;
                 // Show it on our own status right away, like Steam (unless
@@ -743,6 +1038,7 @@ impl State {
                 }
             }
             Event::GameStopped { app_id } => {
+                self.running.remove(app_id);
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -756,7 +1052,12 @@ impl State {
                     }
                 }
             }
-            Event::AntiCheatWarning { app_id, .. } => {
+            Event::SteamTools(list) => {
+                self.tools = list.clone();
+                self.show_queue();
+            }
+            Event::ToolRemoved { .. } => {}
+            Event::AntiCheatWarning { app_id, .. } | Event::AgreementsWait { app_id, .. } | Event::LaunchChoice { app_id, .. } | Event::CdKeyFirst { app_id, .. } | Event::ToolsMissing { app_id, .. } | Event::SharedCopyInUse { app_id, .. } | Event::SavesElsewhere { app_id, .. } | Event::LaunchCancelled { app_id } => {
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -767,7 +1068,16 @@ impl State {
             Event::LoggedOut { reason } => {
                 *self = State { last_error: Some(reason.clone()), ..Default::default() };
             }
-            Event::ChatAttachmentFailed(_) => {}
+            Event::ChatUpload { id, state } => _ = self.chat_uploads.insert(*id, state.clone()),
+            // The page that asked keeps the answer.
+            Event::ProfileFound { .. } | Event::PeopleFound { .. } | Event::FriendInvite(_) | Event::FriendRequestRefused | Event::FriendInviteRedeemed { .. } => {}
+            Event::MessageReported { id, result } => _ = self.chat_reports.insert(*id, *result),
+            Event::TradeOfferUrl(result) => self.trade_offer_url = result.as_ref().ok().cloned(),
+            Event::HandOverFailed { .. } => {}
+            // The pages that have asked for more ask again.
+            Event::WebPageLeft { .. } => {}
+            // The page of the screenshots keeps them.
+            Event::Screenshots(_) | Event::Recordings(_) => {}
             Event::Error(msg) => {
                 if self.playing.is_none() {
                     self.launching = None;
@@ -779,25 +1089,48 @@ impl State {
                     self.launching = None;
                 }
             }
-            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
+            Event::WorkshopSubscribed { file_id, result: Ok(()) } => {
+                self.hub.subscribe(&[*file_id], true);
+                self.subscription_changes += 1;
+            }
+            Event::WorkshopChanged { on, off } => {
+                self.hub.subscribe(on, true);
+                self.hub.subscribe(off, false);
+                for list in self.subscriptions.values_mut() {
+                    list.retain(|s| !off.contains(&s.entry.id));
+                }
+            }
+            Event::WorkshopChangeDone { .. } => self.subscription_changes += 1,
+            Event::Subscriptions { app_id, result: Ok(list) } => {
+                self.subscription_errors.remove(app_id);
+                self.subscriptions.insert(*app_id, list.clone());
+            }
+            Event::Subscriptions { app_id, result: Err(e) } => _ = self.subscription_errors.insert(*app_id, e.clone()),
+            Event::KeyActivated(_) => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
+            Event::Download(d) if self.hides(d.app_id) => {}
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
-            Event::DownloadQueue(q) => self.download_queue = q.clone(),
+            Event::DownloadQueue(q) => {
+                self.sent_queue = q.clone();
+                self.show_queue();
+            }
+            Event::DownloadsHeld(on) => self.downloads_held = *on,
+            Event::DownloadsCleared(ids) => self.downloads.retain(|id, _| !ids.contains(id)),
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {
                     self.downloads.remove(app_id);
                 }
             }
-            Event::MoveProgress { app_id, done_bytes, total_bytes } => {
-                self.moving.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes });
+            Event::MoveProgress { app_id, to, done_bytes, total_bytes } => {
+                self.moving.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes, to: Some(to.clone()) });
             }
-            Event::MoveFinished { app_id, .. } => {
+            Event::MoveFinished { app_id, .. } | Event::SavesBrought { app_id, .. } => {
                 self.moving.remove(app_id);
             }
             Event::BackupProgress { app_id, done_bytes, total_bytes } => {
-                self.backing_up.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes });
+                self.backing_up.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes, to: None });
             }
             Event::BackupFinished { app_id, .. } => {
                 self.backing_up.remove(app_id);
@@ -815,6 +1148,7 @@ impl State {
             }
             Event::DownloadFinished { app_id, result } => {
                 if let Some(d) = self.downloads.get_mut(app_id) {
+                    d.ended = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t| t.as_secs());
                     match result {
                         Ok(_) => d.phase = model::DownloadPhase::Done,
                         Err(e) => {
@@ -825,16 +1159,45 @@ impl State {
                 }
             }
             Event::Wishlist(w) => self.wishlist = Some(w.clone()),
+            Event::UserWishlist { steam_id, result } => self.user_wishlists.insert(*steam_id, result.clone()),
             Event::Cart(c) => self.cart = Some(c.clone()),
             Event::Unhandled { .. } => {}
+            Event::Parental(limits) => {
+                self.parental = limits.clone();
+                if !limits.enabled() {
+                    self.playtime_left = None;
+                }
+                self.fill_feed();
+                self.show_my_games();
+                self.show_queue();
+            }
+            Event::PlaytimeLeft(minutes) => self.playtime_left = *minutes,
+            Event::FamilyActivity { family_id, activity } if self.family_id() == Some(*family_id) => self.family_activity = activity.clone(),
+            Event::FamilyActivity { .. } | Event::ParentalBlocked(_) | Event::ParentalUnlocked(_) | Event::FeatureAskedFor { .. } | Event::PlaytimeAskedFor(_) => {}
+            Event::Voice(e) => match e {
+                VoiceEvent::Ready(ready) => self.voice_ready = *ready,
+                VoiceEvent::State(v) => self.voice = v.clone(),
+                VoiceEvent::Line { friend, line, time } => self.call_lines.entry(*friend).or_default().push((*time, *line)),
+                VoiceEvent::Settings(s) => self.voice_settings = s.clone(),
+                VoiceEvent::Devices { inputs, outputs } => self.voice_devices = (inputs.clone(), outputs.clone()),
+                VoiceEvent::MicTest { state, level } => self.mic_test = (*state, *level),
+                VoiceEvent::Ended(_) | VoiceEvent::Problem(_) => {}
+            },
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());
             }
             Event::Hub(r) => self.hub.apply(r),
+            Event::WebPage(r) => self.web_pages.apply(r),
             Event::ConnectionError { message, .. } => {
                 *self = State { last_error: Some(message.clone()), ..Default::default() };
             }
-            Event::Link(l) => self.link = *l,
+            Event::Link(l) => {
+                self.link = *l;
+                if !self.online() {
+                    self.family_running.clear();
+                    self.forget_remote_games();
+                }
+            }
             Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
             Event::CloudPending(list) => self.cloud_pending = list.iter().copied().collect(),
             Event::CloudSkipped { .. } => {}
@@ -842,7 +1205,14 @@ impl State {
             | Event::ControllerLayouts { .. }
             | Event::ControllerLayoutDownloaded { .. }
             | Event::ControllerLayoutRoute { .. }
-            | Event::ControllerLayoutApplied { .. } => {}
+            | Event::ControllerLayoutApplied { .. }
+            | Event::WebLink(_)
+            | Event::WebBeside(_)
+            | Event::WebPageFailed(_)
+            | Event::WebPageWaits
+            | Event::MaybePaid
+            | Event::WebWindowClosed
+            | Event::WebWindowToFront { .. } => {}
             Event::GameServerList { .. } | Event::LanServerList { .. } => {}
             Event::ServerPlayers { addr, result } => {
                 self.server_players.insert(addr.clone(), result.clone());
@@ -866,6 +1236,20 @@ impl State {
         self.link == crate::Link::Online
     }
 
+    /// Without a connection nobody knows what the other computers do. They stay
+    /// listed: only Steam's next list says which of them have gone.
+    fn forget_remote_games(&mut self) {
+        if !self.online() {
+            self.remote_pcs.iter_mut().for_each(|pc| (pc.apps, pc.error) = (None, None));
+        }
+    }
+
+    /// Whether this running game can be told to join somebody. It can on our
+    /// steamclient, but not on Valve's (the windowless host, the official client).
+    pub fn hears_joins(&self, app_id: AppId) -> bool {
+        self.launch_modes.get(&app_id) == Some(&crate::LaunchMode::Aurora)
+    }
+
     pub fn me(&self) -> Option<&Persona> {
         self.personas.get(&self.steam_id)
     }
@@ -874,8 +1258,16 @@ impl State {
         self.personas.get(&id).cloned().unwrap_or_else(|| Persona { steam_id: id, ..Default::default() })
     }
 
+    /// Whether the player wants to hear nothing of somebody.
+    pub fn is_blocked(&self, id: SteamId) -> bool {
+        matches!(self.friends.get(&id), Some(Relationship::Blocked | Relationship::Ignored))
+    }
+
     /// Accepted friends with their persona (if known yet).
     pub fn friend_list(&self) -> Vec<Persona> {
+        if self.closed(model::parental::Feature::Friends) {
+            return Vec::new();
+        }
         let mut out: Vec<Persona> = self
             .friends
             .iter()
@@ -903,6 +1295,9 @@ impl State {
     }
 
     pub fn online_friend_count(&self) -> usize {
+        if self.closed(model::parental::Feature::Friends) {
+            return 0;
+        }
         self.friends
             .iter()
             .filter(|(id, relationship)| {
@@ -913,6 +1308,9 @@ impl State {
     }
 
     pub fn friends_playing(&self, app_id: AppId) -> Vec<&Persona> {
+        if self.closed(model::parental::Feature::Friends) {
+            return Vec::new();
+        }
         let mut out: Vec<_> = self
             .friends
             .iter()
@@ -929,6 +1327,9 @@ impl State {
     }
 
     pub fn total_unread(&self) -> usize {
+        if self.closed(model::parental::Feature::Friends) {
+            return 0;
+        }
         self.unread.values().sum::<usize>() + self.chat_groups.values().map(ChatGroup::unread_count).sum::<usize>()
     }
 
@@ -959,9 +1360,90 @@ impl State {
         (had_unread && ts > 0).then_some(ts)
     }
 
+    /// A reaction of one's own makes its emoticon or sticker a recent one.
+    fn reaction_used(&mut self, reaction_type: i32, reaction: &str, add: bool) {
+        if add && let Some(e) = &mut self.emoticons {
+            e.used(reaction_type == 2, reaction.trim_matches(':'), now());
+        }
+    }
+
     /// True if the friend sent a typing notice in the last 8 seconds.
     pub fn is_typing(&self, id: SteamId) -> bool {
         self.typing.get(&id).is_some_and(|t| now().saturating_sub(*t) < 8)
+    }
+
+    /// Whether a game is marked as private. `None` while that can't be read or
+    /// changed: not connected, or Steam didn't give the list.
+    pub fn app_private(&self, id: AppId) -> Option<bool> {
+        self.private_apps.as_ref().filter(|_| self.link == crate::Link::Online).map(|apps| apps.contains(&id))
+    }
+
+    /// Whether the account wants a pop-up for this notification.
+    pub fn wants_toast(&self, n: &model::Notification) -> bool {
+        self.wants(n, model::NotifyPrefs::TOAST)
+    }
+
+    /// Whether the account wants this notification at `place`. Steam's word for
+    /// the single one counts where there is no choice for its kind.
+    fn wants(&self, n: &model::Notification, place: u32) -> bool {
+        if model::parental::part_of_notification(n.kind).is_some_and(|part| self.closed(part)) {
+            return false;
+        }
+        match self.notify_prefs.as_ref().and_then(|prefs| prefs.targets(n.kind)) {
+            Some(targets) => targets & place != 0,
+            None => n.targets == 0 || n.targets & place != 0,
+        }
+    }
+
+    /// As in Steam's client, a kind that is kept out of the feed is neither
+    /// listed nor counted. Gifts, friend requests and confirmations that wait
+    /// for an answer have counts of their own and stay.
+    fn fill_feed(&mut self) {
+        let Some(mut feed) = self.sent_notifications.clone() else { return };
+        feed.items.retain(|n| {
+            let wanted = self.wants(n, model::NotifyPrefs::FEED);
+            if !wanted && !n.read {
+                feed.unread = feed.unread.saturating_sub(1);
+            }
+            wanted
+        });
+        if self.closed(model::parental::Feature::Friends) {
+            feed.pending_friends = 0;
+        }
+        if self.closed(model::parental::Feature::Store) {
+            feed.pending_gifts = 0;
+        }
+        self.notifications = Some(feed);
+    }
+
+    /// Leaves the closed games out of one's own list, or puts them back.
+    fn show_my_games(&mut self) {
+        if !self.all_my_games.is_empty() {
+            let open = self.all_my_games.iter().filter(|g| !self.hides(g.app_id)).cloned().collect();
+            self.player_games.insert(self.steam_id, Ok(open));
+        }
+    }
+
+    /// The queue without the closed games.
+    fn show_queue(&mut self) {
+        self.download_requests = self.sent_queue.iter().filter(|r| !self.hides(r.app_id)).cloned().collect();
+        self.download_queue = self.download_requests.iter().filter(|r| !r.waits).map(|r| r.app_id).collect();
+    }
+
+    /// The limits of the account close this part of Steam now.
+    pub fn closed(&self, part: model::parental::Feature) -> bool {
+        self.parental.blocks(part, now()).is_some()
+    }
+
+    /// The limits of the account keep this game out of the library and the
+    /// downloads.
+    pub fn hides(&self, id: AppId) -> bool {
+        self.parental.blocks_app(id) && !self.apps.as_ref().is_some_and(|a| a.contains_key(&id)) && !self.tools.iter().any(|t| t.app_id == id)
+    }
+
+    /// The Steam Family of the account.
+    pub fn family_id(&self) -> Option<u64> {
+        self.family.as_ref()?.as_ref().ok()?.family.as_ref().map(|f| f.id)
     }
 
     pub fn app_name(&self, id: AppId) -> Option<&str> {
@@ -977,6 +1459,12 @@ fn hide_game(p: &mut Persona) {
     p.server = None;
     p.lobby = None;
     p.connect = None;
+}
+
+/// Whether a library could not be read after it was read before: what is known
+/// stays then, unless the library is private now.
+fn failed_after<A, B>(known: Option<&Result<A, String>>, answer: &Result<B, String>) -> bool {
+    matches!(known, Some(Ok(_))) && answer.as_ref().is_err_and(|e| e != "private")
 }
 
 fn same_group_msg(a: &GroupMessage, b: &GroupMessage) -> bool {
@@ -997,7 +1485,7 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
     if dst.avatar_url.is_none() {
         dst.avatar_url = prev.avatar_url.clone();
     }
-    if dst.owner_id == 0 {
+    if dst.owner_id == 0 && summary_only {
         dst.owner_id = prev.owner_id;
     }
     if dst.clan_id == 0 {
@@ -1042,6 +1530,9 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
     if !summary_only && dst.desktop_notification_level == 0 {
         dst.desktop_notification_level = prev.desktop_notification_level;
     }
+    if !summary_only && prev.direct_messages_allowed {
+        dst.direct_messages_allowed = true;
+    }
     if dst.active_member_count == 0 {
         dst.active_member_count = prev.active_member_count;
     }
@@ -1067,6 +1558,7 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
                 }
                 if !summary_only {
                     ch.unread_muted = old.unread_muted;
+                    ch.desktop_notification_level = old.desktop_notification_level;
                 }
             }
         }
@@ -1089,6 +1581,42 @@ mod family_tests {
     }
 
     #[test]
+    fn a_price_from_a_list_leaves_what_the_page_of_the_item_had() {
+        let mut state = State::default();
+        let mut price = |p| state.apply(&Event::MarketPrice { app_id: 730, hash_name: "Case".into(), result: Ok(model::MarketPrice { currency: 1, ..p }) });
+        price(model::MarketPrice { lowest_sell: Some(16), median: Some("0,17€".into()), volume: Some(9), history: vec![(1, 0.2, 3)], sell_ladder: vec![(16, 2)], ..Default::default() });
+        price(model::MarketPrice { lowest_sell: Some(15), lowest: Some("0,15€".into()), ..Default::default() });
+        let Some(Ok(p)) = state.market_prices.get(&(730, "Case".into())) else { panic!() };
+        assert_eq!((p.lowest_sell, p.lowest.as_deref(), p.median.as_deref(), p.volume), (Some(15), Some("0,15€"), Some("0,17€"), Some(9)));
+        assert_eq!((p.history.len(), p.sell_ladder.len()), (1, 1));
+    }
+
+    #[test]
+    fn prices_are_those_of_the_wallet() {
+        let mut state = State::default();
+        let wallet = |currency| Event::Wallet { balance: 0, currency, pending: 0 };
+        let price = |lowest_sell, currency| Event::MarketPrice { app_id: 730, hash_name: "Case".into(), result: Ok(model::MarketPrice { lowest_sell: Some(lowest_sell), currency, ..Default::default() }) };
+        let seen = |state: &State| state.market_prices.get(&(730, "Case".into())).map(|p| p.as_ref().unwrap().lowest_sell.unwrap());
+        // Dollars until the wallet is known, or when there is none.
+        state.apply(&price(12, 1));
+        assert_eq!(seen(&state), Some(12));
+        state.apply(&wallet(3));
+        assert_eq!(seen(&state), None);
+        state.apply(&price(10, 3));
+        state.apply(&wallet(3));
+        assert_eq!(seen(&state), Some(10));
+
+        // Somebody else signs in, and then an answer of the account before arrives.
+        state.apply(&Event::LoggedOut { reason: String::new() });
+        state.apply(&wallet(5));
+        state.apply(&price(10, 3));
+        assert_eq!(seen(&state), None);
+        state.apply(&price(900, 5));
+        state.apply(&price(10, 3));
+        assert_eq!(seen(&state), Some(900));
+    }
+
+    #[test]
     fn account_switch_discards_late_family_snapshots() {
         let mut state = State::default();
         state.apply(&Event::LoggedIn { steam_id: 20, account: "first".into() });
@@ -1100,6 +1628,128 @@ mod family_tests {
         assert!(state.family.is_none());
         state.apply(&snapshot(30));
         assert!(state.family.is_some());
+    }
+
+    #[test]
+    fn categories_of_friends_follow_steam() {
+        let mut state = State::default();
+        let change = |id, name: Option<&str>, add: &[SteamId], remove: &[SteamId]| Event::FriendCategoryChanged { id, name: name.map(String::from), add: add.into(), remove: remove.into() };
+        let seen = |state: &State| state.friend_categories.iter().map(|c| (c.id, c.name.clone(), c.members.clone())).collect::<Vec<_>>();
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "me".into() });
+        state.apply(&Event::FriendCategories(vec![model::FriendCategory { id: 4, name: "raid".into(), members: vec![1, 2] }]));
+        state.apply(&change(7, Some("Chess"), &[2], &[]));
+        assert_eq!(seen(&state), [(7, "Chess".into(), vec![2]), (4, "raid".into(), vec![1, 2])]);
+        state.apply(&change(4, None, &[2, 3], &[1]));
+        state.apply(&change(7, Some("Zen"), &[], &[]));
+        assert_eq!(seen(&state), [(4, "raid".into(), vec![2, 3]), (7, "Zen".into(), vec![2])]);
+        state.apply(&Event::FriendCategoryDeleted(4));
+        assert_eq!(seen(&state), [(7, "Zen".into(), vec![2])]);
+        state.apply(&Event::LoggedIn { steam_id: 30, account: "other".into() });
+        assert!(state.friend_categories.is_empty());
+    }
+
+    #[test]
+    fn only_games_on_our_steamclient_hear_a_join() {
+        use crate::LaunchMode;
+        let mut state = State::default();
+        assert!(!state.hears_joins(10));
+        for (mode, hears) in [
+            (LaunchMode::Aurora, true),
+            (LaunchMode::HeadlessHost { steam_drm: false }, false),
+            (LaunchMode::OfficialSteam { anti_cheat: "Steam".into() }, false),
+            (LaunchMode::NoSteam { reason: String::new() }, false),
+        ] {
+            state.apply(&Event::LaunchMode { app_id: 10, mode });
+            assert_eq!(state.hears_joins(10), hears);
+        }
+    }
+
+    #[test]
+    fn votes_and_reviews_of_friends_belong_to_the_account() {
+        use model::ReviewVote::*;
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "a".into() };
+        let reviews = |steam_id| Event::FriendReviews { steam_id, app_id: 570, result: Ok(vec![Default::default()]) };
+        state.apply(&login(20));
+        state.apply(&reviews(20));
+        state.apply(&Event::ReviewVoted { review: 1, vote: Helpful, result: Ok(()) });
+        state.apply(&Event::ReviewVoted { review: 1, vote: Funny(true), result: Ok(()) });
+        state.apply(&Event::ReviewVoted { review: 1, vote: NotHelpful, result: Err("no".into()) });
+        assert_eq!(state.review_votes[&1], Funny(true), "a refused vote changes nothing");
+        // Somebody else signs in, then the last answer for the first account comes.
+        state.apply(&login(30));
+        state.apply(&reviews(20));
+        assert!(state.review_votes.is_empty() && state.friend_reviews.is_empty());
+    }
+
+    #[test]
+    fn a_list_without_friends_is_not_one_that_has_yet_to_come() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "a".into() };
+        state.apply(&login(20));
+        assert!(!state.friends_loaded);
+        state.apply(&Event::Friends(vec![]));
+        assert!(state.friends_loaded);
+        // The connection came back, then somebody else signs in.
+        state.apply(&login(20));
+        assert!(state.friends_loaded);
+        state.apply(&login(30));
+        assert!(!state.friends_loaded);
+    }
+
+    #[test]
+    fn packages_belong_to_the_account() {
+        let mut state = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "a".into() };
+        state.apply(&login(20));
+        state.apply(&Event::Licenses(vec![7, 8]));
+        // The connection came back, then somebody else signs in.
+        state.apply(&login(20));
+        assert!(state.packages.contains(&7));
+        state.apply(&login(30));
+        assert!(state.packages.is_empty());
+    }
+
+    #[test]
+    fn a_pop_up_follows_the_choice_for_its_kind_and_then_what_steam_says() {
+        let mut state = State::default();
+        let n = |kind, targets| model::Notification { kind, targets, ..Default::default() };
+        assert!(state.wants_toast(&n(2, 9)) && !state.wants_toast(&n(2, 3)) && state.wants_toast(&n(2, 0)));
+        state.apply(&Event::NotifyPrefs(Some(model::NotifyPrefs(vec![(2, 1), (4, 9)]))));
+        assert!(!state.wants_toast(&n(2, 9)) && state.wants_toast(&n(4, 1)));
+        assert!(!state.wants_toast(&n(10, 1)), "a kind without a choice");
+        // The choices belong to the account.
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "me".into() });
+        assert!(state.notify_prefs.is_none());
+    }
+
+    #[test]
+    fn private_games_are_known_only_from_steam_and_while_connected() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "me".into() });
+        // Nothing heard yet: a change in flight doesn't make up a list.
+        state.apply(&Event::PrivateAppsChanging { app_ids: vec![620], private: true });
+        assert_eq!(state.app_private(620), None);
+
+        state.apply(&Event::PrivateApps(Some(vec![570])));
+        assert_eq!((state.app_private(570), state.app_private(620)), (Some(true), Some(false)));
+        state.apply(&Event::PrivateAppsChanging { app_ids: vec![620, 621], private: true });
+        state.apply(&Event::PrivateAppsChanging { app_ids: vec![570], private: false });
+        assert_eq!((state.app_private(570), state.app_private(621)), (Some(false), Some(true)));
+        // Steam refused: its list comes back.
+        state.apply(&Event::PrivateApps(Some(vec![570])));
+        assert_eq!((state.app_private(570), state.app_private(620)), (Some(true), Some(false)));
+
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert_eq!(state.app_private(570), None);
+        state.apply(&Event::Link(crate::Link::Online));
+        assert_eq!(state.app_private(570), Some(true));
+        // It can't be read any more, or somebody else signs in.
+        state.apply(&Event::PrivateApps(None));
+        assert_eq!(state.app_private(570), None);
+        state.apply(&Event::PrivateApps(Some(vec![570])));
+        state.apply(&Event::LoggedIn { steam_id: 30, account: "other".into() });
+        assert_eq!(state.app_private(570), None);
     }
 
     #[test]
@@ -1122,6 +1772,27 @@ mod family_tests {
 }
 
 #[cfg(test)]
+mod market_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_reload_keeps_the_listings() {
+        let mut state = State::default();
+        state.apply(&Event::MyListings(Err("busy".into())));
+        assert!(matches!(&state.my_listings, Some(Err(_))));
+        let order = model::BuyOrder { order_id: 7, ..Default::default() };
+        let list = model::MyListings { buy_orders: vec![order], ..Default::default() };
+        state.apply(&Event::MyListings(Ok(list.clone())));
+        assert_eq!(state.my_listings_error, None);
+        state.apply(&Event::MyListings(Err("busy".into())));
+        assert_eq!(state.my_listings_error.as_deref(), Some("busy"));
+        assert!(matches!(&state.my_listings, Some(Ok(l)) if l.buy_orders.len() == 1));
+        state.apply(&Event::MyListings(Ok(list)));
+        assert_eq!(state.my_listings_error, None);
+    }
+}
+
+#[cfg(test)]
 mod notification_tests {
     use super::*;
     use model::{Notification, Notifications};
@@ -1138,12 +1809,68 @@ mod notification_tests {
         let ids: Vec<_> = state.notifications.unwrap().items.iter().map(|n| n.id).collect();
         assert_eq!(ids, [2, 3, 1, 4]);
     }
+
+    #[test]
+    fn the_bell_leaves_out_what_the_account_wants_nowhere() {
+        let mut state = State::default();
+        let item = |id, kind, read, targets| Notification { id, kind, read, targets, ..Default::default() };
+        // Of kind 7 there is no choice: Steam's word for each of them counts.
+        let items = vec![item(1, 4, false, 9), item(2, 4, true, 9), item(3, 8, false, 0), item(4, 7, false, 2), item(5, 7, false, 0)];
+        state.apply(&Event::Notifications(Notifications { items, unread: 4, pending_gifts: 1, ..Default::default() }));
+        let seen = |state: &State| {
+            let bell = state.notifications.as_ref().unwrap();
+            (bell.items.iter().map(|n| n.id).collect::<Vec<_>>(), bell.unread, bell.pending_gifts)
+        };
+        assert_eq!(seen(&state), (vec![1, 2, 3, 5], 3, 1));
+        // A choice counts at once, and gives back what it had hidden.
+        let choose = |state: &mut State, items| state.apply(&Event::NotifyPrefs(Some(model::NotifyPrefs(vec![(4, items), (8, 1), (2, 0)]))));
+        choose(&mut state, 0);
+        assert_eq!(seen(&state), (vec![3, 5], 2, 1));
+        choose(&mut state, 1);
+        assert_eq!(seen(&state), (vec![1, 2, 3, 5], 3, 1));
+    }
 }
 
 #[cfg(test)]
 mod group_tests {
     use super::*;
     use model::{ChatGroup, ChatRoomChannel, GroupMessage};
+
+    #[test]
+    fn my_choices_for_a_group_outlive_what_is_read_of_it_later() {
+        use model::GroupChange;
+        let (me, friend) = (76561197960265729, 76561197960265730);
+        let mut s = State { steam_id: me, ..Default::default() };
+        let room = ChatRoomChannel { id: 1, name: "raids".into(), ..Default::default() };
+        let known = ChatGroup { id: 100, name: "Squad".into(), owner_id: friend, rooms: vec![room.clone()], ..Default::default() };
+        s.apply(&Event::ChatGroups(vec![known.clone()]));
+        for change in [GroupChange::Notify { chat_id: None, level: 2 }, GroupChange::Notify { chat_id: Some(1), level: 1 }, GroupChange::AllowDirectMessages(true)] {
+            s.apply(&Event::GroupChanged { group_id: 100, change, result: Ok(()) });
+        }
+        s.apply(&Event::GroupChanged { group_id: 100, change: GroupChange::Notify { chat_id: None, level: 4 }, result: Err("no".into()) });
+        let mine = |s: &State| (s.chat_groups[&100].desktop_notification_level, s.chat_groups[&100].rooms[0].desktop_notification_level, s.chat_groups[&100].direct_messages_allowed);
+        assert_eq!(mine(&s), (2, 1, true));
+        // The whole state of the group and a change of its channels say nothing of them.
+        s.apply(&Event::ChatGroupUpdated(ChatGroup { full_loaded: true, ..known.clone() }));
+        s.apply(&Event::GroupRoomsChanged { group_id: 100, default_chat_id: 1, rooms: vec![room] });
+        assert_eq!(mine(&s), (2, 1, true));
+        // My list of groups does.
+        s.apply(&Event::ChatGroups(vec![known.clone()]));
+        assert_eq!(mine(&s), (0, 0, false));
+
+        // The owner went: nobody owns it.
+        s.apply(&Event::ChatGroupUpdated(ChatGroup { owner_id: 0, full_loaded: true, ..known.clone() }));
+        assert_eq!(s.chat_groups[&100].owner_id, 0);
+        // Somebody who was invited is no member yet, and stands in the list until the invitation is taken back.
+        let member = model::ChatGroupMember { steam_id: friend, account_id: 2, ..Default::default() };
+        s.apply(&Event::GroupMemberChanged { group_id: 100, member: member.clone(), change: 4 });
+        assert!(s.chat_groups[&100].members.is_empty());
+        s.apply(&Event::GroupMemberChanged { group_id: 100, member, change: 1 });
+        assert_eq!(s.chat_groups[&100].members.len(), 1);
+        s.apply(&Event::GroupInvited { group_id: 100, result: Ok(vec![model::GroupInvited { steam_id: 5, actor: me, time: 1 }]) });
+        s.apply(&Event::GroupChanged { group_id: 100, change: GroupChange::RevokeInvite { steam_id: 5 }, result: Ok(()) });
+        assert_eq!(s.group_invited[&100], Ok(vec![]));
+    }
 
     #[test]
     fn group_unread_ack_reactions_and_deletes() {
@@ -1173,7 +1900,14 @@ mod group_tests {
             reactions: Vec::new(),
             mentioned_me: false,
             media: Vec::new(),
+            ..Default::default()
         };
+        // What somebody who is blocked writes is read as it comes.
+        s.friends.insert(9, Relationship::Blocked);
+        let unwanted = GroupMessage { from: 9, time: 40, ..msg.clone() };
+        s.apply(&Event::GroupMessage(unwanted));
+        assert_eq!((s.total_unread(), s.chat_groups[&100].rooms[0].time_last_ack), (0, 40));
+        s.group_messages.clear();
         s.apply(&Event::GroupMessage(msg.clone()));
         // Duplicate delivery is ignored.
         s.apply(&Event::GroupMessage(msg));
@@ -1193,6 +1927,12 @@ mod group_tests {
         });
         let r = &s.group_messages.get(&(100, 1)).unwrap()[0].reactions[0];
         assert_eq!((r.count, r.reacted), (1, true));
+        // Who reacted is asked for anew when somebody else does.
+        let reaction = crate::GroupReaction { chat_id: 1, message: (50, 1), reaction: ":thumbsup:".into() };
+        s.apply(&Event::Reactors { reaction: reaction.clone(), people: vec![me] });
+        assert_eq!(s.reactors[&reaction], [me]);
+        s.apply(&Event::GroupMessageReaction { group_id: 100, chat_id: 1, timestamp: 50, ordinal: 1, reaction_type: 1, reaction: ":thumbsup:".into(), reactor: 7, is_add: true });
+        assert!(s.reactors.is_empty());
 
         // Ack clears unread.
         assert_eq!(s.mark_group_read(100, 1), Some(50));
@@ -1204,9 +1944,59 @@ mod group_tests {
     }
 
     #[test]
+    fn a_message_is_known_by_its_time_and_ordinal() {
+        let (me, friend) = (76561197960265729, 76561197960265730);
+        let mut s = State { steam_id: me, ..Default::default() };
+        let message = |raw: &str, name| ChatMessage::new(friend, me, raw, name);
+        let texts = |s: &State| s.chats.get(&friend).unwrap().iter().map(|m| (m.text.clone(), m.time, m.ordinal)).collect::<Vec<_>>();
+        // The same words again after a second, and twice in one second.
+        for name in [(50, 0), (51, 0), (51, 1)] {
+            s.apply(&Event::Message(message("ok", name)));
+            // The echo of Steam.
+            s.apply(&Event::Message(message("ok", name)));
+        }
+        assert_eq!(texts(&s), [("ok".into(), 50, 0), ("ok".into(), 51, 0), ("ok".into(), 51, 1)]);
+        // A history that ends in the middle of a second keeps what came after it.
+        s.apply(&Event::History { friend, messages: vec![message("hello", (40, 0)), message("ok", (50, 0)), message("ok", (51, 0))] });
+        assert_eq!(texts(&s).len(), 4);
+        s.apply(&Event::History { friend, messages: vec![] });
+        assert_eq!(texts(&s).len(), 4);
+    }
+
+    #[test]
+    fn a_reaction_counts_once_for_its_answer_and_its_notice() {
+        let (me, friend) = (76561197960265729, 76561197960265730);
+        let mut s = State { steam_id: me, ..Default::default() };
+        let owned = |name: &str| model::chat::Owned { name: name.into(), ..Default::default() };
+        s.apply(&Event::Emoticons(model::chat::Emoticons { emoticons: vec![owned("steamhappy")], stickers: vec![owned("Sticker_Hi")], effects: Vec::new() }));
+        s.apply(&Event::Message(ChatMessage::new(friend, friend, "hi", (50, 0))));
+        s.apply(&Event::Message(ChatMessage::new(friend, friend, "there", (50, 1))));
+        let react = |s: &mut State, reactor, (reaction_type, reaction): (i32, &str), is_add| {
+            s.apply(&Event::MessageReaction { friend, timestamp: 50, ordinal: 1, reaction_type, reaction: reaction.into(), reactor, is_add });
+            s.chats.get(&friend).unwrap()[1].reactions.iter().map(|r| (r.reaction.clone(), r.count, r.reacted)).collect::<Vec<_>>()
+        };
+        let happy = (1, ":steamhappy:");
+        react(&mut s, me, happy, true);
+        assert_eq!(react(&mut s, me, happy, true), [(":steamhappy:".into(), 1, true)]);
+        assert_eq!(react(&mut s, friend, happy, true), [(":steamhappy:".into(), 2, true)]);
+        react(&mut s, me, happy, false);
+        assert_eq!(react(&mut s, me, happy, false), [(":steamhappy:".into(), 1, false)]);
+        assert_eq!(react(&mut s, friend, happy, false), []);
+        // Taking back what nobody gave changes nothing.
+        assert_eq!(react(&mut s, me, happy, false), []);
+        assert_eq!(react(&mut s, me, (2, "Sticker_Hi"), true), [("Sticker_Hi".into(), 1, true)]);
+        assert!(s.chats.get(&friend).unwrap()[0].reactions.is_empty());
+        // What one reacted with is a recent emoticon or sticker, and another account has its own.
+        let e = s.emoticons.as_ref().unwrap();
+        assert!(e.emoticons[0].last_used > 0 && e.stickers[0].last_used > 0);
+        s.apply(&Event::LoggedIn { steam_id: friend, account: "other".into() });
+        assert!(s.emoticons.is_none());
+    }
+
+    #[test]
     fn tracks_storage_move_backup_and_restore_progress() {
         let mut s = State::default();
-        s.apply(&Event::MoveProgress { app_id: 620, done_bytes: 50, total_bytes: 100 });
+        s.apply(&Event::MoveProgress { app_id: 620, to: "/games".into(), done_bytes: 50, total_bytes: 100 });
         assert_eq!(s.moving.get(&620).unwrap().fraction(), 0.5);
         s.apply(&Event::MoveFinished { app_id: 620, result: Err("cancelled".into()) });
         assert!(s.moving.is_empty());
@@ -1300,5 +2090,82 @@ mod group_tests {
             skip_cloud: false,
         });
         assert_eq!(s.launching, None);
+
+        // So does Cancel.
+        s.apply(&Event::GameLaunching { app_id: 570 });
+        s.apply(&Event::LaunchCancelled { app_id: 570 });
+        assert_eq!(s.launching, None);
+    }
+
+    #[test]
+    fn closed_games_leave_the_list_of_what_was_played_and_come_back() {
+        let game = |app_id| model::PlayerGame { app_id, ..Default::default() };
+        let mut s = State { steam_id: 1, ..Default::default() };
+        let settings = model::parental::Settings { apps: Some([(620, true)].into()), ..Default::default() };
+        let mut limits = model::parental::Parental { settings: Some(settings.into()), ..Default::default() };
+        s.apply(&Event::Parental(limits.clone()));
+        for steam_id in [1, 2] {
+            s.apply(&Event::PlayerGames { steam_id, result: Ok(vec![game(620), game(440)]) });
+        }
+        let ids = |s: &State, who: SteamId| s.player_games.get(&who).unwrap().as_ref().unwrap().iter().map(|g| g.app_id).collect::<Vec<_>>();
+        assert_eq!((ids(&s, 1), ids(&s, 2)), (vec![620], vec![620, 440]));
+        limits.unlocked = true;
+        s.apply(&Event::Parental(limits.clone()));
+        assert_eq!(ids(&s, 1), [620, 440]);
+        limits.unlocked = false;
+        s.apply(&Event::Parental(limits));
+        assert_eq!(ids(&s, 1), [620]);
+    }
+
+    #[test]
+    fn closed_games_leave_the_queue_and_come_back() {
+        let mut s = State { steam_id: 1, ..Default::default() };
+        let settings = model::parental::Settings { apps: Some([(620, true)].into()), pin: true, ..Default::default() };
+        let mut limits = model::parental::Parental { settings: Some(settings.into()), ..Default::default() };
+        let waiting = |app_id, waits| crate::download::InstallRequest { app_id, waits, ..Default::default() };
+        s.apply(&Event::Parental(limits.clone()));
+        s.apply(&Event::DownloadQueue(vec![waiting(440, false), waiting(620, false), waiting(730, true)]));
+        let shown = |s: &State| (s.download_queue.clone(), s.download_requests.iter().map(|r| r.app_id).collect::<Vec<_>>());
+        assert_eq!(shown(&s), (vec![620], vec![620]));
+        limits.unlocked = true;
+        s.apply(&Event::Parental(limits.clone()));
+        assert_eq!(shown(&s), (vec![440, 620], vec![440, 620, 730]));
+        // Family View is back, and the library still has the game for a moment.
+        let app = |app_id| OwnedApp { app_id, ..Default::default() };
+        s.apply(&Event::Apps(vec![app(440), app(620)]));
+        limits.unlocked = false;
+        s.apply(&Event::Parental(limits));
+        s.apply(&Event::Apps(vec![app(620)]));
+        assert_eq!(shown(&s), (vec![620], vec![620]));
+    }
+
+    #[test]
+    fn a_library_that_was_read_stays_after_a_failure() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "one".into() });
+        let games = |result: Result<(), &str>| Event::PlayerGames { steam_id: 1, result: result.map(|_| vec![model::PlayerGame::default()]).map_err(Into::into) };
+        let apps = |result: Result<(), &str>| Event::FriendApps { steam_id: 7, result: result.map(|_| vec![620]).map_err(Into::into) };
+        for (answer, known) in [(Err("timeout"), false), (Ok(()), true), (Err("timeout"), true), (Err("private"), false), (Err("timeout"), false)] {
+            s.apply(&games(answer));
+            s.apply(&apps(answer));
+            assert_eq!((s.player_games.get(&1).unwrap().is_ok(), s.friend_apps[&7].is_ok()), (known, known), "{answer:?}");
+        }
+        s.apply(&Event::LoggedIn { steam_id: 2, account: "two".into() });
+        assert!(s.friend_apps.is_empty(), "another account may see other libraries");
+    }
+
+    #[test]
+    fn a_look_at_the_cloud_does_not_forget_the_other_computer() {
+        let mut s = State::default();
+        let mut hear = |asked, change, computers| {
+            let report = model::CloudReport { app_id: 570, asked, change, elsewhere: vec![Default::default(); computers], ..Default::default() };
+            s.apply(&Event::CloudReport { report, held_launch: None });
+            s.cloud[&570].elsewhere.len()
+        };
+        assert_eq!(hear(true, 7, 1), 1);
+        assert_eq!(hear(false, 7, 0), 1, "a look, and nothing has come");
+        assert_eq!(hear(false, 8, 0), 0, "its saves are there");
+        assert_eq!(hear(true, 8, 1), 1);
+        assert_eq!(hear(true, 8, 0), 0, "Steam doesn't wait for it any more");
     }
 }

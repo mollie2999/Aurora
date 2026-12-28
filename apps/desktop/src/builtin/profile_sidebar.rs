@@ -12,6 +12,9 @@ use ui::{Theme, icons, widgets as w};
 
 /// Steam's status colors by persona class.
 fn status_color(t: &Theme, status: &str) -> Color32 {
+    if let Some([color, _]) = super::steam::status_colors(t, status) {
+        return color;
+    }
     match status {
         "in-game" => t.in_game,
         "online" => t.online,
@@ -97,10 +100,15 @@ impl Profile {
 
     /// Ask once for Steam's profile page data; `None` until it arrives.
     pub(super) fn page_data(&mut self, ctx: &mut Ctx, id: SteamId) -> Option<Result<ProfilePage, String>> {
-        if !ctx.state.profile_pages.contains_key(&id) && self.page_requested.insert(id) {
-            ctx.send(Command::LoadProfilePage { steam_id: id, language: i18n::language().steam_name().into() });
-        }
+        self.load_page(ctx, id);
         ctx.state.profile_pages.get(&id).cloned()
+    }
+
+    pub(super) fn load_page(&mut self, ctx: &Ctx, id: SteamId) {
+        if self.pages.load(ctx.state, id, |c| ctx.send(c)) {
+            self.comment_start.remove(&id);
+            ctx.send(Command::LoadComments { steam_id: id, start: 0 });
+        }
     }
 
     /// The header's right side, as on Steam: Level, the featured badge, the
@@ -113,6 +121,9 @@ impl Profile {
             Some(Ok(p)) => Some(p),
             _ => None,
         };
+        if ui::steam(t) {
+            return self.steam_head_side(ui, t, ctx, id, mine, page.as_ref());
+        }
         // Level.
         let level = page.as_ref().and_then(|p| p.level).or(if mine { ctx.state.level } else { None });
         if let Some(level) = level {
@@ -138,7 +149,7 @@ impl Profile {
                     ui.label(w::text(&b.detail, 12.5, t.text_dim));
                 });
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), unlocked: String::new(), url: b.url.clone() });
+                    super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), url: b.url.clone(), ..Default::default() });
                 }
             });
         } else if mine && page.is_some() {
@@ -215,7 +226,7 @@ impl Profile {
                         }
                         let tip = if b.detail.is_empty() { b.name.clone() } else { format!("{}\n{}", b.name, b.detail) };
                         if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), unlocked: String::new(), url: b.url.clone() });
+                            super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), url: b.url.clone(), ..Default::default() });
                         }
                     }
                 });
@@ -230,7 +241,11 @@ impl Profile {
                 ui.add_space(14.0);
                 count_header(ui, t, ctx, id, mine, c);
                 in_common(ui, t, ctx, &page.groups_in_common);
-                for g in &page.groups {
+                for (i, g) in page.groups.iter().enumerate() {
+                    if ui::steam(t) {
+                        super::steam::group(ui, t, ctx, g, i == 0);
+                        continue;
+                    }
                     let resp = ui
                         .horizontal(|ui| {
                             // Steam's group rows: a 64 px avatar, bold name.
@@ -250,7 +265,7 @@ impl Profile {
                         .response
                         .interact(Sense::click());
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !g.url.is_empty() {
-                        crate::links::open_http(&g.url);
+                        super::showcases::follow(ctx, Some(g.url.clone()));
                     }
                 }
             }
@@ -266,7 +281,7 @@ impl Profile {
                         } else { html.clone() }
                     } else { html.clone() };
                     if ui::steam_text::show(ui, t, &html, ui::steam_text::Mode::Markup, 12.5, t.text_dim).is_some() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("mutual-friends", id)), true));
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("mutual-friends", id)), true));
                     }
                     ui.add_space(4.0);
                 }
@@ -277,10 +292,10 @@ impl Profile {
                 }
             }
         });
-        let open_id = egui::Id::new(("mutual-friends", id));
+        let open_id = egui::Id::unique(("mutual-friends", id));
         if ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
             let mut close = false;
-            let modal = w::modal(ui.ctx(), egui::Id::new(("mutual-friends-modal", id))).show(ui.ctx(), |ui| {
+            let modal = w::modal(ui.ctx(), egui::Id::unique(("mutual-friends-modal", id))).show(ui.ctx(), |ui| {
                 ui.set_width(ui.available_width().min(820.0));
                 ui.horizontal(|ui| {
                     ui.label(w::text_bold(t!("Friends in Common"), 20.0, t.text));
@@ -358,7 +373,9 @@ impl Profile {
                 recent_game(ui, t, ctx, id, g);
             }
             ui.add_space(16.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // A row by itself would take all the height that is left and stand in its middle.
+            let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let link = |ui: &mut Ui, label: &str| ui.add(egui::Label::new(w::text(label, 13.0, t.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 if link(ui, t!("Reviews")) {
@@ -366,7 +383,8 @@ impl Profile {
                 }
                 ui.label(w::text("|", 13.0, t.text_faint));
                 if link(ui, t!("Wishlist")) {
-                    crate::links::open_http(&format!("https://store.steampowered.com/wishlist/profiles/{id}/"));
+                    let mine = id == ctx.state.steam_id;
+                    ctx.navigate("store", Some(if mine { "wishlist".into() } else { format!("wishlist/{id}") }));
                 }
                 ui.label(w::text("|", 13.0, t.text_faint));
                 if link(ui, t!("All Recently Played")) {
@@ -386,12 +404,12 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
     let live = persona.state != PersonaState::Offline || persona.last_logoff.is_some_and(|l| l > 0);
     let (class, header, detail) = if live && persona.in_game() {
         let game = persona.game_name.clone().or_else(|| persona.game_app_id.and_then(|g| ctx.state.app_name(g).map(String::from))).unwrap_or_default();
-        ("in-game", t!("Currently In-Game").to_string(), game)
+        ("in-game", if ui::steam(t) { t!("Currently In-Game|steam") } else { t!("Currently In-Game") }.to_string(), game)
     } else if live && persona.state != PersonaState::Offline {
-        ("online", t!("Currently Online").to_string(), String::new())
+        ("online", if ui::steam(t) { t!("Currently Online|steam") } else { t!("Currently Online") }.to_string(), String::new())
     } else if live {
         let when = persona.last_logoff.filter(|l| *l > 0).map(|l| t!("Last Online {when}", when = ui::ago(l))).unwrap_or_default();
-        ("offline", t!("Currently Offline").to_string(), when)
+        ("offline", if ui::steam(t) { t!("Currently Offline|steam") } else { t!("Currently Offline") }.to_string(), when)
     } else {
         (page.status.as_str(), page.status_header.clone(), page.status_detail.clone())
     };
@@ -399,7 +417,7 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
         return;
     }
     let color = status_color(t, class);
-    ui.label(w::text(header, 20.0, color));
+    ui.label(super::steam::large(t, header, 20.0, 20.0, color));
     if !detail.is_empty() {
         let r = ui.add(egui::Label::new(w::text(&detail, 15.0, color)).sense(Sense::click()));
         if let Some(game) = persona.game_app_id.filter(|_| class == "in-game") {
@@ -410,23 +428,23 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
     }
     // Steam's green "Join Game", when the game can be joined.
     if class == "in-game" {
-        let join = join_from_link(&page.join_link, persona.game_app_id).or_else(|| Some((persona.game_app_id?, persona.join_args()?)));
-        if let Some((app_id, connect)) = join {
+        let join = join_from_link(&page.join_link, persona).or_else(|| Some((persona.game_app_id?, persona.join()?)));
+        if let Some((app_id, (friend, connect))) = join {
             ui.add_space(4.0);
             if join_button(ui, t!("Join Game")).on_hover_text(&connect).clicked() {
-                ctx.act(extensions::Action::JoinGame { app_id, connect });
+                ctx.act(extensions::Action::JoinGame { app_id, friend, connect });
             }
         }
     }
 }
 
-/// The game and join arguments in a Steam join link:
+/// The game and [`Persona::join`] in a Steam join link:
 /// `steam://joinlobby/<app>/<lobby>/<owner>` or `steam://connect/<server>`.
-fn join_from_link(link: &str, app: Option<model::AppId>) -> Option<(model::AppId, String)> {
+fn join_from_link(link: &str, persona: &Persona) -> Option<(model::AppId, (model::SteamId, String))> {
     let target = link.strip_prefix("steam://")?;
     if let Some(server) = target.strip_prefix("connect/") {
-        let app = app?;
-        return valid_server_address(server).then(|| (app, format!("+connect {server}")));
+        let app = persona.game_app_id?;
+        return valid_server_address(server).then(|| (app, (0, format!("+connect {server}"))));
     }
     let mut parts = target.split('/').filter(|part| !part.is_empty());
     if parts.next()? != "joinlobby" {
@@ -434,7 +452,7 @@ fn join_from_link(link: &str, app: Option<model::AppId>) -> Option<(model::AppId
     }
     let game = parts.next()?.parse().ok()?;
     let lobby = parts.next()?.parse::<u64>().ok()?;
-    Some((game, format!("+connect_lobby {lobby}")))
+    Some((game, (persona.steam_id, format!("+connect_lobby {lobby}"))))
 }
 
 fn valid_server_address(server: &str) -> bool {
@@ -503,9 +521,9 @@ fn in_common(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, html: &str) {
 fn count_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, c: &model::PageCount) {
     let resp = ui
         .horizontal(|ui| {
-            ui.label(w::text(&c.label, 14.5, t.text));
+            ui.label(w::text(&c.label, 14.5, if ui::steam(t) { ui::steam_style::hex(0xebebeb) } else { t.text }));
             if let Some(n) = c.count {
-                ui.label(w::text(n.to_string(), 22.0, t.text_dim));
+                ui.label(super::steam::number(t, n));
             }
         })
         .response
@@ -537,6 +555,9 @@ fn count_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, 
 }
 
 fn friend_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, f: &PageFriend) {
+    if ui::steam(t) {
+        return super::steam::friend(ui, t, ctx, f);
+    }
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, t.corner_small(), t.surface_hover.gamma_multiply(0.6));
@@ -716,7 +737,7 @@ fn game_badge(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, b: &model::Pag
     ui.painter().galley(pos2(x, top + name.size().y + 2.0), detail, t.text);
     let tip = if b.detail.is_empty() { b.name.clone() } else { format!("{}\n{}", b.name, b.detail) };
     if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), unlocked: String::new(), url: b.url.clone() });
+        super::open_badge(ctx, id, &model::Badge { title: b.name.clone(), icon: Some(b.icon.clone()), detail: b.detail.clone(), url: b.url.clone(), ..Default::default() });
     }
 }
 
@@ -751,7 +772,11 @@ fn more_box(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &RecentGame) {
 
 #[cfg(test)]
 mod tests {
-    use super::join_from_link;
+    use super::{Persona, join_from_link};
+
+    fn player() -> Persona {
+        Persona { steam_id: 7, game_app_id: Some(440), ..Default::default() }
+    }
 
     #[test]
     fn connect_links_reject_invalid_server_addresses() {
@@ -759,15 +784,15 @@ mod tests {
             "", "1.2.3.4 -exec evil", "+exec", "-exec", "host;quit", "host\nquit", "host\"quit", "host'quit", "host:65536", "host:0", "host:", "bad..host", "256.2.3.4", "user@host", "host?foo", "host#foo",
             "/host", "host/password", &"a".repeat(256),
         ] {
-            assert_eq!(join_from_link(&format!("steam://connect/{server}"), Some(440)), None, "{server:?}");
+            assert_eq!(join_from_link(&format!("steam://connect/{server}"), &player()), None, "{server:?}");
         }
     }
 
     #[test]
     fn connect_links_accept_supported_server_addresses() {
         for server in ["1.2.3.4", "1.2.3.4:27015", "game-server.example.org:27015", "localhost", "::1", "[2001:db8::1]:27015"] {
-            assert_eq!(join_from_link(&format!("steam://connect/{server}"), Some(440)), Some((440, format!("+connect {server}"))));
+            assert_eq!(join_from_link(&format!("steam://connect/{server}"), &player()), Some((440, (0, format!("+connect {server}")))));
         }
-        assert_eq!(join_from_link("steam://joinlobby/440/1234/5678", None), Some((440, "+connect_lobby 1234".into())));
+        assert_eq!(join_from_link("steam://joinlobby/440/1234/5678", &Persona { game_app_id: None, ..player() }), Some((440, (7, "+connect_lobby 1234".into()))));
     }
 }

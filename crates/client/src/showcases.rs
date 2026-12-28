@@ -131,7 +131,7 @@ async fn achievements(conn: &Connection, steam_id: SteamId, app_id: AppId, langu
     let theirs: Option<CPlayerGetUserAchievementsResponse> =
         conn.call("Player.GetUserAchievements#1", &CPlayerGetUserAchievementsRequest { steamid: Some(steam_id), appid: Some(app_id) }).await.ok();
     let unlocked: HashMap<u32, u64> = theirs.map(|m| m.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect()).unwrap_or_default();
-    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
+    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://shared.akamai.steamstatic.com/community_assets/images/apps/{app_id}/{file}") };
     let mut game = ShowcaseGame { app_id, ..Default::default() };
     let mut named = HashMap::new();
     let mut got: Vec<(f32, ShowcaseAchievement)> = Vec::new();

@@ -1,10 +1,11 @@
 //! Keyboard and mouse for the in-game overlay.
 //!
-//! We subclass the game's window (the swap chain's output window): Shift+Tab
-//! toggles the overlay, and while it's open the window's mouse, keyboard and
-//! raw-input messages go to the app instead of the game. Many games read the
-//! keyboard as raw input only once play starts (`RIDEV_NOLEGACY`: no
-//! WM_KEYDOWN at all), so Shift+Tab is also caught from WM_INPUT.
+//! We subclass the game's window (the swap chain's output window): the
+//! overlay's shortcut (Shift+Tab, unless the player chose another) toggles the
+//! overlay, and while it's open the window's mouse, keyboard and raw-input
+//! messages go to the app instead of the game. Many games read the keyboard as
+//! raw input only once play starts (`RIDEV_NOLEGACY`: no WM_KEYDOWN at all), so
+//! the shortcut is also caught from WM_INPUT, and so is the screenshot key.
 //!
 //! Games also lock and hide the cursor (ClipCursor, SetCursorPos, ShowCursor,
 //! SetCursor) and read input outside the window procedure (GetRawInputData,
@@ -15,7 +16,7 @@
 use super::shared;
 use super::wire::{self, Input};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -29,16 +30,18 @@ static REAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static MSG_CAPTURE: AtomicU32 = AtomicU32::new(0);
 static BB_W: AtomicU32 = AtomicU32::new(0);
 static BB_H: AtomicU32 = AtomicU32::new(0);
-/// Swallow the WM_CHAR '\t' that follows our Shift+Tab.
-static EAT_TAB_CHAR: AtomicBool = AtomicBool::new(false);
-/// Tab and Shift as raw input last reported them (raw input has no repeat flag).
-static RAW_TAB_DOWN: AtomicBool = AtomicBool::new(false);
+/// Swallow the character that follows our shortcut (the '\t' of Shift+Tab).
+static EAT_CHAR: AtomicBool = AtomicBool::new(false);
+/// The key that raw input last reported as pressed (it has no repeat flag), 0 for none.
+static RAW_DOWN: AtomicU32 = AtomicU32::new(0);
 static RAW_SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 /// The game's window got legacy keyboard messages (WM_KEYDOWN).
 static LEGACY_KEYS: AtomicBool = AtomicBool::new(false);
-/// When Shift+Tab last toggled (ms since boot): a game that gets the key both
-/// as raw input and as WM_KEYDOWN must toggle once.
-static TOGGLED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the shortcut last toggled and the screenshot key last counted (ms since
+/// boot): a game that gets the key both as raw input and as WM_KEYDOWN must
+/// react once.
+static TOGGLED_AT: AtomicU64 = AtomicU64::new(0);
+static SHOT_AT: AtomicU64 = AtomicU64::new(0);
 /// A UTF-16 high surrogate waiting for its pair.
 static HIGH_SURROGATE: AtomicU32 = AtomicU32::new(0);
 /// ShowCursor(TRUE) calls we made to show the cursor, undone on close.
@@ -257,10 +260,12 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     }
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         LEGACY_KEYS.store(true, Ordering::Relaxed);
-    }
-    // Shift+Tab, on key down only (not repeats).
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 as u16 == VK_TAB.0 && lp.0 & (1 << 30) == 0 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 && shift_tab(open) {
-        return Some(LRESULT(0));
+        // Not every key we take makes a character: what comes after the next key is its own.
+        EAT_CHAR.store(false, Ordering::Relaxed);
+        // On key down only (not repeats).
+        if lp.0 & (1 << 30) == 0 && hotkeys(wp.0 as u16, modifiers(), open) {
+            return Some(LRESULT(0));
+        }
     }
     // The same from raw input, for games that turned legacy messages off.
     if msg == WM_INPUT {
@@ -268,16 +273,16 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
             if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
                 RAW_SHIFT_DOWN.store(down, Ordering::Relaxed);
             }
-            let shift = RAW_SHIFT_DOWN.load(Ordering::Relaxed) || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-            let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-            if vk == VK_TAB.0 {
-                let first = down && !RAW_TAB_DOWN.swap(down, Ordering::Relaxed);
-                if !down {
-                    RAW_TAB_DOWN.store(false, Ordering::Relaxed);
-                }
-                if first && shift && !ctrl && shift_tab(open) {
+            if down {
+                let held = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
+                let shift = RAW_SHIFT_DOWN.load(Ordering::Relaxed) || held(VK_SHIFT);
+                let mods = [(shift, wire::MOD_SHIFT), (held(VK_CONTROL), wire::MOD_CTRL), (held(VK_MENU), wire::MOD_ALT)];
+                let mods = mods.iter().filter(|m| m.0).map(|m| m.1).sum();
+                if RAW_DOWN.swap(vk as u32, Ordering::Relaxed) != vk as u32 && hotkeys(vk, mods, open) {
                     return Some(unsafe { DefWindowProcW(hwnd, msg, wp, lp) });
                 }
+            } else {
+                let _ = RAW_DOWN.compare_exchange(vk as u32, 0, Ordering::Relaxed, Ordering::Relaxed);
             }
             // Raw-only games send no WM_KEYDOWN: the open overlay still gets keys (Esc, arrows…).
             if open && !LEGACY_KEYS.load(Ordering::Relaxed) && vk != 0 {
@@ -285,7 +290,7 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
             }
         }
     }
-    if msg == WM_CHAR && wp.0 == 9 && EAT_TAB_CHAR.swap(false, Ordering::Relaxed) {
+    if (msg == WM_CHAR || msg == WM_SYSCHAR) && EAT_CHAR.swap(false, Ordering::Relaxed) {
         return Some(LRESULT(0));
     }
     if !open {
@@ -369,18 +374,29 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     }
 }
 
-/// Toggle the overlay for Shift+Tab; false when there's no app to show it.
-fn shift_tab(open: bool) -> bool {
-    if !shared::with(|s| s.connected) {
+/// The same key press seen again (raw input, then WM_KEYDOWN)?
+fn seen(at: &AtomicU64) -> bool {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    now.saturating_sub(at.swap(now, Ordering::Relaxed)) < 200
+}
+
+/// A key went down. True when it was the overlay's shortcut, which the game
+/// doesn't get. It does get the screenshot key, and the shortcut while there's
+/// no app to show the overlay.
+fn hotkeys(vk: u16, held: u8, open: bool) -> bool {
+    let is = |keys| super::util::is_hotkey(keys, vk, held);
+    if is(super::screenshot_hotkey()) && !seen(&SHOT_AT) {
+        super::screenshot_key();
+    }
+    if !is(super::overlay_hotkey()) || !shared::with(|s| s.connected) {
         return false;
     }
-    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    // The same key press seen again (raw input, then WM_KEYDOWN): done already.
-    if now.saturating_sub(TOGGLED_AT.swap(now, Ordering::Relaxed)) < 200 {
-        return true;
+    // Also when raw input told it first: the character comes after WM_KEYDOWN,
+    // which has just cleared this.
+    EAT_CHAR.store(true, Ordering::Relaxed);
+    if !seen(&TOGGLED_AT) {
+        shared::set_open(!open, true, true);
     }
-    EAT_TAB_CHAR.store(true, Ordering::Relaxed);
-    shared::set_open(!open, true, true);
     true
 }
 

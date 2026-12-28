@@ -2,9 +2,11 @@
 //! [`Theme`] and build with [`widgets`], so a theme change restyles everything.
 
 pub mod brand;
+pub mod emoji;
 pub mod icons;
 pub mod native;
 pub mod native_style;
+pub mod steam_style;
 pub mod steam_text;
 pub mod theme;
 pub mod widgets;
@@ -13,17 +15,39 @@ pub use theme::{CustomFonts, Theme, WeightPreset, WidgetStyle, install_fonts, in
 
 use i18n::t;
 
+/// The active theme asks for the look of the Steam desktop client.
+pub fn steam(t: &Theme) -> bool {
+    t.widget_style == WidgetStyle::Steam
+}
+
+/// [`steam`] for code that has the context but no theme.
+pub fn steam_in(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<WidgetStyle>(egui::Id::NULL)) == Some(WidgetStyle::Steam)
+}
+
 /// Format minutes as "12.5 hrs" / "45 min".
 pub fn playtime(minutes: u64) -> String {
     if minutes < 60 {
         t!("{n} min", n = minutes)
     } else {
-        t!("{n} hrs", n = format!("{:.1}", minutes as f64 / 60.0))
+        t!("{n} hrs", n = i18n::decimal(minutes as f64 / 60.0, 1))
     }
 }
 
 /// Format bytes as "12.3 GB".
 pub fn bytes(n: u64) -> String {
+    in_units(n, |v| i18n::decimal(v, 1))
+}
+
+/// [`bytes`] with `most` decimals and no zeros after them, as Steam has it: "1.36 GB", "50 GB".
+pub fn bytes_short(n: u64, most: usize) -> String {
+    in_units(n, |v| {
+        let text = i18n::decimal(v, most);
+        text.trim_end_matches('0').trim_end_matches(['.', ',']).to_owned()
+    })
+}
+
+fn in_units(n: u64, number: impl Fn(f64) -> String) -> String {
     let units = [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")];
     let mut v = n as f64;
     let mut i = 0;
@@ -31,7 +55,7 @@ pub fn bytes(n: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{n} {}", units[0]) } else { format!("{v:.1} {}", units[i]) }
+    if i == 0 { format!("{n} {}", units[0]) } else { format!("{} {}", number(v), units[i]) }
 }
 
 /// "3 days ago" style relative time from a unix timestamp.
@@ -106,5 +130,9 @@ mod calendar_tests {
         i18n::set_language(i18n::Lang::English);
         assert_eq!(date, "2020年2月29日");
         assert_eq!(super::date(1_582_934_400), "29 Feb 2020");
+        // In this test, because another one would meet the language of this one.
+        let gb = |n: f64| (n * 1_073_741_824.0) as u64;
+        assert_eq!([gb(50.0), gb(1.364), gb(82.4), 700].map(|n| super::bytes_short(n, 2)), ["50 GB", "1.36 GB", "82.4 GB", "700 B"]);
+        assert_eq!([gb(50.0), gb(1.364), gb(82.4), 700].map(super::bytes), ["50.0 GB", "1.4 GB", "82.4 GB", "700 B"]);
     }
 }

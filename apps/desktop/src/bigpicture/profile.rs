@@ -6,12 +6,12 @@ use super::osk;
 use super::paint::{self, Kind};
 use super::screens::{button, empty, heading};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
-use crate::builtin::profile::{card_set_of, edit::community_badge_id, themes};
+use crate::builtin::profile::{Pages, card_set_of, edit::community_badge_id, themes, wall};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
-use model::{AppId, ProfileEdit, ProfileItemChoice, ProfilePrivacy, ProfileSave, Relationship, SteamId, Visibility, art};
+use model::{AppId, ProfileEdit, ProfileItemChoice, ProfilePrivacy, ProfileSave, ProfileWall, Relationship, SteamId, Visibility, art};
 use std::collections::{HashMap, HashSet};
 use ui::{Theme, icons, widgets as w};
 
@@ -114,6 +114,8 @@ pub(crate) enum EditField {
 pub(crate) struct EditState {
     pub section: EditSection,
     pub draft: Option<ProfileEdit>,
+    /// The last answer of Steam, which the draft goes by.
+    known: Option<ProfileEdit>,
     asked: bool,
     reloading: bool,
     pending: usize,
@@ -141,6 +143,7 @@ pub(crate) struct ProfileState {
     lists_requested: HashSet<(SteamId, u8, u32)>,
     showcase_requested: HashSet<SteamId>,
     social_requested: HashSet<SteamId>,
+    pages: Pages,
     pub games_search: String,
     pub games_search_open: bool,
     pub games_sort: ProfileGameSort,
@@ -246,6 +249,7 @@ impl ProfileState {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
+        self.pages.on_event(event);
         match event {
             Event::Profile(p) => {
                 self.requested.remove(&p.steam_id);
@@ -261,16 +265,30 @@ impl ProfileState {
                 self.comment_open = false;
             }
             Event::ProfileEdit(res) => {
-                if self.edit.reloading || self.edit.draft.is_none() {
-                    self.edit.reloading = false;
-                    if let Ok(e) = res {
-                        self.edit.draft = Some(e.clone());
+                let whole = std::mem::take(&mut self.edit.reloading);
+                if let Ok(e) = res {
+                    match (&mut self.edit.draft, &self.edit.known) {
+                        // What was changed and not saved stays.
+                        (Some(draft), Some(before)) if !whole => draft.follow(before, e),
+                        (draft, _) => *draft = Some(e.clone()),
                     }
+                    self.edit.known = Some(e.clone());
                 }
             }
+            Event::WebPageLeft { profiles } => {
+                self.lists_requested.retain(|(id, ..)| !profiles.contains(id));
+                self.comment_start.retain(|id, _| !profiles.contains(id));
+                if self.edit.asked && profiles.contains(&my_id) {
+                    client.send(Command::LoadProfileEdit { language: lang() });
+                }
+            }
+            Event::LoggedOut { .. } => self.edit = EditState::default(),
             Event::ProfileSaved { what, result } => {
                 if *what == ProfileSave::Privacy && self.edit.pending == 0 {
                     // Privacy toast is handled by desktop Profile broadcast; reload draft on error.
+                    if let (Ok(()), Some(known), Some(draft)) = (result, &mut self.edit.known, &self.edit.draft) {
+                        known.privacy = draft.privacy;
+                    }
                     if result.is_err() {
                         self.edit.reloading = true;
                         client.send(Command::LoadProfileEdit { language: lang() });
@@ -334,7 +352,7 @@ impl ProfileState {
             self.social_requested.remove(&id);
         } else if self.social_requested.insert(id) {
             if !have_badges {
-                client.send(Command::LoadBadges { steam_id: id });
+                client.send(Command::LoadBadges { steam_id: id, language: i18n::language().steam_name().into(), order: Default::default(), page: 1 });
             }
             if !have_comments {
                 client.send(Command::LoadComments { steam_id: id, start: 0 });
@@ -691,7 +709,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     }
 
     bp.profile.request_social(&f.app.state, &f.app.client, id);
-    if bp.profile.showcase_requested.insert(id) {
+    if !f.app.state.inventories.contains_key(&(id, 753, 6)) && bp.profile.showcase_requested.insert(id) {
         f.app.client.send(Command::LoadInventory { steam_id: id, app_id: 753, context_id: 6, language: lang() });
     }
 
@@ -724,7 +742,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 
 fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
     let s = f.s;
-    let owned = f.app.state.apps.as_ref().map(|a| a.values().filter(|a| !a.is_dlc()).count());
+    let owned = f.app.state.apps.as_ref().map(|_| crate::builtin::listed(&f.app.state, &f.app.local).count());
     let games = match f.app.state.player_games.get(&id) {
         Some(Ok(g)) if mine && g.is_empty() => owned.map(|n| n.to_string()).unwrap_or_default(),
         Some(Ok(g)) => g.len().to_string(),
@@ -934,10 +952,10 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     all_r.bottom() + 34.0 * s
 }
 
-fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, y: f32, width: f32, g: &model::PlayerGame, salt: &str) -> f32 {
+fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, y: f32, width: f32, g: &model::PlayerGame, place: &str) -> f32 {
     let s = f.s;
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
-    let hit = bp.focus.item(ui, Id::unique(("bp-prof-game", salt, g.app_id)), rect, ui.clip_rect(), Place::Page);
+    let hit = bp.focus.item(ui, Id::unique(("bp-prof-game", place, g.app_id)), rect, ui.clip_rect(), Place::Page);
     if rect.intersects(ui.clip_rect()) {
         ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.80), f.t.raised, hit.glow));
         let img = Rect::from_center_size(pos2(rect.left() + 86.0 * s, rect.center().y), vec2(142.0 * s, 66.0 * s));
@@ -977,13 +995,16 @@ fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 }
 
 fn profile_showcase(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
-    let Some(inv) = f.app.state.inventories.get(&(id, 753, 6)).cloned() else {
-        return y;
-    };
-    if inv.items.is_empty() || inv.error.is_some() {
+    let s = f.s;
+    let size = 112.0 * s;
+    let gap = 14.0 * s;
+    let cols = (((width + gap) / (size + gap)).floor() as usize).clamp(3, 10);
+    let mut items: Vec<&model::InventoryItem> = f.app.state.inventories.get(&(id, 753, 6)).into_iter().flat_map(|inv| &inv.items).collect();
+    items.sort_by_key(|i| std::cmp::Reverse((i.kind.to_lowercase().contains("background") as u8, i.marketable as u8)));
+    let items: Vec<model::InventoryItem> = items.into_iter().take(cols).cloned().collect();
+    if items.is_empty() {
         return y;
     }
-    let s = f.s;
     if section_header_button(
         bp,
         ui,
@@ -997,12 +1018,7 @@ fn profile_showcase(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         bp.open(Page::Embedded("inventory".into(), Some(id.to_string())), f.now);
     }
 
-    let mut items: Vec<&model::InventoryItem> = inv.items.iter().collect();
-    items.sort_by_key(|i| std::cmp::Reverse((i.kind.to_lowercase().contains("background") as u8, i.marketable as u8)));
-    let size = 112.0 * s;
-    let gap = 14.0 * s;
-    let cols = (((width + gap) / (size + gap)).floor() as usize).clamp(3, 10);
-    for (i, item) in items.iter().take(cols).enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let r = Rect::from_min_size(pos2(left + i as f32 * (size + gap), y), vec2(size, size));
         let hit = bp.focus.item(ui, Id::unique(("bp-prof-showcase", id, i)), r, ui.clip_rect(), Place::Page);
         if r.intersects(ui.clip_rect()) {
@@ -1112,6 +1128,17 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
 
 fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
     let s = f.s;
+    if bp.profile.pages.load(&f.app.state, id, |c| f.app.client.send(c)) {
+        bp.profile.comment_start.remove(&id);
+        f.app.client.send(Command::LoadComments { steam_id: id, start: 0 });
+    }
+    let wall = wall(&f.app.state, id);
+    if matches!(wall, ProfileWall::Closed | ProfileWall::ReadOnly) {
+        bp.profile.comment_open = false;
+    }
+    if wall == ProfileWall::Closed {
+        return y;
+    }
     let total = match f.app.state.comments.get(&id) {
         Some(Ok(c)) => c.total,
         _ => 0,
@@ -1154,65 +1181,67 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         Some(Ok(c)) => c,
     };
 
-    // Comment composer toggle (overlay OSK opens on A/click or X when focused)
-    let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-    let post_w = paint::pill_width(ui, true, t!("Post comment"), s);
-    let composer_w = (width - post_w - 16.0 * s).max(200.0 * s);
-    let composer_r = Rect::from_min_size(pos2(left, y), vec2(composer_w, 64.0 * s));
-    if bp.profile.comment_open {
-        bp.osk.field_rect = Some(composer_r);
-    }
-    let comp_hit = bp.focus.item(ui, Id::unique(("bp-prof-c-input", id)), composer_r, ui.clip_rect(), Place::Page);
-    if composer_r.intersects(ui.clip_rect()) {
-        let p = ui.painter();
-        p.rect_filled(composer_r, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.86), f.t.raised, comp_hit.glow));
-        p.rect_stroke(composer_r, paint::radius(12.0 * s), Stroke::new(1.5 * s, if bp.profile.comment_open { f.t.accent } else { Color32::from_white_alpha(28) }), egui::StrokeKind::Inside);
-        let inner = Rect::from_min_max(
-            pos2(composer_r.left() + 18.0 * s, composer_r.top() + 8.0 * s),
-            pos2(composer_r.right() - 88.0 * s, composer_r.bottom() - 8.0 * s),
-        );
-        osk::paint_single_line_field(
-            p,
-            inner,
-            &bp.profile.comment_draft,
-            hint,
-            w::font(18.5 * s),
-            &f.t,
-            f.now,
-            bp.profile.comment_open || comp_hit.focused,
-            if bp.profile.comment_open { bp.osk.caret } else { bp.profile.comment_draft.chars().count() },
-            bp.profile.comment_open && bp.osk.selected_all,
-        );
-        p.text(pos2(composer_r.right() - 16.0 * s, composer_r.center().y), Align2::RIGHT_CENTER, format!("{}/1000", bp.profile.comment_draft.chars().count()), w::font(14.5 * s), f.t.text_faint);
-    }
-    if comp_hit.focused {
-        bp.focus.ring_around(composer_r, 12.0 * s);
-    }
-    if comp_hit.activated || (comp_hit.focused && f.x && !bp.profile.comment_open) {
-        bp.profile.comment_open = !bp.profile.comment_open;
+    if wall != ProfileWall::ReadOnly {
+        // Comment composer toggle (overlay OSK opens on A/click or X when focused)
+        let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
+        let post_w = paint::pill_width(ui, true, t!("Post comment"), s);
+        let composer_w = (width - post_w - 16.0 * s).max(200.0 * s);
+        let composer_r = Rect::from_min_size(pos2(left, y), vec2(composer_w, 64.0 * s));
         if bp.profile.comment_open {
-            bp.osk.reset_focus();
+            bp.osk.field_rect = Some(composer_r);
         }
-    }
+        let comp_hit = bp.focus.item(ui, Id::unique(("bp-prof-c-input", id)), composer_r, ui.clip_rect(), Place::Page);
+        if composer_r.intersects(ui.clip_rect()) {
+            let p = ui.painter();
+            p.rect_filled(composer_r, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.86), f.t.raised, comp_hit.glow));
+            p.rect_stroke(composer_r, paint::radius(12.0 * s), Stroke::new(1.5 * s, if bp.profile.comment_open { f.t.accent } else { Color32::from_white_alpha(28) }), egui::StrokeKind::Inside);
+            let inner = Rect::from_min_max(
+                pos2(composer_r.left() + 18.0 * s, composer_r.top() + 8.0 * s),
+                pos2(composer_r.right() - 88.0 * s, composer_r.bottom() - 8.0 * s),
+            );
+            osk::paint_single_line_field(
+                p,
+                inner,
+                &bp.profile.comment_draft,
+                hint,
+                w::font(18.5 * s),
+                &f.t,
+                f.now,
+                bp.profile.comment_open || comp_hit.focused,
+                if bp.profile.comment_open { bp.osk.caret } else { bp.profile.comment_draft.chars().count() },
+                bp.profile.comment_open && bp.osk.selected_all,
+            );
+            p.text(pos2(composer_r.right() - 16.0 * s, composer_r.center().y), Align2::RIGHT_CENTER, format!("{}/1000", bp.profile.comment_draft.chars().count()), w::font(14.5 * s), f.t.text_faint);
+        }
+        if comp_hit.focused {
+            bp.focus.ring_around(composer_r, 12.0 * s);
+        }
+        if comp_hit.activated || (comp_hit.focused && f.x && !bp.profile.comment_open) {
+            bp.profile.comment_open = !bp.profile.comment_open;
+            if bp.profile.comment_open {
+                bp.osk.reset_focus();
+            }
+        }
 
-    let trimmed = bp.profile.comment_draft.trim().to_string();
-    let can_post = !trimmed.is_empty() && trimmed.chars().count() <= 1000;
-    let (post_r, post_hit) = button(
-        bp,
-        ui,
-        f,
-        Id::unique(("bp-prof-c-post", id)),
-        pos2(composer_r.right() + 16.0 * s, y),
-        post_w,
-        Some(icons::SEND),
-        t!("Post comment"),
-        if can_post { Kind::Primary } else { Kind::Secondary },
-        None,
-    );
-    if post_hit.activated && can_post {
-        f.app.client.send(Command::PostComment { steam_id: id, text: trimmed });
+        let trimmed = bp.profile.comment_draft.trim().to_string();
+        let can_post = !trimmed.is_empty() && trimmed.chars().count() <= 1000;
+        let (post_r, post_hit) = button(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-prof-c-post", id)),
+            pos2(composer_r.right() + 16.0 * s, y),
+            post_w,
+            Some(icons::SEND),
+            t!("Post comment"),
+            if can_post { Kind::Primary } else { Kind::Secondary },
+            None,
+        );
+        if post_hit.activated && can_post {
+            f.app.client.send(Command::PostComment { steam_id: id, text: trimmed });
+        }
+        y = composer_r.bottom().max(post_r.bottom()) + 18.0 * s;
     }
-    y = composer_r.bottom().max(post_r.bottom()) + 18.0 * s;
 
     if data.items.is_empty() {
         paint::line(ui.painter(), pos2(left, y + 6.0 * s), Align2::LEFT_TOP, t!("No comments yet."), w::font(18.0 * s), f.t.text_faint, width);
@@ -1526,7 +1555,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId, app: AppId, foil: bool) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
     if bp.profile.lists_requested.insert((id, 4, app * 2 + u32::from(foil))) {
-        f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+        f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil, language: i18n::language().steam_name().into() });
     }
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -1662,7 +1691,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
     let (mine, _, _) = ensure_profile_loaded(bp, f, id);
     let page = bp.profile.review_page.max(1);
-    if bp.profile.lists_requested.insert((id, 2, page)) {
+    if !f.app.state.reviews.contains_key(&(id, page)) && bp.profile.lists_requested.insert((id, 2, page)) {
         f.app.client.send(Command::LoadReviews { steam_id: id, page });
     }
     let name = profile_display_name(&f.app.state, id);
@@ -1830,13 +1859,13 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             let p = ui.painter();
             paint::line(p, pos2(tx, rect.top() + 17.0 * s), Align2::LEFT_TOP, &g.name, w::font_semibold(20.0 * s), f.t.text, rect.right() - tx - 48.0 * s);
             paint::line(p, pos2(tx, rect.bottom() - 17.0 * s), Align2::LEFT_BOTTOM, &sub, w::font(16.0 * s), f.t.text_dim, rect.right() - tx - 48.0 * s);
-            p.text(pos2(rect.right() - 18.0 * s, rect.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(16.0 * s), f.t.text_faint);
+            p.text(pos2(rect.right() - 18.0 * s, rect.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(16.0 * s), f.t.text_faint);
         }
         if hit.focused {
             bp.focus.ring_around(rect, 12.0 * s);
         }
         if hit.activated && !g.url.is_empty() {
-            crate::links::open_http(&g.url);
+            f.actions.extend(crate::links::web_action(&g.url));
         }
         y += 96.0 * s;
     }
@@ -2142,7 +2171,7 @@ fn edit_choice_row(
     }
 }
 
-fn edit_save_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, left: f32, y: &mut f32, changed: bool, saving: bool, valid: bool, salt: &str) -> (bool, bool) {
+fn edit_save_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, left: f32, y: &mut f32, changed: bool, saving: bool, valid: bool, place: &str) -> (bool, bool) {
     let s = f.s;
     *y += 8.0 * s;
     let mut save = false;
@@ -2152,7 +2181,7 @@ fn edit_save_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, left: f32, y: &mut
         bp,
         ui,
         f,
-        Id::unique(("bp-pedit-save", salt)),
+        Id::unique(("bp-pedit-save", place)),
         pos2(left, *y),
         170.0 * s,
         Some(icons::CHECK),
@@ -2163,7 +2192,7 @@ fn edit_save_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, left: f32, y: &mut
     if shit.activated && changed && valid && !saving {
         save = true;
     }
-    let (cr, chit) = button(bp, ui, f, Id::unique(("bp-pedit-cancel", salt)), pos2(sr.right() + 14.0 * s, *y), 150.0 * s, Some(icons::X), t!("Cancel"), Kind::Secondary, None);
+    let (cr, chit) = button(bp, ui, f, Id::unique(("bp-pedit-cancel", place)), pos2(sr.right() + 14.0 * s, *y), 150.0 * s, Some(icons::X), t!("Cancel"), Kind::Secondary, None);
     if chit.activated && changed && !saving {
         cancel = true;
     }
@@ -2584,7 +2613,7 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     let badges = f.app.state.badges.get(&me).cloned();
     if badges.is_none() && !bp.profile.edit.badges_asked {
         bp.profile.edit.badges_asked = true;
-        f.app.client.send(Command::LoadBadges { steam_id: me });
+        f.app.client.send(Command::LoadBadges { steam_id: me, language: i18n::language().steam_name().into(), order: Default::default(), page: 1 });
     }
     let mut d = match bp.profile.edit.draft.clone() {
         Some(d) => d,
@@ -2771,7 +2800,7 @@ fn edit_item_section(
     mut y: f32,
     width: f32,
     clip: Rect,
-    salt: &str,
+    place: &str,
     title: &str,
     items: &[ProfileItemChoice],
     selected: &mut u64,
@@ -2786,7 +2815,7 @@ fn edit_item_section(
         if items.len() + 1 > cols {
             let label = if *see_all { t!("Show less") } else { t!("See all") };
             let bw = paint::pill_width(ui, false, label, s);
-            let (r, hit) = button(bp, ui, f, Id::unique(("bp-pedit-more", salt)), pos2(left + width - bw, y), bw, None, label, Kind::Secondary, None);
+            let (r, hit) = button(bp, ui, f, Id::unique(("bp-pedit-more", place)), pos2(left + width - bw, y), bw, None, label, Kind::Secondary, None);
             paint::line(ui.painter(), pos2(left, r.center().y), Align2::LEFT_CENTER, title, w::font_bold(21.0 * s), f.t.text, (width - bw - 20.0 * s).max(80.0 * s));
             if hit.activated {
                 *see_all = !*see_all;
@@ -2806,7 +2835,7 @@ fn edit_item_section(
             let r = Rect::from_min_size(pos2(left + c_i as f32 * (tile.x + gap), y), vec2(tile.x, card_h));
             let id_val = entry.map_or(0, |i| i.id);
             let on = id_val == *selected;
-            let hit = bp.focus.item(ui, Id::unique(("bp-pedit-item", salt, row_i * cols + c_i)), r, clip, Place::Page);
+            let hit = bp.focus.item(ui, Id::unique(("bp-pedit-item", place, row_i * cols + c_i)), r, clip, Place::Page);
             if r.intersects(clip) {
                 ui.painter().rect_filled(r, paint::radius(10.0 * s), w::mix(f.t.chrome.gamma_multiply(0.82), f.t.raised, hit.glow));
                 if on {

@@ -3,13 +3,37 @@
 
 use client::Event;
 use model::{
-    ChatGroup, ChatGroupMember, ChatMessage, ChatRole, ChatRoleActions, ChatRoomChannel, GroupInviteInfo, GroupInviteLink, GroupInviteRef, GroupMessage,
+    ChatGroup, ChatGroupMember, ChatMessage, ChatRoomChannel, GroupInviteInfo, GroupInviteLink, GroupInviteRef, GroupMessage,
     GroupServerMessage, MessageReaction, OwnedApp, Persona, PersonaState, Relationship, steam_id_to_account,
 };
 
+mod account;
+mod parental;
+mod chat;
+mod cloud;
+mod extras;
+mod friends;
+mod game_page;
+pub mod groups;
+mod layouts;
+mod roles;
+mod profile_page;
+mod recordings;
+mod remote;
+mod screenshots;
+mod tools;
+mod voice;
+
+/// `--demo --music`: the player as it looks in the middle of a track.
+pub use extras::play as play_music;
+
+const BASE: u64 = 76561197960265728;
+const ME: u64 = BASE + 1;
+/// A background of the Points Shop that moves: its picture and its video.
+const OLYMPUS: [&str; 2] = ["items/1145350/98a219db01a598ed5cc6af3c216f13065956df9b.jpg", "items/1145350/cf4a93452a40de8660e751f1cdb1dd83c5d5eccd.mp4"];
+
 pub fn events(local: &local::LocalState) -> Vec<Event> {
-    const BASE: u64 = 76561197960265728;
-    let me = BASE + 1;
+    let me = ME;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let app = |id, name: &str| OwnedApp { app_id: id, name: name.into(), kind: "game".into(), launch: vec![], icon: None, parent: None, ..Default::default() };
     let mut apps: Vec<OwnedApp> = local.games.iter().map(|g| app(g.app_id, &g.name)).collect();
@@ -23,12 +47,52 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
             app.acquired_at = Some(now.saturating_sub(days_ago * 86_400));
         }
     }
+    // What the filters of the library look at, and something of each type.
+    for (id, name, kind) in [(431960, "Wallpaper Engine", "application"), (440820, "Stardew Valley Soundtrack", "music"), (243750, "Source SDK Base 2013 Multiplayer", "tool")] {
+        apps.push(OwnedApp { kind: kind.into(), ..app(id, name) });
+    }
+    let traits: [(_, &[u32], &[u32], &[u32]); 7] = [
+        (440, &[1, 22, 23, 28, 29, 30], &[1, 37], &[113, 1663, 19, 3859]),
+        (570, &[1, 9, 27, 29, 30], &[1, 2, 37], &[113, 1718, 3859, 9]),
+        (620, &[2, 9, 38, 39, 22, 23, 28, 29, 30, 44, 62, 65], &[1, 25], &[1664, 3839, 1685, 19]),
+        (730, &[1, 22, 29, 30], &[1, 37], &[1663, 1774, 3859, 19]),
+        (1145360, &[2, 22, 23, 28, 60, 62, 64, 65, 78], &[1, 23, 3], &[42804, 3959, 19, 492, 122]),
+        (413150, &[2, 1, 9, 22, 23, 28, 29, 44, 62, 79], &[23, 3, 28], &[87918, 492, 122, 599, 597]),
+        (292030, &[2, 22, 23, 28, 29, 62, 65], &[3], &[1695, 122, 4166, 21]),
+    ];
+    for (id, categories, genres, tags) in traits {
+        if let Some(app) = apps.iter_mut().find(|a| a.app_id == id) {
+            (app.categories, app.genres, app.tags) = (categories.into(), genres.into(), tags.into());
+            app.languages = ["english", "french", "spanish", "russian", "schinese"].map(String::from).into();
+            app.steam_os = if id == 730 { 1 } else { 2 };
+        }
+    }
     // Windows and Linux builds, so the install dialog offers the choice
     // (`--page=library --arg=install:413150`).
     if let Some(a) = apps.iter_mut().find(|a| a.app_id == 413150) {
         let depot = |id, os: &str, size| model::DepotInfo { id, os: os.into(), manifests: vec![("public".into(), 1, size)], ..Default::default() };
         a.depots = vec![depot(413151, "windows", 640_000_000), depot(413153, "linux", 655_000_000)];
     }
+    // Versions and content of its own for DLC, for the Properties (`--page=library --arg=props:620`).
+    if let Some(a) = apps.iter_mut().find(|a| a.app_id == 620) {
+        let version = |name: &str, description: &str, days_ago: u64| model::Branch { name: name.into(), description: description.into(), build_id: 1, updated: now - days_ago * 86_400, password: false };
+        a.branches = vec![
+            version("public", "", 51),
+            version("beta", "What comes next, with the newest changes. Saves made with it may not load in the public version.", 3),
+            version("legacy", "Before the rework of the menus", 720),
+            model::Branch { password: true, ..version("internal", "Testers only", 1) },
+        ];
+        let depot = |id, language: &str, dlc_app, size| model::DepotInfo { id, language: language.into(), dlc_app, manifests: vec![("public".into(), 1, size)], ..Default::default() };
+        a.depots = vec![depot(621, "", None, 11 << 30), depot(622, "french", None, 640 << 20), depot(623, "german", None, 655 << 20), depot(624, "", Some(6202), 267_900_000)];
+    }
+    // Free to play: these can be taken off the account again.
+    for a in apps.iter_mut().filter(|a| [440, 570, 730].contains(&a.app_id)) {
+        a.removal = model::Removal::Free;
+    }
+    let dlc: Vec<_> = apps.iter().flat_map(|a| game_page::owned_dlc(a, now)).collect();
+    apps.extend(dlc);
+    apps.extend(tools::apps());
+    extras::traits(&mut apps);
 
     let friends = [
         ("Ferris", PersonaState::Online, Some(620)),
@@ -38,6 +102,7 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
         ("Juniper", PersonaState::Offline, None),
         ("Marlow", PersonaState::Offline, None),
     ];
+    let others = friends::others(now);
     let personas: Vec<Persona> = std::iter::once(Persona { steam_id: me, name: "You".into(), state: PersonaState::Online, ..Default::default() })
         .chain(friends.iter().enumerate().map(|(i, (name, state, game))| Persona {
             steam_id: BASE + 100 + i as u64,
@@ -51,52 +116,54 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
             nickname: (i == 2).then(|| "Pix".to_string()),
             ..Default::default()
         }))
+        .chain(others.iter().map(|(p, _)| p.clone()))
         .collect();
 
     let ferris = BASE + 100;
     let chat = [
+        (ferris, "did you finish the last chamber?", 3 * 86_400),
+        (me, "almost. The laser one got me", 3 * 86_400 - 70),
+        (ferris, "take the cube back to the start, it needs both", 3 * 86_400 - 40),
+        (me, "oh! thanks", 86_400 + 900),
         (ferris, "hey, portal 2 co-op tonight?", 600),
         (me, "sure, after dinner", 540),
         (ferris, "nice. I'll send an invite around 8", 500),
     ];
+    // The page of an installed game shows how its saves are (`--page=library --arg=620`).
+    for a in apps.iter_mut().filter(|a| a.app_id == 620 || a.app_id == cloud::WITCHER_3) {
+        a.cloud = Some(model::CloudConfig { quota: 100_000_000, max_files: 100, ..Default::default() });
+    }
     let mut events = vec![
         Event::LoggedIn { steam_id: me, account: "demo".into() },
         Event::AccountInfo { persona_name: "You".into(), country: "US".into() },
         Event::Level(27),
-        Event::Licenses { count: apps.len() },
         Event::Apps(apps),
-        Event::Friends((0..friends.len()).map(|i| (BASE + 100 + i as u64, Relationship::Friend)).collect()),
+        tools::list(),
+        Event::PrivateApps(Some(vec![570])),
+        // Invented choices for the kinds of notifications that Steam names.
+        Event::NotifyPrefs(Some(model::NotifyPrefs(vec![(6, 11), (5, 11), (3, 1), (4, 1), (2, 11), (9, 11), (11, 3), (12, 11), (28, 1), (8, 3), (16, 11), (17, 11), (15, 11), (18, 11)]))),
+        // For "Play Next": those that are in the library show.
+        Event::PlayNext(Ok(vec![1091500, 1203220, 413150, 367520, 730, 646570, 588650, 440])),
+        Event::Friends((0..friends.len()).map(|i| (BASE + 100 + i as u64, Relationship::Friend)).chain(others.iter().map(|(p, r)| (p.steam_id, *r))).collect()),
         Event::Personas(personas),
+        friends::categories(),
     ];
     let mut history: Vec<ChatMessage> = chat
         .iter()
-        .map(|(from, text, ago)| {
-            let parsed = model::chat::parse_message(text);
-            ChatMessage {
-                friend: ferris,
-                from: *from,
-                text: parsed.text,
-                time: now - ago,
-                invite: parsed.invite,
-                group_invite: parsed.group_invite,
-                media: parsed.media,
-            }
-        })
+        .map(|(from, text, ago)| ChatMessage::new(ferris, *from, text, (now - ago, 0)))
         .collect();
     history.push(ChatMessage {
-        friend: ferris,
-        from: ferris,
-        text: "hop into our weekend squad group:".into(),
-        time: now - 420,
-        invite: None,
         group_invite: Some(GroupInviteRef::Link { code: "DEMO99".into() }),
-        media: Vec::new(),
+        ..ChatMessage::new(ferris, ferris, "hop into our weekend squad group:", (now - 420, 0))
     });
     events.push(Event::History { friend: ferris, messages: history });
+    events.extend([self::chat::history(now), self::chat::links(now)]);
+    events.extend(self::chat::invitations(now));
     let summary = "Collector of indie gems and long co-op nights.\n\nCurrently: replaying Hades on the hardest heat, slowly finishing Stardew Valley's community center, and trying every Portal 2 workshop map my friends send me.\n\nAdd me if you want to play co-op, trade cards or just chat about games. I'm usually online in the evenings.";
     events.push(Event::Profile(model::ProfileInfo {
         steam_id: me,
-        background: Some(model::art::hero(1145360)),
+        background: Some(model::art::community_item(OLYMPUS[0])),
+        background_video: Some(model::art::community_item(OLYMPUS[1])),
         real_name: "Demo Player".into(),
         summary: summary.into(),
         location: "Seattle, Washington, United States".into(),
@@ -107,24 +174,18 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
         ..Default::default()
     }));
     events.push(Event::Wallet { balance: 1234, currency: 1, pending: 250 });
-    events.push(Event::Message(ChatMessage {
-        friend: BASE + 101,
-        from: BASE + 101,
-        text: "gg! one more?".into(),
-        time: now - 30,
-        invite: None,
-        group_invite: None,
-        media: Vec::new(),
-    }));
+    events.push(Event::Message(ChatMessage::new(BASE + 101, BASE + 101, "gg! one more?", (now - 30, 0))));
+    events.push(Event::CloudReport { report: model::CloudReport { app_id: 620, up_to_date: 4, cloud_files: 4, finished: now - 3600, ..Default::default() }, held_launch: None });
     events.extend(group_chats(me, now));
     events.extend(inventory(me, now));
+    events.extend(profile_page::events(now));
     events.extend(crate::builtin::hub::demo::events());
+    events.extend(groups::events(now));
     events.extend(crate::builtin::community_home::demo_events());
     events
 }
 
 fn group_chats(me: u64, now: u64) -> Vec<Event> {
-    const BASE: u64 = 76561197960265728;
     let ferris = BASE + 100;
     let nova = BASE + 101;
     let pixel = BASE + 102;
@@ -136,13 +197,13 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
     let my_acc = steam_id_to_account(me);
     let members = vec![
         ChatGroupMember { steam_id: me, account_id: my_acc, rank: 50, state: 2, time_kick_expire: 0, role_ids: vec![1] },
-        ChatGroupMember { steam_id: ferris, account_id: steam_id_to_account(ferris), rank: 40, state: 2, time_kick_expire: 0, role_ids: vec![2] },
-        ChatGroupMember { steam_id: nova, account_id: steam_id_to_account(nova), rank: 30, state: 2, time_kick_expire: 0, role_ids: vec![3] },
-        ChatGroupMember { steam_id: pixel, account_id: steam_id_to_account(pixel), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![4] },
-        ChatGroupMember { steam_id: quartz, account_id: steam_id_to_account(quartz), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![4] },
-        ChatGroupMember { steam_id: juniper, account_id: steam_id_to_account(juniper), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![4] },
+        ChatGroupMember { steam_id: ferris, account_id: steam_id_to_account(ferris), rank: 40, state: 2, time_kick_expire: 0, role_ids: vec![2, 1] },
+        ChatGroupMember { steam_id: nova, account_id: steam_id_to_account(nova), rank: 30, state: 2, time_kick_expire: 0, role_ids: vec![3, 1] },
+        ChatGroupMember { steam_id: pixel, account_id: steam_id_to_account(pixel), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![4, 1] },
+        ChatGroupMember { steam_id: quartz, account_id: steam_id_to_account(quartz), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![1] },
+        ChatGroupMember { steam_id: juniper, account_id: steam_id_to_account(juniper), rank: 20, state: 2, time_kick_expire: 0, role_ids: vec![1] },
     ];
-    let squad = ChatGroup {
+    let mut squad = ChatGroup {
         id: gid1,
         name: "Aurora Co-op Squad".into(),
         tagline: "Weekend co-op nights & speedruns".into(),
@@ -171,7 +232,7 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
                 id: 3,
                 name: "Lobby Voice".into(),
                 voice_allowed: true,
-                members_in_voice: vec![steam_id_to_account(ferris), steam_id_to_account(quartz)],
+                members_in_voice: vec![steam_id_to_account(ferris), steam_id_to_account(quartz), steam_id_to_account(nova)],
                 sort_order: 3,
                 ..Default::default()
             },
@@ -179,21 +240,14 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
         members,
         top_members: vec![me, ferris, nova, pixel, quartz],
         active_member_count: 6,
-        active_voice_member_count: 2,
+        active_voice_member_count: 3,
         my_rank: 50,
         my_role_ids: vec![1],
-        roles: vec![
-            ChatRole { role_id: 1, name: "Owner".into(), ordinal: 1 },
-            ChatRole { role_id: 2, name: "Officer".into(), ordinal: 2 },
-            ChatRole { role_id: 3, name: "Moderator".into(), ordinal: 3 },
-            ChatRole { role_id: 4, name: "Member".into(), ordinal: 4 },
-        ],
-        role_actions: vec![ChatRoleActions { role_id: 1, ..ChatRoleActions::all() }],
-        default_role_id: 4,
         time_joined: (now - 86_400) as u32,
         full_loaded: true,
         ..Default::default()
     };
+    roles::roles(&mut squad);
 
     let party = ChatGroup {
         id: gid2,
@@ -240,6 +294,7 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
                     reactions: vec![],
                     mentioned_me: false,
                     media: vec![],
+                    ..Default::default()
                 },
                 GroupMessage {
                     group_id: gid1,
@@ -253,11 +308,12 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
                     deleted: false,
                     server_msg: None,
                     reactions: vec![
-                        MessageReaction { reaction_type: 1, reaction: "👍".into(), count: 3, reacted: true },
-                        MessageReaction { reaction_type: 1, reaction: "🎉".into(), count: 2, reacted: false },
+                        MessageReaction { reaction_type: 1, reaction: ":steamthumbsup:".into(), count: 3, reacted: true },
+                        MessageReaction { reaction_type: 1, reaction: ":steamhappy:".into(), count: 2, reacted: false },
                     ],
                     mentioned_me: true,
                     media: vec![],
+                    ..Default::default()
                 },
                 GroupMessage {
                     group_id: gid1,
@@ -270,9 +326,10 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
                     group_invite: None,
                     deleted: false,
                     server_msg: None,
-                    reactions: vec![MessageReaction { reaction_type: 1, reaction: "🔥".into(), count: 1, reacted: false }],
+                    reactions: vec![MessageReaction { reaction_type: 1, reaction: ":steamthumbsup:".into(), count: 1, reacted: false }],
                     mentioned_me: false,
                     media: vec![],
+                    ..Default::default()
                 },
             ],
         },
@@ -295,6 +352,7 @@ fn group_chats(me: u64, now: u64) -> Vec<Event> {
                 reactions: vec![],
                 mentioned_me: false,
                 media: vec![],
+                ..Default::default()
             }],
         },
         Event::GroupInviteLinks {
@@ -445,26 +503,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             steam_id: me,
             result: Ok(vec![model::PlayerGame { app_id: 1145360, name: "Hades".into(), playtime_minutes: 2_710, playtime_2weeks: 185, last_played: Some(now - 3600), icon: None }]),
         },
-        Event::Achievements {
-            app_id: 1145360,
-            result: Ok([
-                ("Escaped Tartarus", "Clear Tartarus for the first time.", true, now - 3600, 92.1),
-                ("Is There No Escape?", "Escape the Underworld for the first time.", true, now - 86_400 * 4, 64.3),
-                ("Friends Forever", "Gain the trust of every one of Zagreus's friends.", false, 0, 18.4),
-                ("Secret", "", false, 0, 7.9),
-            ]
-            .into_iter()
-            .map(|(name, desc, unlocked, time, pct)| model::Achievement {
-                name: name.into(),
-                description: desc.into(),
-                hidden: desc.is_empty(),
-                unlocked,
-                unlock_time: time,
-                global_percent: pct,
-                ..Default::default()
-            })
-            .collect()),
-        },
+        Event::Achievements { steam_id: me, app_id: 1145360, result: Ok(game_page::achievements(1145360, now)) },
         Event::Notifications(model::Notifications {
             items: vec![
                 model::Notification { id: 1, kind: 4, time: now - 900, read: false, app_id: Some(753), source_app: Some(570), ..Default::default() },
@@ -496,42 +535,14 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             cat("Language", true, &["English", "Spanish", "French", "German", "Russian", "Italian", "Chinese", "Japanese", "Korean", "Polish", "Portuguese", "Vietnamese"]),
         ]),
     });
+    out.push(Event::Subscriptions { app_id: 620, result: Ok(portal_subscriptions(now)) });
     // Your badges, reviews and groups (`--page=profile --arg=<id>/reviews`).
     let me = 76561197960265729;
     out.push(Event::ProfileEdit(Ok(demo_profile_edit())));
     out.push(Event::Locations { country: None, state: None, result: Ok(demo_locations(None, None)) });
     out.push(Event::Locations { country: Some("US".into()), state: None, result: Ok(demo_locations(Some("US"), None)) });
     out.push(Event::Locations { country: Some("US".into()), state: Some("WA".into()), result: Ok(demo_locations(Some("US"), Some("WA"))) });
-    let badge = |title: &str, detail: &str, unlocked: &str| model::Badge { title: title.into(), detail: detail.into(), unlocked: unlocked.into(), ..Default::default() };
-    out.push(Event::Badges {
-        steam_id: me,
-        result: Ok(model::Badges {
-            level: 18,
-            xp: "1,915 XP".into(),
-            next: "85 XP to reach Level 19".into(),
-            progress: 0.6,
-            items: vec![
-                model::Badge { url: format!("https://steamcommunity.com/profiles/{me}/gamecards/413150/"), ..badge("Stardew Valley Badge", "Level 2, 200 XP", "Unlocked 9 Mar, 2023") },
-                model::Badge { url: format!("https://steamcommunity.com/profiles/{me}/badges/1"), ..badge("Years of Service", "300 XP", "Unlocked 3 Feb, 2019") },
-                model::Badge { url: format!("https://steamcommunity.com/profiles/{me}/badges/2"), ..badge("Community Leader", "100 XP", "Unlocked 14 Jun, 2021") },
-                model::Badge { url: format!("https://steamcommunity.com/profiles/{me}/badges/13"), ..badge("Game Collector", "250 XP", "Unlocked 2 Jan, 2024") },
-            ],
-        }),
-    });
-    // Its card collection (`--page=profile --arg=<id>/cards/413150`).
-    let card = |name: &str, n: u32, count: u32| model::Card { name: name.into(), count, series: format!("{n} of 6, Series 1"), image: model::art::header(413150) };
-    out.push(Event::CardSet {
-        steam_id: me,
-        app_id: 413150,
-        foil: false,
-        result: Ok(model::CardSet {
-            title: "Stardew Valley Badge".into(),
-            badge: Some(model::CardBadge { name: "Farmhand".into(), icon: None, level: "Level 2, 200 XP".into(), unlocked: "Unlocked 9 Mar, 2023".into() }),
-            playtime: "212 hrs on record".into(),
-            drops: "No card drops remaining".into(),
-            cards: vec![card("Abigail", 1, 2), card("Linus", 2, 0), card("Shane", 3, 1), card("Krobus", 4, 0), card("Pierre's Shop", 5, 3), card("Spring Festival", 6, 1)],
-        }),
-    });
+    out.extend(account::Account::new(me).events());
     let review = |app_id, recommended, hours: &str, text: &str| model::UserReview {
         app_id,
         recommended,
@@ -553,8 +564,8 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             total: 3,
         }),
     });
-    let group = |name: &str, members: &str, online: &str| model::UserGroup { name: name.into(), url: "https://steamcommunity.com/groups/".into(), members: members.into(), online: online.into(), avatar: None };
-    out.push(Event::Groups { steam_id: me, result: Ok(vec![group("Aurora Testers", "1,204 Members", "88 Online"), group("Cozy Farmers", "52,310 Members", "3,021 Online")]) });
+    let group = |name: &str, members: &str, online: &str| model::UserGroup { name: name.into(), url: groups::NIGHT_OWLS.into(), members: members.into(), online: online.into(), avatar: None };
+    out.push(Event::Groups { steam_id: me, result: Ok(vec![group("Night Owls", "1,204 Members", "96 Online"), group("Cozy Farmers", "52,310 Members", "3,021 Online")]) });
 
     // Demo store state: wishlist, empty cart, discovery queue, and offline game reviews.
     out.push(Event::Wishlist(vec![
@@ -573,7 +584,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
         cursor: None,
         items: vec![
             model::AppReview {
-                id: "demo-1".into(),
+                id: "1".into(),
                 author: 76561197960265729 + 100,
                 minutes_played: 5_400,
                 minutes_at_review: 1_800,
@@ -586,7 +597,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
                 free: false,
             },
             model::AppReview {
-                id: "demo-2".into(),
+                id: "2".into(),
                 author: 76561197960265729 + 101,
                 minutes_played: 12_200,
                 minutes_at_review: 9_000,
@@ -599,7 +610,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
                 free: false,
             },
             model::AppReview {
-                id: "demo-3".into(),
+                id: "3".into(),
                 author: 76561197960265729 + 102,
                 minutes_played: 420,
                 minutes_at_review: 360,
@@ -613,6 +624,9 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             },
         ],
     };
+    let friend = model::AppReview { id: "4".into(), author: BASE + 100, minutes_played: 3_000, minutes_at_review: 3_000, recommended: true, text: "Play it with a pad.".into(), created: now - 86_400 * 40, ..Default::default() };
+    out.push(Event::FriendReviews { steam_id: ME, app_id: 1145360, result: Ok(vec![friend]) });
+    out.push(Event::ReviewVoted { review: 2, vote: model::ReviewVote::Helpful, result: Ok(()) });
     for id in [1145360, 413150, 367520, 646570, 268910, 477160, 1245620, 570] {
         out.push(Event::AppReviews { app_id: id, filter: model::ReviewFilter::default(), more: false, result: Ok(sample_reviews.clone()) });
     }
@@ -645,7 +659,7 @@ fn demo_profile_edit() -> model::ProfileEdit {
             .collect(),
         theme: "Midnight".into(),
         backgrounds: [
-            (1145360, "Hades Underworld", "Hades"),
+            (1145350, "Mount Olympus", "Hades II"),
             (413150, "Pelican Town", "Stardew Valley"),
             (620, "Aperture Labs", "Portal 2"),
             (440, "Mann Co. Workshop", "Team Fortress 2"),
@@ -653,7 +667,10 @@ fn demo_profile_edit() -> model::ProfileEdit {
         ]
         .iter()
         .enumerate()
-        .map(|(i, (app, name, game))| item(9100, i, *app, name, game, model::art::header(*app), model::art::hero(*app)))
+        .map(|(i, (app, name, game))| match i {
+            0 => model::ProfileItemChoice { movie: model::art::community_item(OLYMPUS[1]), ..item(9100, i, *app, name, game, model::art::header(*app), model::art::community_item(OLYMPUS[0])) },
+            _ => item(9100, i, *app, name, game, model::art::header(*app), model::art::hero(*app)),
+        })
         .collect(),
         mini_backgrounds: [
             (1145360, "Elysium Fields", "Hades"),
@@ -689,6 +706,55 @@ fn demo_profile_edit() -> model::ProfileEdit {
         favorite_badge: 2,
         ..Default::default()
     }
+}
+
+/// A family of three with two of the demo friends.
+fn demo_family(me: model::SteamId) -> model::FamilyStatus {
+    use model::FamilyRole::{Adult, Child};
+    let member = |steam_id, role| model::FamilyMember { steam_id, role, joined: 1_710_000_000, cooldown: 0 };
+    let shared = |app_id, name: &str, owner| model::SharedApp { app_id, name: name.into(), owners: vec![owner], excluded: false };
+    let family = model::Family {
+        id: 1,
+        name: "Demo family".into(),
+        members: vec![member(me, Adult), member(me + 99, Adult), member(me + 100, Child)],
+        free_spots: 3,
+        country: "US".into(),
+        shared: vec![shared(1145360, "Hades", me), shared(620, "Portal 2", me + 99)],
+        shared_available: true,
+        ..Default::default()
+    };
+    model::FamilyStatus { family: Some(family), role: Adult, ..Default::default() }
+}
+
+/// After leaving that family: an invitation as an adult and one as a child.
+fn demo_family_invites(me: model::SteamId) -> model::FamilyStatus {
+    let invite = |inviter, role| model::FamilyInvite { family_id: 1, inviter, role, invite_id: 1, awaiting_2fa: false };
+    let invites = vec![invite(me + 99, model::FamilyRole::Adult), invite(me + 100, model::FamilyRole::Child)];
+    model::FamilyStatus { invites, ..Default::default() }
+}
+
+/// Devices that are signed in to the demo account.
+fn demo_devices(now: u64) -> Vec<model::SignedInDevice> {
+    let used = |days: u64, place: &str| Some(model::DeviceUse { time: now - days * 86_400, place: place.into() });
+    let device = |id, name: &str, kind, last, first| model::SignedInDevice { id, name: name.into(), kind, this: id == 1, last_seen: last, first_seen: first };
+    vec![
+        device(1, "Demo PC", model::DeviceKind::Client, used(0, "Lyon, FR"), used(212, "Lyon, FR")),
+        device(2, "Demo phone", model::DeviceKind::Mobile, used(1, "Lyon, FR"), used(400, "Paris, FR")),
+        device(3, "Firefox", model::DeviceKind::Browser, used(38, "Geneva, CH"), used(38, "Geneva, CH")),
+    ]
+}
+
+fn demo_purchases() -> model::PurchasePage {
+    let row = |date: &str, item: &str, kind: &str, total: &str| model::Purchase {
+        date: date.into(),
+        items: vec![item.into()],
+        kind: kind.into(),
+        payment: "Wallet".into(),
+        total: total.into(),
+        wallet_change: format!("-{total}"),
+        ..Default::default()
+    };
+    model::PurchasePage { rows: vec![row("12 Nov, 2025", "Hades", "Purchase", "$24.99"), row("3 Mar, 2024", "Portal 2", "Gift Purchase", "$9.99")], more: None }
 }
 
 fn demo_locations(country: Option<&str>, state: Option<&str>) -> Vec<(String, String)> {
@@ -744,39 +810,126 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
         })
         .unwrap_or_default();
     let mut demo_edit = demo_profile_edit();
-    for e in initial {
+    let mut people = friends::People::new(&initial);
+    let mut community = groups::Community::new(&initial);
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut chats = roles::Groups::new(ME, &initial, now());
+    // The group that has voice channels.
+    let rooms = initial.iter().find_map(|e| if let Event::ChatGroups(groups) = e { groups.iter().find(|g| g.voice_channels().next().is_some()).map(|g| (g.id, g.rooms.clone())) } else { None });
+    let mut limits = parental::Limits::new(std::env::args(), &initial);
+    // Before anything that they close.
+    limits.events().into_iter().for_each(|e| sink(e));
+    for e in initial.into_iter().filter(|e| !matches!(e, Event::Apps(_))) {
         sink(e);
     }
+    // Calls are acted out, so that none opens a browser.
+    sink(Event::Voice(model::voice::VoiceEvent::Ready(true)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let again = tx.downgrade();
     rt.spawn(async move {
         let me = demo_profile.steam_id;
         let mut ordinal = 0;
+        let mut opened = std::collections::HashSet::new();
+        let (group, rooms) = rooms.unwrap_or_default();
+        let mut voice = voice::Voice::new(me, group, rooms);
+        let start = tokio::time::Instant::now();
+        let (mut web_window, mut web_views) = (client::web_window::Window::default(), client::web_view::Views::default());
+        let mut web = client::market::Web::anonymous();
+        web.me = me;
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        while let Some(cmd) = rx.recv().await {
+        let mut pcs = remote::Pcs::new(now());
+        let mut shots = screenshots::Screenshots::new(now());
+        let mut agreed: Vec<String> = Vec::new();
+        let mut account = account::Account::new(me);
+        loop {
+            let next = voice.next();
+            let cmd = tokio::select! {
+                cmd = rx.recv() => cmd,
+                () = async { tokio::time::sleep_until(start + next.unwrap_or_default()).await }, if next.is_some() => {
+                    voice.tick(start.elapsed()).into_iter().for_each(|e| sink(e));
+                    continue;
+                }
+            };
+            let Some(cmd) = cmd else { break };
+            if let Some(answer) = limits.answer(&cmd) {
+                // As in the engine: the pages of the website and what was put off.
+                if answer.iter().any(|e| matches!(e, Event::Parental(_))) {
+                    web_window = Default::default();
+                    web_views.renew();
+                    limits.guard.again().into_iter().for_each(|cmd| _ = again.upgrade().map(|tx| tx.send(cmd)));
+                }
+                answer.into_iter().for_each(|e| sink(e));
+                continue;
+            }
+            people.answer(&cmd).into_iter().chain(layouts::answer(&cmd)).chain(chat::events(&cmd, now())).chain(chats.answer(&cmd, now())).chain(account.answer(&cmd, now())).for_each(|e| sink(e));
             match cmd {
                 Command::SendMessage { to, text } => {
-                    let parsed = model::chat::parse_message(&text);
-                    sink(Event::Message(ChatMessage {
-                        friend: to,
-                        from: me,
-                        text: parsed.text,
-                        time: now(),
-                        invite: parsed.invite,
-                        group_invite: parsed.group_invite,
-                        media: parsed.media,
-                    }));
+                    ordinal += 1;
+                    if text.eq_ignore_ascii_case("call me") {
+                        voice.asked(to, start.elapsed());
+                    }
+                    sink(Event::Message(ChatMessage::new(to, me, &chat::answer(&model::chat::escape(&text), now()), (now(), ordinal))));
                 }
-                Command::SendChatAttachment { .. } => {
-                    sink(Event::ChatAttachmentFailed("Attachments require a Steam connection.".into()));
+                Command::LoadGamePage { app_id, .. } if opened.insert(app_id) => game_page::events(app_id, now()).into_iter().for_each(|e| sink(e)),
+                Command::LoadFriendsOfGame { app_id } => sink(game_page::friends(app_id)),
+                Command::LoadGameActivity { app_id, before, .. } => sink(game_page::older_activity(app_id, before)),
+                Command::Launch { app_id, install_dir, args } if app_id == extras::PORTAL_2 && !args.entry_chosen => sink(extras::launch_choice(install_dir, args)),
+                Command::Launch { app_id, args, .. } if cloud::asks(app_id) => cloud::play(app_id, args, now()).into_iter().for_each(|e| sink(e)),
+                Command::Launch { app_id, install_dir, args } => tools::play(app_id, install_dir, args, me + 99).into_iter().for_each(|e| sink(e)),
+                Command::BringSaves { app_id, install_dir, args, .. } => sink(Event::SavesBrought { app_id, install_dir, args: client::LaunchArgs { without_saves: true, ..args } }),
+                Command::HandOver(errand) => sink(Event::HandOverFailed { errand, error: "The demo starts no other programs.".into() }),
+                Command::Voice(op) => {
+                    let refuses = matches!(op, model::voice::VoiceOp::CallFriend(f) if people.is_away(f));
+                    voice.answer(op, start.elapsed(), refuses).into_iter().for_each(|e| sink(e));
                 }
+                // The real page, signed out.
+                // Public pages show what they hold today, read without an account.
+                Command::WebPage(req) => {
+                    let sink = sink.clone();
+                    tokio::spawn(async move { sink(Event::WebPage(client::web_pages::handle(client::market::Web::anonymous().into(), req).await)) });
+                }
+                Command::Hub(client::hub::Request::Marks { file_ids, .. }) => sink(Event::Hub(client::hub::Response::Marks { marks: crate::builtin::hub::demo::marks(&file_ids) })),
+                Command::Hub(req) => {
+                    let own = community.answer(&req, now());
+                    if !own.is_empty() {
+                        own.into_iter().for_each(|e| sink(e));
+                        continue;
+                    }
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        if let Some(answer) = client::hub::read_page(&client::market::Web::anonymous(), &req).await {
+                            sink(Event::Hub(answer));
+                        }
+                    });
+                }
+                Command::OpenWebPage(page) => {
+                    if web_window.open(&web, limits.guard.closed(), &page, &sink).is_err() {
+                        sink(Event::WebPageFailed(page.url));
+                    }
+                }
+                Command::OpenWebView { door, page } => web_views.open(&web, limits.guard.closed(), &door, &page, &sink),
+                Command::Screenshots(request) => sink(shots.answer(request)),
+                Command::Recordings(request) => {
+                    let sink = sink.clone();
+                    let now = now();
+                    tokio::task::spawn_blocking(move || sink(recordings::reply(request, now)));
+                }
+                Command::SetAppsPrivate { app_ids, private } => sink(Event::PrivateAppsChanging { app_ids, private }),
+                Command::SendChatPicture { id, .. } => {
+                    sink(Event::ChatUpload { id, state: client::ChatUpload::Failed("Attachments require a Steam connection.".into()) });
+                }
+                Command::ReportMessage { id, .. } => sink(Event::MessageReported { id, result: Ok(()) }),
+                Command::LoadTradeOfferUrl => sink(Event::TradeOfferUrl(Ok(format!("https://steamcommunity.com/tradeoffer/new/?partner={}&token=Demo0000", steam_id_to_account(me))))),
                 Command::SendGroupMessage { group_id, chat_id, text } => {
                     ordinal += 1;
+                    let text = chat::answer(&text, now());
                     let parsed = model::chat::parse_message(&text);
                     sink(Event::GroupMessage(GroupMessage {
                         group_id,
                         chat_id,
                         from: me,
                         text: parsed.text,
+                        raw: text,
                         time: now(),
                         ordinal,
                         invite: parsed.invite,
@@ -785,8 +938,46 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
                         server_msg: None,
                         reactions: Vec::new(),
                         mentioned_me: false,
+                        named_me: false,
                         media: parsed.media,
                     }));
+                }
+                Command::LoadFriendApps { steam_id } => sink(Event::FriendApps { steam_id, result: Ok(vec![440, 570, 620, 730, 1145360]) }),
+                Command::LoadFamily { .. } => sink(Event::Family { steam_id: me, result: Ok(demo_family(me)) }),
+                Command::RemoveFromFamily { steam_id, .. } if steam_id == me => {
+                    sink(Event::FamilyAction(Ok(model::FamilyActionDone::Left)));
+                    sink(Event::Family { steam_id: me, result: Ok(demo_family_invites(me)) });
+                }
+                Command::JoinFamily { .. } => sink(Event::FamilyAction(Ok(model::FamilyActionDone::Joined(model::FamilyOutcome::ConfirmByEmail)))),
+                Command::ConfirmJoinFamily { .. } => {
+                    sink(Event::FamilyAction(Ok(model::FamilyActionDone::Joined(model::FamilyOutcome::Done))));
+                    sink(Event::Family { steam_id: me, result: Ok(demo_family(me)) });
+                }
+                Command::LoadAccountSecurity => sink(Event::AccountSecurity(Ok(model::AccountSecurity {
+                    steam_guard: true,
+                    authenticator: true,
+                    authenticator_since: Some(1_700_000_000),
+                    password_changed: Some(1_720_000_000),
+                    ..Default::default()
+                }))),
+                Command::SetNotifyPrefs(prefs) => sink(Event::NotifyPrefs(Some(prefs))),
+                Command::LoadEmailOptOut => sink(Event::EmailOptOut(Ok(Default::default()))),
+                Command::SetEmailOptOut(out) => sink(Event::EmailOptOut(Ok(out))),
+                Command::LoadDevices => sink(Event::Devices(Ok(demo_devices(now())))),
+                Command::Install(req) if let Some(wait) = extras::agreement(&req, &agreed) => sink(wait),
+                Command::AcceptAgreement { id, .. } => agreed.push(id),
+                Command::LoadAgreement { url, language } => sink(Event::AgreementText { result: Ok(extras::agreement_text(&language)), url, language }),
+                Command::LoadCdKey { app_id, .. } => sink(Event::CdKey { app_id, result: Ok(extras::cd_key(app_id)) }),
+                Command::WatchBroadcast(Some(steam_id)) => sink(Event::Broadcast { steam_id, answer: client::broadcast::Answer::Wait(client::broadcast::Wait::Approval) }),
+                Command::LoadRemotePcs => sink(pcs.list()),
+                Command::AskRemotePc { pc, ask } => pcs.ask(pc, ask).into_iter().for_each(|e| sink(e)),
+                Command::SignOutDevice { id } => sink(Event::DeviceSignedOut { id, result: Ok(()) }),
+                Command::MarketPrices { app_id, .. } => sink(Event::MarketPricesDone { app_id, busy: false }),
+                Command::LoadMyListings => inventory(me, now()).into_iter().filter(|e| matches!(e, Event::MyListings(_))).for_each(|e| sink(e)),
+                Command::LoadPurchases { .. } => sink(Event::Purchases { more: false, result: Ok(demo_purchases()) }),
+                Command::LoadLicenses { .. } => {
+                    let license = |date: &str, name: &str, method: &str| model::License { date: date.into(), name: name.into(), method: method.into(), package_id: None };
+                    sink(Event::LicenseList(Ok(vec![license("12 Nov, 2025", "Hades", "Steam Store"), license("3 Mar, 2024", "Portal 2", "Gift/Guest Pass")])));
                 }
                 Command::LoadProfileEdit { .. } => sink(Event::ProfileEdit(Ok(demo_edit.clone()))),
                 Command::LoadProfile { steam_id } if steam_id == me => sink(Event::Profile(demo_profile.clone())),
@@ -834,8 +1025,9 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
                             .find(|i| i.id == id)
                             .map(|i| if large && !i.large.is_empty() { i.large.clone() } else { i.image.clone() })
                     };
+                    let film = |list: &[model::ProfileItemChoice]| list.iter().find(|i| i.id == id && !i.movie.is_empty()).map(|i| i.movie.clone());
                     match kind {
-                        0 => demo_profile.background = find_url(&demo_edit.backgrounds, true),
+                        0 => (demo_profile.background, demo_profile.background_video) = (find_url(&demo_edit.backgrounds, true), film(&demo_edit.backgrounds)),
                         1 => demo_profile.mini_background = find_url(&demo_edit.mini_backgrounds, true),
                         2 => demo_profile.avatar_frame = find_url(&demo_edit.frames, false),
                         3 => demo_profile.animated_avatar = find_url(&demo_edit.animated_avatars, false),
@@ -871,6 +1063,35 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
         }
     });
     client::Client::from_sender(tx)
+}
+
+/// Items of Portal 2's Workshop, for the page in its properties. One needs an
+/// item that the account doesn't have.
+fn portal_subscriptions(now: u64) -> Vec<client::workshop::Subscribed> {
+    let item = |id: u64, title: &str, tags: &[&str], needs: &[u64], app: u32, days: u64| client::workshop::Subscribed {
+        entry: client::hub::FileEntry {
+            id,
+            app_id: 620,
+            title: title.into(),
+            preview: Some(model::art::header(app)),
+            description: "Two chambers, one laser and a cube that does not want to be moved. For one player".into(),
+            size: (id % 7 + 1) * 11 << 20,
+            updated: now - days * 86_400,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        },
+        since: (now - (2000 - id) * 86_400) as u32,
+        needs: needs.to_vec(),
+        by_game: false,
+    };
+    vec![
+        item(1006, "The Long Way Down", &["Singleplayer"], &[1001, 1999], 400, 3),
+        item(1005, "Gel and Sunlight", &["Singleplayer", "Custom Visuals"], &[], 620, 12),
+        item(1004, "Two Doors, One Button", &["Cooperative"], &[1002], 413150, 40),
+        item(1003, "Aperture Offices at Night", &["Singleplayer", "Custom Textures"], &[1001], 1145360, 41),
+        item(1002, "Better Test Elements", &["Custom Elements"], &[], 292030, 90),
+        item(1001, "Old Aperture Textures", &["Custom Textures"], &[], 570, 200),
+    ]
 }
 
 #[cfg(test)]
@@ -956,7 +1177,8 @@ mod tests {
             client.send(client::Command::EquipProfileItem { kind: 0, id: 9101 });
             let item_events = recv_until(&mut rx, model::ProfileSave::Item).await;
             assert!(item_events.iter().any(|e| matches!(e, Event::ProfileEdit(Ok(pe)) if pe.equipped[0] == 9101)));
-            assert!(item_events.iter().any(|e| matches!(e, Event::Profile(p) if p.background.as_deref().is_some_and(|u| u.contains("413150")))));
+            // This one does not move, unlike the one before it.
+            assert!(item_events.iter().any(|e| matches!(e, Event::Profile(p) if p.background_video.is_none() && p.background.as_deref().is_some_and(|u| u.contains("413150")))));
 
             client.send(client::Command::SetBackgroundFullScreen { id: 9101, full: false });
             let bg_events = recv_until(&mut rx, model::ProfileSave::BackgroundFlags).await;

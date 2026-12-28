@@ -1,10 +1,14 @@
 //! Community: friends, 1:1 chat, and group chats.
 
-use super::chat_image_picker::{IMAGE_EXTENSIONS, ImagePicker};
+use super::chat_image_picker::ImagePicker;
+use super::chat_outgoing as outgoing;
+use super::friends_add::AddFriend;
 use super::group_chat::{self, ChatTarget, GroupUiState};
+use crate::steam::effects;
+use crate::steam::picker::{self, Completion, Picked};
 use ui::widgets::EditMenu;
 use i18n::t;
-use client::{ChatAttachment, ChatRecipient, Client, Command, Event, State};
+use client::{ChatRecipient, Client, Command, Event, State};
 use egui::{Align, Align2, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use model::{GroupChatId, PersonaState, SteamId, art};
@@ -21,7 +25,7 @@ pub struct Community {
     /// Friends page: which section, its search, the "add a friend" box.
     tab: FriendsTab,
     search: String,
-    add: String,
+    add: AddFriend,
     remove_confirm: Option<SteamId>,
     players_loaded: bool,
 }
@@ -60,6 +64,18 @@ impl Extension for Community {
                 self.tab = FriendsTab::Invites;
                 return;
             }
+            if arg == "friends" || arg == "add" {
+                self.selected = None;
+                self.tab = if arg == "add" { FriendsTab::Add } else { FriendsTab::Friends };
+                return;
+            }
+            // Somebody's link: whose it is shows first, and it is used by a click.
+            if let Some(link) = arg.strip_prefix("add:") {
+                self.selected = None;
+                self.tab = FriendsTab::Add;
+                self.add.look_at(link);
+                return;
+            }
             if arg == "players" {
                 self.selected = None;
                 self.tab = FriendsTab::Players;
@@ -80,13 +96,17 @@ impl Extension for Community {
         }
     }
 
-    fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+    fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        self.add.on_event(event);
+        if let Event::FriendRequestRefused = event {
+            ctx.toast(t!("The invitation was not sent. Try again."));
+        }
         match event {
             Event::GroupJoined(gid) => {
                 self.selected = Some(ChatTarget::Group(*gid));
                 self.group_ui.chat_id = None;
             }
-            Event::ChatGroupRemoved(gid) if self.selected == Some(ChatTarget::Group(*gid)) => {
+            Event::ChatGroupRemoved { group_id: gid, .. } if self.selected == Some(ChatTarget::Group(*gid)) => {
                 self.selected = None;
             }
             _ => {}
@@ -256,75 +276,100 @@ impl Sender for Client {
     }
 }
 
-pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool) {
-    let draft_id = ui.scope_id().with(("chat-attachment", recipient));
-    let picker_id = draft_id.with("image-picker");
+/// What can be attached to a chat.
+#[derive(Clone, Copy)]
+pub(crate) enum Attach {
+    Image,
+    LastScreenshot,
+    TradeOfferUrl,
+}
+
+/// The button with what else can go into a chat, and the picture that waits over
+/// `composer`, the box with the field `id` in it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool, id: egui::Id, input: &mut String, composer: Rect) {
     let button = w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0);
     let selection = egui::Popup::menu(&button).show(|ui| {
         if w::button(ui, t, Some(icons::IMAGE), t!("Upload an image"), w::Kind::Ghost, w::Size::Sm).clicked() {
             ui.close();
-            if in_overlay {
-                ui.data_mut(|d| d.insert_temp(picker_id, ImagePicker::new()));
-                return None;
-            }
-            return rfd::FileDialog::new()
-                .add_filter(t!("Images").to_string(), IMAGE_EXTENSIONS)
-                .pick_file()
-                .map(ChatAttachment::Image);
+            return Some(Attach::Image);
         }
         if w::button(ui, t, Some(icons::CAMERA), t!("Upload last screenshot"), w::Kind::Ghost, w::Size::Sm).clicked() {
             ui.close();
-            return Some(ChatAttachment::LastScreenshot);
+            return Some(Attach::LastScreenshot);
         }
         if w::button(ui, t, Some(icons::LINK), t!("Share your trade offer URL"), w::Kind::Ghost, w::Size::Sm).clicked() {
             ui.close();
-            return Some(ChatAttachment::TradeOfferUrl);
+            return Some(Attach::TradeOfferUrl);
         }
         None
     });
-    if let Some(attachment) = selection.and_then(|r| r.inner) {
-        ui.data_mut(|d| d.insert_temp(draft_id, attachment));
+    attach(ui, t, state, client, recipient, in_overlay, selection.and_then(|r| r.inner), id, input);
+    outgoing::show(ui, t, state, client, recipient, id, composer.left_top() - vec2(0.0, 8.0));
+}
+
+/// The button with the emoticon picker. Returns the command for a sticker or an
+/// effect that was chosen; an emoticon goes into the field.
+pub(super) fn emoticon_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, field: egui::Id, input: &mut String) -> Option<String> {
+    let button = w::icon_button(ui, t, icons::SMILEY, t!("Emoticon Picker"), false, 0);
+    let picked = picker::popup(&button, t, state, client, true)?;
+    if let Picked::Emoticon(name) = &picked {
+        picker::insert(ui.ctx(), field, input, &format!(":{name}:"), None);
     }
-    if let Some(picker) = ui.data_mut(|d| d.remove_temp::<ImagePicker>(picker_id)) {
-        if let Some(path) = picker.show(ui, t, picker_id) {
-            ui.data_mut(|d| d.insert_temp(draft_id, ChatAttachment::Image(path)));
-            ui.ctx().request_repaint();
+    picked.message()
+}
+
+/// Gets what was `picked`: a picture waits over the field, see [`outgoing`], and
+/// the address for trades goes into the field `id`. Call it on every frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool, picked: Option<Attach>, id: egui::Id, input: &mut String) {
+    let picker_id = ui.scope_id().with(("chat-attachment", recipient, "image-picker"));
+    // One wish for all chats, for a while: the address holds a secret, and must not
+    // go into a chat where nobody waits for it any more.
+    let wants_url = egui::Id::unique("chat-wants-trade-url");
+    let now = ui.input(|i| i.time);
+    let from = match picked {
+        Some(Attach::Image) if in_overlay => {
+            ui.data_mut(|d| d.insert_temp(picker_id, ImagePicker::new()));
+            None
         }
-        return;
-    }
-    let Some(attachment) = ui.data(|d| d.get_temp::<ChatAttachment>(draft_id)) else { return };
-    let description = match &attachment {
-        ChatAttachment::Image(path) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            t!("Send {name} to this chat?", name = name)
+        Some(Attach::Image) => outgoing::choose(),
+        Some(Attach::LastScreenshot) => Some(outgoing::From::LastScreenshot),
+        Some(Attach::TradeOfferUrl) => {
+            if state.trade_offer_url.is_none() {
+                client.send(Command::LoadTradeOfferUrl);
+            }
+            ui.data_mut(|d| d.insert_temp(wants_url, (id, now)));
+            None
         }
-        ChatAttachment::LastScreenshot => t!("Send your most recent local Steam or Aurora screenshot to this chat?").to_string(),
-        ChatAttachment::TradeOfferUrl => t!("Share your Steam trade offer URL with this chat?").to_string(),
+        None => None,
     };
-    let mut send = false;
-    let mut cancel = false;
-    let modal = w::modal(ui.ctx(), draft_id).show(ui.ctx(), |ui| {
-        ui.set_max_width(340.0);
-        ui.label(w::text_bold(t!("Send attachment"), 18.0, t.text));
-        ui.label(w::text(description, 13.0, t.text_dim));
-        ui.horizontal(|ui| {
-            send = w::button(ui, t, Some(icons::SEND), t!("Send"), w::Kind::Primary, w::Size::Sm).clicked();
-            cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
-        });
-    });
-    if send {
-        client.send(Command::SendChatAttachment { recipient, attachment });
+    if let Some(from) = from {
+        outgoing::offer(ui.ctx(), state, recipient, from);
     }
-    if send || cancel || modal.should_close() {
-        ui.data_mut(|d| d.remove::<ChatAttachment>(draft_id));
+    if let Some(url) = &state.trade_offer_url
+        && ui.data(|d| d.get_temp::<(egui::Id, f64)>(wants_url)).is_some_and(|(field, asked)| field == id && now - asked < 20.0)
+    {
+        ui.data_mut(|d| d.remove::<(egui::Id, f64)>(wants_url));
+        picker::insert(ui.ctx(), id, input, url, None);
+    }
+    if let Some(picker) = ui.data_mut(|d| d.remove_temp::<ImagePicker>(picker_id))
+        && let Some(path) = picker.show(ui, t, picker_id)
+    {
+        outgoing::offer(ui.ctx(), state, recipient, outgoing::From::File(path));
+        ui.ctx().request_repaint();
     }
 }
 
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
 pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
+    if ui::steam(t) && let Some(join) = crate::steam::chat::body(ui, t, state, client, friend, input, height, in_overlay) {
+        return join;
+    }
     let empty = Vec::new();
-    let msgs = state.chats.get(&friend).unwrap_or(&empty);
+    let loaded = state.chats.get(&friend);
+    let msgs = loaded.unwrap_or(&empty);
     let mut join = None;
     // The messages get exactly what the composer (measured last frame)
     // leaves, so the whole thing never needs more than `height`. Inside a
@@ -334,7 +379,7 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
     let gap = 8.0;
     let spacing = ui.spacing().item_spacing.y;
     let list = (height - composer - gap - spacing).floor().max(40.0);
-    egui::ScrollArea::vertical()
+    let place = egui::ScrollArea::vertical()
         .id_salt(("chat", friend))
         .max_height(list)
         .min_scrolled_height(list)
@@ -345,8 +390,13 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                 w::empty(ui, t, icons::CHAT, t!("No messages yet"), t!("Say hi!"));
             }
             let mut last: Option<(SteamId, u64)> = None;
-            // Nothing to show (e.g. markup we don't draw): skip it.
-            for m in msgs.iter().filter(|m| !m.text.is_empty() || !m.media.is_empty() || m.invite.is_some() || m.group_invite.is_some()) {
+            for m in msgs {
+                let parts = super::chat_render::kept_parts(ui.ctx(), &m.raw, &m.text);
+                // Nothing to show (e.g. markup we don't draw): skip it.
+                if parts.is_empty() && m.media.is_empty() && m.invite.is_none() && m.group_invite.is_none() {
+                    continue;
+                }
+                let id = ui.scope_id().with(("message", m.time, m.ordinal));
                 let new_group = last.is_none_or(|(from, time)| from != m.from || m.time.saturating_sub(time) > 300);
                 if new_group {
                     ui.add_space(10.0);
@@ -354,11 +404,11 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                     let name = if p.name.is_empty() { t!("You").to_string() } else { p.name };
                     let color = if m.from == state.steam_id { t.accent } else { t.text };
                     chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
-                        message(ui, t, state, client, m, &mut join);
+                        super::chat_render::with_ids(ui, id, |ui| message(ui, t, state, client, m, &parts, &mut join));
                     });
                 } else {
                     chat_message_continuation(ui, |ui| {
-                        message(ui, t, state, client, m, &mut join);
+                        super::chat_render::with_ids(ui, id, |ui| message(ui, t, state, client, m, &parts, &mut join));
                     });
                 }
                 last = Some((m.from, m.time));
@@ -368,7 +418,11 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                 ui.label(w::text(t!("{name} is typing…", name = state.persona(friend).name), 12.5, t.text_faint).italics());
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             }
-        });
+        })
+        .inner_rect;
+    outgoing::drop_hint(ui, t, place);
+    crate::steam::chat_report::show(ui.ctx(), t, state, client, Some(ChatRecipient::Friend(friend)));
+    effects::follow(ui, ui.scope_id().with(("chat-effects", friend)), place, loaded.is_some(), msgs.iter().map(|m| ((m.time, m.ordinal), &m.raw[..])));
     ui.add_space(gap);
     let r = egui::Frame::new()
         .fill(t.raised)
@@ -378,18 +432,27 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let before = input.len();
+                let field = ui.scope_id().with(("chat-field", friend));
+                outgoing::incoming(ui, state, ChatRecipient::Friend(friend), field, ui.clip_rect());
+                let names = Completion::keys(ui, state, client, field, input);
                 let r = ui.add(
                     egui::TextEdit::singleline(input)
+                        .id(field)
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
-                        .desired_width((ui.available_width() - 80.0).max(0.0)),
+                        .desired_width((ui.available_width() - 120.0).max(0.0)),
                 ).with_edit_menu();
                 if input.len() > before && before == 0 {
                     client.send(Command::Typing { to: friend });
                 }
                 let send = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                chat_attachment_menu(ui, t, client, ChatRecipient::Friend(friend), in_overlay);
+                let picked = emoticon_menu(ui, t, state, client, field, input);
+                let command = names.show(ui, t, field, input, r.rect.expand2(vec2(0.0, 8.0)));
+                for text in picked.into_iter().chain(command) {
+                    client.send(Command::SendMessage { to: friend, text });
+                }
+                chat_attachment_menu(ui, t, state, client, ChatRecipient::Friend(friend), in_overlay, field, input, r.rect);
                 let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
                 if (send || clicked) && !input.trim().is_empty() {
                     client.send(Command::SendMessage { to: friend, text: input.trim().to_string() });
@@ -439,26 +502,59 @@ pub(super) fn chat_message_continuation(ui: &mut Ui, body: impl FnOnce(&mut Ui))
         .show(ui, body);
 }
 
-/// One message: its text, media previews, plus any game invite or group chat invite card.
-fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &model::ChatMessage, join: &mut Option<Action>) {
-    if !m.text.is_empty() && !(m.invite.is_some() && m.text.contains("steam://run/")) {
-        let resp = super::chat_render::render_message_text(ui, t, &m.text, &m.media, t.text);
-        resp.context_menu(|ui| super::chat_render::context_menu_items(ui, t, &m.text, &m.media));
+/// The entry that reports a message of somebody else.
+pub(super) fn report_entry(ui: &mut Ui, state: &State, to: ChatRecipient, from: SteamId, message: (u32, u32)) {
+    if from != state.steam_id && ui.button(format!("{}  {}", icons::WARNING, t!("Report|steam"))).clicked() {
+        crate::steam::chat_report::ask(ui.ctx(), state.steam_id, to, from, message);
+        ui.close();
     }
-    super::chat_render::render_media(ui, t, &m.text, &m.media);
-    if m.text.is_empty() && !m.media.is_empty() {
-        let (_, filler) = ui.allocate_exact_size(vec2(1.0, 1.0), Sense::click());
-        filler.context_menu(|ui| super::chat_render::context_menu_items(ui, t, &m.text, &m.media));
+}
+
+/// One message: its text, media previews, reactions, plus any game invite or group chat invite card.
+fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &model::ChatMessage, parts: &[model::chat::Part], join: &mut Option<Action>) {
+    let react = |reaction: Option<(i32, String, bool)>| {
+        if let Some((reaction_type, reaction, add)) = reaction {
+            client.send(Command::UpdateFriendReaction { friend: m.friend, timestamp: m.time as u32, ordinal: m.ordinal, reaction_type, reaction, add });
+        }
+    };
+    let menu = |ui: &mut Ui| {
+        react(picker::reaction_entries(ui, t, state, client, &m.reactions));
+        let copied = super::chat_render::copied(parts, &m.text, &m.media, &state.persona(m.from).display_name());
+        super::chat_render::context_menu_items(ui, copied, &m.text, &m.media);
+        report_entry(ui, state, ChatRecipient::Friend(m.friend), m.from, (m.time as u32, m.ordinal));
+    };
+    let mut said = None;
+    if !(m.invite.is_some() && m.text.contains("steam://run/")) {
+        said = super::chat_render::render_said(ui, t, state, parts, m.from);
+    }
+    super::chat_render::render_media(ui, t, &m.media);
+    if said.is_none() && !m.media.is_empty() {
+        said = Some(ui.allocate_exact_size(vec2(1.0, 1.0), Sense::click()).1);
+    }
+    if let Some(said) = said {
+        said.context_menu(menu);
     }
     if let Some(inv) = &m.invite {
-        game_invite_card(ui, t, state, inv, m.from == state.steam_id, join);
+        game_invite_card(ui, t, state, inv, m.from, join);
     }
     if let Some(ginv) = &m.group_invite {
         group_chat::invite_card(ui, t, state, client, ginv, m.from == state.steam_id, join);
     }
+    react(picker::reactions(ui, t, state, client, &m.reactions, &picker::Whose::Friend(m.friend)));
 }
 
-pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &model::GameInvite, mine: bool, join: &mut Option<Action>) {
+/// What the button of an invitation does: connect to the friend's computer for
+/// Remote Play Together, or else start one's own copy of the game.
+pub(crate) fn accept_invite(inv: &model::GameInvite, from: model::SteamId) -> Action {
+    match inv.remote_play_path(from) {
+        Some(path) => Action::HandOver(client::Errand::RemotePlay(path)),
+        None => Action::JoinGame { app_id: inv.app_id, friend: from, connect: inv.connect.clone() },
+    }
+}
+
+pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &model::GameInvite, from: model::SteamId, join: &mut Option<Action>) {
+    let mine = from == state.steam_id;
+    let remote = inv.remoteplay.is_some();
     let name = state.app_name(inv.app_id).map(String::from).unwrap_or_else(|| t!("App {id}", id = inv.app_id).to_string());
     let width = ui.available_width().min(380.0);
     egui::Frame::new()
@@ -474,13 +570,18 @@ pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &mode
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let head = if mine { t!("YOU SENT A GAME INVITE") } else { t!("INVITED YOU TO PLAY") };
+                    let head = match (mine, remote) {
+                        (true, false) => t!("YOU SENT A GAME INVITE"),
+                        (true, true) => t!("YOU SENT A REMOTE PLAY TOGETHER INVITE"),
+                        (false, false) => t!("INVITED YOU TO PLAY"),
+                        (false, true) => t!("WANTS TO PLAY OVER REMOTE PLAY TOGETHER"),
+                    };
                     ui.label(w::text_bold(head, 10.5, t.text_faint));
                     ui.add(egui::Label::new(w::text_bold(&name, 14.0, t.text)).truncate());
                     if !mine {
-                        let label = if inv.connect.is_empty() { t!("Play") } else { t!("Join game") };
+                        let label = if remote { t!("Connect") } else if inv.connect.is_empty() { t!("Play") } else { t!("Join game") };
                         if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Primary, w::Size::Sm).clicked() {
-                            *join = Some(Action::JoinGame { app_id: inv.app_id, connect: inv.connect.clone() });
+                            *join = Some(accept_invite(inv, from));
                         }
                     }
                 });
@@ -528,8 +629,10 @@ fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Op
                 ui.add(egui::Label::new(w::text_medium(&p.name, 14.0, if off { t.text_faint } else { t.text })).truncate());
                 let status = if state.is_typing(p.steam_id) {
                     "typing…".to_string()
+                } else if let Some((m, invite)) = state.chats.get(&p.steam_id).and_then(|c| c.last()).and_then(|m| Some((m, m.invite.as_ref()?))).filter(|(m, _)| m.text.is_empty()) {
+                    crate::steam::game_invite::notice(state, invite, m.from, &p.display_name())
                 } else if let Some(m) = state.chats.get(&p.steam_id).and_then(|c| c.last()) {
-                    super::chat_render::toast_preview(&m.text, &m.media)
+                    super::chat_render::toast_preview(&m.raw, &m.text, &m.media, &state.persona(m.from).display_name())
                 } else {
                     crate::shell::status_text(state, p)
                 };
@@ -554,7 +657,8 @@ impl Community {
     fn overview(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let state = ctx.state;
         let count = |rel: model::Relationship| state.friends.values().filter(|r| **r == rel).count();
-        let (friends_n, invites_n) = (count(model::Relationship::Friend), count(model::Relationship::RequestRecipient));
+        let group_invites = state.clans.values().filter(|r| **r == client::community_actions::ClanRelationship::Invited).count();
+        let (friends_n, invites_n) = (count(model::Relationship::Friend), count(model::Relationship::RequestRecipient) + group_invites);
         let blocked_n = state.friends.values().filter(|r| matches!(r, model::Relationship::Blocked | model::Relationship::Ignored)).count();
         egui::Frame::new().inner_margin(Margin::same(28)).show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -619,7 +723,7 @@ impl Community {
                         FriendsTab::Friends => self.friends_grid(ui, t, ctx, friends_n),
                         FriendsTab::Groups => self.groups_grid(ui, t, ctx),
                         FriendsTab::Players => self.recent_players_view(ui, t, ctx),
-                        FriendsTab::Add => self.add_friend(ui, t, ctx),
+                        FriendsTab::Add => self.add.page(ui, t, ctx),
                         FriendsTab::Invites => self.invites(ui, t, ctx),
                         FriendsTab::Blocked => self.blocked(ui, t, ctx),
                     });
@@ -805,54 +909,43 @@ impl Community {
         }
     }
 
-    fn add_friend(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        ui.label(w::text_bold(t!("Add a friend"), 20.0, t.text));
-        ui.add_space(10.0);
-        let code = (ctx.state.steam_id & 0xFFFF_FFFF).to_string();
-        w::panel(t).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(620.0));
-            ui.label(w::caption_text(&t, t!("YOUR FRIEND CODE")));
-            ui.horizontal(|ui| {
-                ui.label(w::text_bold(&code, 24.0, t.text));
-                if w::button(ui, t, Some(icons::COPY), t!("Copy"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    ui.ctx().copy_text(code.clone());
-                    ctx.toast(t!("Friend code copied"));
-                }
-            });
-            ui.label(w::text(t!("Share it with a friend so they can add you."), 12.5, t.text_dim));
-        });
-        ui.add_space(12.0);
-        w::panel(t).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(620.0));
-            ui.label(w::caption_text(&t, t!("ADD BY FRIEND CODE OR PROFILE LINK")));
-            ui.add_space(4.0);
-            let target = parse_friend(&self.add);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.add).hint_text(t!("e.g. 836957442 or steamcommunity.com/profiles/…")).desired_width(380.0).margin(vec2(10.0, 8.0))).with_edit_menu();
-                ui.add_enabled_ui(target.is_some(), |ui| {
-                    if w::button(ui, t, Some(icons::USER_PLUS), t!("Send invite"), w::Kind::Primary, w::Size::Md).clicked() {
-                        if let Some(id) = target {
-                            ctx.send(client::Command::AddFriend { steam_id: id });
-                            ctx.toast(t!("Friend invite sent"));
-                            self.add.clear();
-                        }
-                    }
-                });
-            });
-            if !self.add.trim().is_empty() && target.is_none() {
-                ui.label(w::text(t!("Enter a friend code (numbers) or a link like steamcommunity.com/profiles/7656…"), 12.0, t.away));
-            }
-        });
-    }
-
     fn invites(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let pick = |rel: model::Relationship| -> Vec<model::Persona> { ctx.state.friends.iter().filter(|(_, r)| **r == rel).map(|(id, _)| ctx.state.persona(*id)).collect() };
         let received = pick(model::Relationship::RequestRecipient);
         let sent = pick(model::Relationship::RequestInitiator);
         ui.label(w::text_bold(t!("Invites"), 20.0, t.text));
         ui.add_space(10.0);
-        if received.is_empty() && sent.is_empty() {
+        let groups = super::hub::group::invitations(ctx.state);
+        if received.is_empty() && sent.is_empty() && groups.is_empty() {
             ui.label(w::text(t!("No pending invites."), 13.5, t.text_faint));
+        }
+        if !groups.is_empty() {
+            ui.label(w::text_bold(format!("{}  ·  {}", t!("Incoming Steam Group Invites").to_uppercase(), groups.len()), 11.5, t.text_faint));
+            ui.add_space(6.0);
+        }
+        for id in groups {
+            let group = ctx.state.persona(id);
+            let (waiting, lost) = super::hub::group::changing(ui.ctx(), ctx.state, id);
+            lost.into_iter().for_each(|why| ctx.toast(i18n::tr_dyn(why)));
+            egui::Frame::new().fill(t.surface).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(720.0));
+                ui.horizontal(|ui| {
+                    w::avatar(ui, t, &art::avatar(group.avatar_hash.as_deref()), 36.0, None);
+                    ui.label(w::text_semibold(super::hub::group::name_of(ctx.state, id), 14.0, t.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for (accept, icon, label, kind) in [(false, icons::X, t!("Ignore"), w::Kind::Ghost), (true, icons::CHECK, t!("Accept"), w::Kind::Primary)] {
+                            let clicked = ui.add_enabled_ui(!waiting, |ui| w::button(ui, t, Some(icon), label, kind, w::Size::Sm).clicked()).inner;
+                            if clicked && let Some(command) = super::hub::group::change_place(ctx.state, id, client::hub::Request::AnswerGroupInvite { group: id, accept }) {
+                                ctx.send(command);
+                            }
+                        }
+                        if w::button(ui, t, Some(icons::USERS_THREE), t!("Group page"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            ctx.navigate("group", Some(id.to_string()));
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
         }
         for (title, list, incoming) in [(t!("RECEIVED"), received, true), (t!("SENT"), sent, false)] {
             if list.is_empty() {
@@ -868,6 +961,11 @@ impl Community {
                         let name = if p.name.is_empty() { p.steam_id.to_string() } else { p.name.clone() };
                         ui.label(w::text_semibold(name, 14.0, t.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // The row of a group that was answered is gone, and this one may stand in its place.
+                            if incoming && let Some(left) = super::hub::group::settling(ctx.state) {
+                                ui.ctx().request_repaint_after(left);
+                                ui.disable();
+                            }
                             if incoming {
                                 if w::button(ui, t, Some(icons::X), t!("Ignore"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                     ctx.send(client::Command::RemoveFriend { steam_id: p.steam_id });
@@ -1014,18 +1112,6 @@ impl Community {
     }
 }
 
-/// A friend code (account id), SteamID64, or profile link -> SteamID64.
-fn parse_friend(input: &str) -> Option<SteamId> {
-    let s = input.trim().trim_end_matches('/');
-    let s = s.rsplit_once("/profiles/").map(|x| x.1).unwrap_or(s);
-    let n: u64 = s.trim_end_matches('/').parse().ok()?;
-    match n {
-        1..=0xFFFF_FFFF => Some(n + 76561197960265728),
-        76561197960265729..=76561202255233023 => Some(n),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1144,118 @@ mod tests {
         }
     }
 
+    /// What a chat of the default theme shows and sends.
+    struct Chat {
+        ctx: egui::Context,
+        state: State,
+        input: String,
+        time: f64,
+        sent: std::cell::RefCell<Vec<String>>,
+    }
+
+    struct Into<'a>(&'a std::cell::RefCell<Vec<String>>);
+    impl Sender for Into<'_> {
+        fn send(&self, cmd: Command) {
+            self.0.borrow_mut().push(format!("{cmd:?}"));
+        }
+    }
+
+    impl Chat {
+        fn new(messages: Vec<model::ChatMessage>) -> Self {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            ui::install_fonts(&ctx);
+            Theme::default().apply(&ctx);
+            let mut state = State { steam_id: 1, ..Default::default() };
+            state.personas.insert(2, model::Persona { steam_id: 2, name: "Wren".into(), ..Default::default() });
+            state.chats.insert(2, messages);
+            Self { ctx, state, input: String::new(), time: 0.0, sent: Default::default() }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+            self.time += 0.1;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 900.0))), time: Some(self.time), events, ..Default::default() };
+            let mut out = self.ctx.clone().run_ui(input, |ui| _ = chat_body(ui, &Theme::default(), &self.state, &Into(&self.sent), 2, &mut self.input, 880.0, false));
+            out.textures_delta.clear();
+            crate::steam::settings_window::texts(&out.shapes)
+        }
+
+        fn click(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+            let press = |pressed| vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }];
+            for events in [vec![egui::Event::PointerMoved(pos)], vec![], press(true), press(false), vec![], vec![]] {
+                self.frame(events);
+            }
+        }
+
+        fn place(&mut self, text: &str) -> egui::Rect {
+            let texts = self.frame(vec![]);
+            texts.iter().find(|t| t.0 == text).unwrap_or_else(|| panic!("no {text} in {texts:?}")).1
+        }
+    }
+
+    #[test]
+    fn the_address_for_trades_goes_only_where_somebody_waits_for_it() {
+        let ctx = egui::Context::default();
+        let sent = Default::default();
+        let mut state = State { steam_id: 1, ..Default::default() };
+        let mut drafts = [String::from("half a word"), String::new()];
+        let mut look = |state: &State, time: f64, chat: usize, mut picked: Option<Attach>| {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| attach(ui, &Theme::default(), state, &Into(&sent), ChatRecipient::Friend(chat as SteamId + 2), false, picked.take(), egui::Id::unique(("draft", chat)), &mut drafts[chat]));
+            out.textures_delta.clear();
+            drafts[chat].clone()
+        };
+        // Steam answers with an error the first time, and later in another chat.
+        look(&state, 1.0, 0, Some(Attach::TradeOfferUrl));
+        look(&state, 3.0, 1, Some(Attach::TradeOfferUrl));
+        state.trade_offer_url = Some("https://steam.example/secret".into());
+        assert_eq!(look(&state, 3.1, 0, None), "half a word");
+        assert_eq!(look(&state, 3.2, 1, None).trim(), "https://steam.example/secret");
+        // An answer that comes much later is for nobody.
+        state.trade_offer_url = None;
+        look(&state, 4.0, 0, Some(Attach::TradeOfferUrl));
+        state.trade_offer_url = Some("https://steam.example/secret".into());
+        assert_eq!(look(&state, 60.0, 0, None), "half a word");
+    }
+
+    #[test]
+    fn markup_that_is_not_drawn_leaves_no_name_behind() {
+        for (raw, named) in [("hello", true), (r#"[roomeffect type="snow"][/roomeffect]"#, true), (r#"[roomeffect type="later"][/roomeffect]"#, false), ("[tradeoffer id=5][/tradeoffer]", false)] {
+            let mut chat = Chat::new(vec![model::ChatMessage::new(2, 2, raw, (1_700_000_000, 0))]);
+            chat.frame(vec![]);
+            let texts = chat.frame(vec![]);
+            assert_eq!(texts.iter().any(|t| t.0 == "Wren"), named, "{raw}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_keeps_its_message_when_older_ones_come() {
+        // The first message of a block comes to stand under another one.
+        for word in ["word4", "word6"] {
+            let said = |n: u64| model::ChatMessage::new(2, 2, &format!("word{n}"), (1_700_000_000 + n, 0));
+            let mut chat = Chat::new((4..8).map(said).collect());
+            let owned = model::chat::Owned { name: "steamhappy".into(), ..Default::default() };
+            chat.state.emoticons = Some(model::chat::Emoticons { emoticons: vec![owned], ..Default::default() });
+            for _ in 0..3 {
+                chat.frame(vec![]);
+            }
+            let at = chat.place(word).center();
+            chat.click(at, egui::PointerButton::Secondary);
+            let react = chat.place("React").center();
+            chat.click(react, egui::PointerButton::Primary);
+            chat.place("EMOTICONS");
+            chat.state.apply(&client::Event::History { friend: 2, messages: (3..8).map(said).collect() });
+            for _ in 0..3 {
+                chat.frame(vec![]);
+            }
+            chat.sent.take();
+            let title = chat.place("EMOTICONS");
+            chat.click(egui::pos2(title.left() + 14.0, title.center().y + 17.0 + 18.0), egui::PointerButton::Primary);
+            let time = 1_700_000_000 + word[4..].parse::<u64>().unwrap();
+            assert_eq!(chat.sent.take(), [format!("UpdateFriendReaction {{ friend: 2, timestamp: {time}, ordinal: 0, reaction_type: 1, reaction: \":steamhappy:\", add: true }}")]);
+        }
+    }
+
     /// The chat inside a resizable window (like the overlay's) must keep the
     /// window's size; it used to grow a little every frame.
     #[test]
@@ -1066,7 +1264,7 @@ mod tests {
         let t = Theme::default();
         let mut state = State::default();
         let friend: SteamId = 76561197960287930;
-        state.chats.insert(friend, (0..30).map(|i| model::ChatMessage { friend, from: friend, text: format!("message {i}"), time: 1_700_000_000 + i * 600, invite: (i % 7 == 0).then(|| model::GameInvite { app_id: 477160, connect: "+connect_lobby 1".into() }), group_invite: None, media: Vec::new() }).collect());
+        state.chats.insert(friend, (0..30).map(|i| model::ChatMessage { invite: (i % 7 == 0).then(|| model::GameInvite { app_id: 477160, connect: "+connect_lobby 1".into(), ..Default::default() }), ..model::ChatMessage::new(friend, friend, &format!("message {i}"), (1_700_000_000 + i * 600, 0)) }).collect());
         let mut input = String::new();
         let mut heights = Vec::new();
         for frame in 0..40 {

@@ -1448,15 +1448,15 @@ async fn online(
                     });
                 }
                 Some(Command::PostComment { steam_id, text }) => st.with_web(sink, move |web, sink| async move {
-                    let result = match web {
-                        Ok(w) => crate::social::post_comment(&w, steam_id, &text).await,
-                        Err(e) => Err(e),
+                    let result = match &web {
+                        Ok(w) => crate::social::post_comment(w, steam_id, &text).await,
+                        Err(e) => Err(e.clone()),
                     };
                     let ok = result.is_ok();
                     sink(Event::CommentPosted { steam_id, result: result.map(|_| ()) });
                     if ok {
-                        let w = crate::market::Web::anonymous();
-                        sink(Event::Comments { steam_id, result: crate::social::comments(Some(&w), steam_id, 0).await });
+                        // Signed in: a profile for friends only shows nobody else its comments.
+                        sink(Event::Comments { steam_id, result: crate::social::comments(web.as_deref().ok(), steam_id, 0).await });
                     }
                 }),
                 Some(Command::DeleteComment { steam_id, comment_id }) => {
@@ -1465,24 +1465,18 @@ async fn online(
                     // Steam's comment service first (what its web pages use
                     // now), the old form endpoint if that fails.
                     let result = match crate::social::delete_comment_service(&conn, steam_id, comment_id).await {
-                        Ok(()) => {
-                            let anon = crate::market::Web::anonymous();
-                            let w: &crate::market::Web = match &web {
-                                Ok(w) => w,
-                                Err(_) => &anon,
-                            };
-                            crate::social::comments(Some(w), steam_id, 0).await
-                        }
+                        // It is gone, even if the others can't be read again.
+                        Ok(()) => Ok(crate::social::comments(web.as_deref().ok(), steam_id, 0).await),
                         Err(service) => {
                             tracing::warn!("Community.DeleteCommentFromThread: {service}");
                             match web {
-                                Ok(w) => crate::social::delete_comment(&w, steam_id, comment_id).await,
+                                Ok(w) => crate::social::delete_comment(&w, steam_id, comment_id).await.map(Ok),
                                 Err(e) => Err(e),
                             }
                         }
                     };
                     match result {
-                        Ok(page) => sink(Event::Comments { steam_id, result: Ok(page) }),
+                        Ok(result) => sink(Event::Comments { steam_id, result }),
                         Err(e) => sink(Event::Error(format!("Couldn't delete the comment: {e}"))),
                     }
                     });

@@ -691,7 +691,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     }
 
     bp.profile.request_social(&f.app.state, &f.app.client, id);
-    if bp.profile.showcase_requested.insert(id) {
+    if !f.app.state.inventories.contains_key(&(id, 753, 6)) && bp.profile.showcase_requested.insert(id) {
         f.app.client.send(Command::LoadInventory { steam_id: id, app_id: 753, context_id: 6, language: lang() });
     }
 
@@ -977,13 +977,16 @@ fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 }
 
 fn profile_showcase(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
-    let Some(inv) = f.app.state.inventories.get(&(id, 753, 6)).cloned() else {
-        return y;
-    };
-    if inv.items.is_empty() || inv.error.is_some() {
+    let s = f.s;
+    let size = 112.0 * s;
+    let gap = 14.0 * s;
+    let cols = (((width + gap) / (size + gap)).floor() as usize).clamp(3, 10);
+    let mut items: Vec<&model::InventoryItem> = f.app.state.inventories.get(&(id, 753, 6)).into_iter().flat_map(|inv| &inv.items).collect();
+    items.sort_by_key(|i| std::cmp::Reverse((i.kind.to_lowercase().contains("background") as u8, i.marketable as u8)));
+    let items: Vec<model::InventoryItem> = items.into_iter().take(cols).cloned().collect();
+    if items.is_empty() {
         return y;
     }
-    let s = f.s;
     if section_header_button(
         bp,
         ui,
@@ -997,12 +1000,7 @@ fn profile_showcase(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         bp.open(Page::Embedded("inventory".into(), Some(id.to_string())), f.now);
     }
 
-    let mut items: Vec<&model::InventoryItem> = inv.items.iter().collect();
-    items.sort_by_key(|i| std::cmp::Reverse((i.kind.to_lowercase().contains("background") as u8, i.marketable as u8)));
-    let size = 112.0 * s;
-    let gap = 14.0 * s;
-    let cols = (((width + gap) / (size + gap)).floor() as usize).clamp(3, 10);
-    for (i, item) in items.iter().take(cols).enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let r = Rect::from_min_size(pos2(left + i as f32 * (size + gap), y), vec2(size, size));
         let hit = bp.focus.item(ui, Id::unique(("bp-prof-showcase", id, i)), r, ui.clip_rect(), Place::Page);
         if r.intersects(ui.clip_rect()) {

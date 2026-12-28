@@ -237,11 +237,11 @@ impl Profile {
 
     /// A few items from the Steam inventory, like Steam's item showcase.
     fn showcase(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
-        if self.classic_inventory_requested.insert(id) {
+        if !ctx.state.inventories.contains_key(&(id, 753, 6)) && self.classic_inventory_requested.insert(id) {
             ctx.send(Command::LoadInventory { steam_id: id, app_id: 753, context_id: 6, language: i18n::language().steam_name().into() });
         }
         let Some(inv) = ctx.state.inventories.get(&(id, 753, 6)) else { return };
-        if inv.items.is_empty() || inv.error.is_some() {
+        if inv.items.is_empty() {
             return;
         }
         // Prefer backgrounds and emoticons, then anything colorful.

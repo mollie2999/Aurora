@@ -3159,7 +3159,7 @@ pub mod art {
     }
     /// Community item images (profile backgrounds, frames).
     pub fn community_item(path: &str) -> String {
-        format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/{path}")
+        format!("https://shared.fastly.steamstatic.com/community_assets/images/{path}")
     }
     /// Group chat icon from its SHA bytes.
     pub fn group_chat_avatar(sha: &[u8]) -> Option<String> {

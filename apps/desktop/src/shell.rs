@@ -516,16 +516,17 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
 /// Icon and plain-language text for a notification. Covers every type
 /// Steam defines (ESteamNotificationType).
 pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'static str, String) {
-    let who = || n.from.map(|id| state.persona(id).name).filter(|s| !s.is_empty()).unwrap_or_else(|| t!("Someone").to_string());
+    let name = n.from.map(|id| state.persona(id).name).filter(|s| !s.is_empty());
+    let who = || name.clone().unwrap_or_else(|| t!("Someone").to_string());
     let game_of = |id: Option<model::AppId>| id.filter(|a| *a != 0 && *a != 753).and_then(|a| state.app_name(a).map(String::from)).or_else(|| n.text.clone());
     let game = |id: Option<model::AppId>| game_of(id).unwrap_or_else(|| t!("a game").to_string());
     let s = |x: &str| x.to_string();
     let (icon, text) = match n.kind {
         1 => (icons::BELL, t!("Test notification").to_string()),
         2 => match game_of(n.app_id) {
-            Some(g) if n.from.is_some() => (icons::GIFT, t!("{name} sent you {game} as a gift", name = who(), game = g)),
+            Some(g) if name.is_some() => (icons::GIFT, t!("{name} sent you {game} as a gift", name = who(), game = g)),
             Some(g) => (icons::GIFT, t!("You received {game} as a gift", game = g)),
-            None if n.from.is_some() => (icons::GIFT, t!("{name} sent you a gift", name = who())),
+            None if name.is_some() => (icons::GIFT, t!("{name} sent you a gift", name = who())),
             None => (icons::GIFT, s(t!("You received a gift"))),
         },
         3 if n.from == Some(state.steam_id) || n.from.is_none() => (icons::CHAT, s(t!("New comment on your profile"))),
@@ -1645,6 +1646,16 @@ mod tests {
             }
             other => panic!("expected Navigate({expected_page:?}, {expected_arg:?}), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_gift_names_its_sender_only_once_the_name_is_known() {
+        let friend = 76561197960265828;
+        let mut state = test_state(76561197960265729);
+        let gift = model::Notification { kind: 2, from: Some(friend), text: Some("Portal".into()), ..Default::default() };
+        assert_eq!(notification_text(&state, &gift).1, "You received Portal as a gift");
+        state.personas.insert(friend, model::Persona { steam_id: friend, name: "Alyx".into(), ..Default::default() });
+        assert_eq!(notification_text(&state, &gift).1, "Alyx sent you Portal as a gift");
     }
 
     #[test]

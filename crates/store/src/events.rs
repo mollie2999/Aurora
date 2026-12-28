@@ -208,7 +208,8 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
         let name: String = lower.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '*').collect();
         rest = after;
         match name.as_str() {
-            "b" | "u" => {
+            // A heading is bold already.
+            "b" | "u" if !heading => {
                 push(&mut runs, &mut buf, bold > 0);
                 bold = (bold + if closing { -1 } else { 1 }).max(0);
             }
@@ -365,6 +366,12 @@ fn num_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_words_stay_in_their_heading() {
+        let blocks = super::parse_bbcode("[h2][b]Thank you[/b] for voting[/h2][p]Text[/p]");
+        assert_eq!(blocks, [super::Block::Heading("Thank you for voting".into()), super::Block::Paragraph(vec![("Text".into(), false)])]);
+    }
 
     #[test]
     fn parses_steam_bbcode() {

@@ -2039,11 +2039,15 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
                 });
             }
             Block::Image(url) => {
-                ui.add_space(6.0);
                 let max_w = width.min(860.0);
                 let sized = crate::sized_images::inline_url(url, max_w, 1200.0, ui.ctx().pixels_per_point());
-                ui.add(egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small()));
-                ui.add_space(6.0);
+                let image = egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small());
+                // One that can't be shown (Steam also has AVIF) leaves no trace.
+                if image.load_for_size(ui.ctx(), ui.available_size()).is_ok() {
+                    ui.add_space(6.0);
+                    ui.add(image);
+                    ui.add_space(6.0);
+                }
             }
             Block::Video(id) => {
                 let Some(id) = crate::links::valid_youtube_id(id) else { continue };

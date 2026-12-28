@@ -412,7 +412,7 @@ fn dedup(items: &mut Vec<Item>) {
 }
 
 fn discount(initial: u64, final_: u64) -> u8 {
-    if initial == 0 || final_ >= initial { 0 } else { (100 - final_ * 100 / initial) as u8 }
+    if initial == 0 || final_ >= initial { 0 } else { (100 - (final_ * 100 + initial / 2) / initial) as u8 }
 }
 
 /// Store page URL, used for checkout in the browser.
@@ -624,6 +624,8 @@ mod tests {
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
         assert_eq!(super::discount(0, 0), 0);
+        // $17.99 instead of $29.99 is 40.01 % less: Steam writes -40%.
+        assert_eq!(super::discount(2999, 1799), 40);
     }
 
     #[test]

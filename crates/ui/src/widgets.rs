@@ -175,14 +175,16 @@ fn step(px: f32) -> Option<u32> {
 
 /// `url` with the size it's drawn at (`px`, in pixels), so the picture is
 /// decoded at that size instead of in full: `<url>#sir-fit=<cover|contain>,<w>x<h>`.
-/// Animations, unknown formats and very large draws keep the plain URL.
+/// Animations, unknown formats and very large draws keep the plain URL. A
+/// picture of this computer (`file://`) goes the same way: its loader only
+/// opens files that Aurora itself found.
 pub fn sized_url(url: &str, px: Vec2, cover: bool) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url).as_bytes();
     let still = [b".jpg".as_slice(), b".jpeg", b".png", b".webp"].iter().any(|extension| {
         path.len() >= extension.len() && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension)
     });
     match (still, step(px.x), step(px.y)) {
-        (true, Some(w), Some(h)) if url.starts_with("http") && !url.contains('#') => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
+        (true, Some(w), Some(h)) if (url.starts_with("http") || url.starts_with("file://")) && !url.contains('#') => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
         _ => url.to_string(),
     }
 }

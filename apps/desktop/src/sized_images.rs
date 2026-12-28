@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 const UNCLAIMED_FOR: Duration = Duration::from_secs(10);
 const MAX_IMAGE_DIM: u32 = 32768;
 const MAX_IMAGE_ALLOC: u64 = 64 << 20;
+/// For a picture of this computer: a background of 7680x4320 takes 100 MB.
+const MAX_LOCAL_ALLOC: u64 = 256 << 20;
 const MAX_QUEUED_JOBS: usize = 32;
 
-fn image_limits() -> image::Limits {
+fn image_limits(max_alloc: u64) -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    limits.max_alloc = Some(max_alloc);
     limits
 }
 
@@ -58,6 +60,7 @@ struct Job {
     bytes: egui::load::Bytes,
     cover: bool,
     blur: Blur,
+    max_alloc: u64,
     w: u32,
     h: u32,
     ctx: egui::Context,
@@ -103,7 +106,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
         if !matches!(entries.lock().unwrap().get(&job.uri), Some(Entry::Pending)) {
             continue;
         }
-        let result = decode_with(&job.bytes, job.cover, job.w, job.h, &mut resizer).map(|mut image| {
+        let result = decode_with(&job.bytes, job.cover, job.w, job.h, job.max_alloc, &mut resizer).map(|mut image| {
             match job.blur {
                 Blur::None => {}
                 Blur::Bottom => blur_bottom(&mut image),
@@ -128,7 +131,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
 #[cfg(test)]
 fn decode(bytes: &[u8], cover: bool, w: u32, h: u32) -> Result<ColorImage, String> {
     let mut resizer = fast_image_resize::Resizer::new();
-    decode_with(bytes, cover, w, h, &mut resizer)
+    decode_with(bytes, cover, w, h, MAX_IMAGE_ALLOC, &mut resizer)
 }
 
 fn decode_with(
@@ -136,6 +139,7 @@ fn decode_with(
     cover: bool,
     w: u32,
     h: u32,
+    max_alloc: u64,
     resizer: &mut fast_image_resize::Resizer,
 ) -> Result<ColorImage, String> {
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, images::{Image, ImageRef}};
@@ -148,7 +152,7 @@ fn decode_with(
     {
         return Err(ui::widgets::USE_ORIGINAL_IMAGE.into());
     }
-    reader.limits(image_limits());
+    reader.limits(image_limits(max_alloc));
     let img = reader.decode().map_err(|e| e.to_string())?;
     let (iw, ih) = (img.width().max(1), img.height().max(1));
     let (sx, sy) = (w as f32 / iw as f32, h as f32 / ih as f32);
@@ -229,12 +233,18 @@ impl ImageLoader for SizedLoader {
             Some(Entry::Failed(e)) => return Err(LoadError::Loading(e.clone())),
             None => {}
         }
+        // A file is read from disk each time it is asked for, so only once there is room in the queue.
+        if url.starts_with("file://") && self.entries.lock().unwrap().values().filter(|e| matches!(e, Entry::Pending)).count() >= MAX_QUEUED_JOBS {
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return Ok(ImagePoll::Pending { size: None });
+        }
         match ctx.try_load_bytes(url) {
             Ok(BytesPoll::Ready { bytes, .. }) => {
                 let is_anim_webp = bytes.starts_with(b"GIF8") || bytes.windows(4).take(1024).any(|w| w == b"acTL") || bytes.get(8..12) == Some(b"WEBP")
                     && image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes[..]))
                         .is_ok_and(|d| d.has_animation());
-                let job = Job { uri: uri.to_string(), bytes: bytes.clone(), cover, blur, w, h, ctx: ctx.clone() };
+                let max_alloc = if url.starts_with("file://") { MAX_LOCAL_ALLOC } else { MAX_IMAGE_ALLOC };
+                let job = Job { uri: uri.to_string(), bytes: bytes.clone(), cover, blur, max_alloc, w, h, ctx: ctx.clone() };
                 self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending);
                 match self.jobs.lock().unwrap().try_send(job) {
                     Ok(()) => {
@@ -383,6 +393,20 @@ mod tests {
         // 5000x5000 RGB = 75 MB (> 64 MiB max_alloc) within the dimension limit.
         let bomb = png(5000, 5000);
         assert!(decode(&bomb, false, 1600, 1200).is_err(), "expected > 64 MiB allocation to be rejected");
+        // The player's own large background is no attack.
+        assert!(decode_with(&bomb, false, 1600, 1200, MAX_LOCAL_ALLOC, &mut fast_image_resize::Resizer::new()).is_ok());
+    }
+
+    #[test]
+    fn a_file_is_not_read_while_the_queue_is_full() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_JOBS);
+        let loader = SizedLoader { entries: Default::default(), jobs: Mutex::new(tx), swept: Mutex::new(Instant::now()) };
+        let load = |url: &str| loader.load(&egui::Context::default(), &ui::widgets::sized_url(url, egui::vec2(190.0, 285.0), true), SizeHint::default());
+        // Nothing gives bytes here, so asking for them is an error.
+        assert!(load("file:///a.png").is_err());
+        loader.entries.lock().unwrap().extend((0..MAX_QUEUED_JOBS).map(|i| (i.to_string(), Entry::Pending)));
+        assert!(matches!(load("file:///a.png"), Ok(ImagePoll::Pending { .. })));
+        assert!(load("https://cdn.example/a.png").is_err(), "the picture cache keeps the bytes of these");
     }
 
     #[test]
@@ -399,8 +423,8 @@ mod tests {
         let zero = inline_url("https://cdn.example/shot.jpg", 0.0, 700.0, 1.0);
         assert_eq!(ui::widgets::parse_sized(&zero), Some(("https://cdn.example/shot.jpg", false, 64, 768)));
 
-        // Animations and non-HTTP URIs remain untouched.
+        // Animations and what comes with the program remain untouched.
         assert_eq!(inline_url("https://cdn.example/anim.gif", 900.0, 700.0, 1.0), "https://cdn.example/anim.gif");
-        assert_eq!(inline_url("file:///tmp/x.png", 900.0, 700.0, 1.0), "file:///tmp/x.png");
+        assert_eq!(inline_url("bytes://x.png", 900.0, 700.0, 1.0), "bytes://x.png");
     }
 }

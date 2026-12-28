@@ -601,8 +601,23 @@ mod tests {
             model::art::remember(3891560, p);
         }
         assert!(model::art::header(3891560).ends_with("/store_item_assets/steam/apps/3891560/3833/header.jpg"));
+        assert!(model::art::capsule(3891560).ends_with("/3891560/ac2f/library_600x900.jpg"));
         // Old-style apps keep the classic address.
         assert!(model::art::logo(3891560).ends_with("/steam/apps/3891560/logo.png"));
+        assert!(model::art::capsule(3891561).ends_with("/steam/apps/3891561/library_600x900.jpg"));
+    }
+
+    #[test]
+    fn finds_the_newest_name_of_a_cover() {
+        let text = r#""appinfo" { "common" { "name" "New" "type" "Game"
+            "library_assets_full" { "library_capsule" { "image" { "english" "5d0e/library_capsule.jpg" } } } } }"#;
+        let app = super::parse_app(3891562, text).unwrap();
+        assert_eq!(app.art, ["5d0e/library_capsule.jpg"]);
+        model::art::remember(3891562, &app.art[0]);
+        assert!(model::art::capsule(3891562).ends_with("/store_item_assets/steam/apps/3891562/5d0e/library_capsule.jpg"));
+        // The usual name wins when app info has both.
+        model::art::remember(3891562, "77aa/library_600x900.jpg");
+        assert!(model::art::capsule(3891562).ends_with("/3891562/77aa/library_600x900.jpg"));
     }
 
     #[test]

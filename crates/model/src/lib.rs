@@ -3130,10 +3130,13 @@ pub mod art {
         }
     }
 
+    fn known(id: AppId, file: &str) -> Option<String> {
+        PATHS.read().ok()?.as_ref()?.get(&(id, file.to_string())).cloned()
+    }
+
     /// The newer address when app info gave one, else the classic one.
     fn url(id: AppId, file: &str) -> String {
-        let known = PATHS.read().ok().and_then(|m| m.as_ref()?.get(&(id, file.to_string())).cloned());
-        match known {
+        match known(id, file) {
             Some(path) => format!("{ASSETS}/{id}/{path}"),
             None => format!("{CDN}/{id}/{file}"),
         }
@@ -3143,7 +3146,9 @@ pub mod art {
         url(id, "header.jpg")
     }
     pub fn capsule(id: AppId) -> String {
-        url(id, "library_600x900.jpg")
+        // The covers of the newest games have another name.
+        let newest = known(id, "library_600x900.jpg").is_none() && known(id, "library_capsule.jpg").is_some();
+        url(id, if newest { "library_capsule.jpg" } else { "library_600x900.jpg" })
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")

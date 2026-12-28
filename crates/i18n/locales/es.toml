@@ -2026,6 +2026,7 @@
 "{name} moved to {path}" = "{name} movido a {path}"
 "{name} backed up to {path}" = "Copia de seguridad de {name} guardada en {path}"
 "{name} restored to {path}" = "{name} restaurado en {path}"
+"Links that point outside the game were left out ({n}): {links}" = "Enlaces omitidos porque llevan fuera del juego ({n}): {links}"
 "Moving… {pct}%" = "Moviendo… {pct}%"
 "Backing up… {pct}%" = "Copiando… {pct}%"
 "Aurora Steam Input and non-Xbox controller bridging are disabled for this game." = "Steam Input de Aurora y el puente de mandos que no son Xbox están desactivados para este juego."

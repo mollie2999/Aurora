@@ -2135,6 +2135,7 @@
 "{name} moved to {path}" = "{name} перемещена в {path}"
 "{name} backed up to {path}" = "Резервная копия {name} сохранена в {path}"
 "{name} restored to {path}" = "{name} восстановлена в {path}"
+"Links that point outside the game were left out ({n}): {links}" = "Пропущены ссылки, которые ведут за пределы игры ({n}): {links}"
 "Moving… {pct}%" = "Перемещение… {pct}%"
 "Backing up… {pct}%" = "Копирование… {pct}%"
 "Aurora Steam Input and non-Xbox controller bridging are disabled for this game." = "Steam Input в Aurora и трансляция контроллеров кроме Xbox отключены для этой игры."

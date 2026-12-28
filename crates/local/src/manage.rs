@@ -348,6 +348,18 @@ pub struct BackupManifest {
     pub workshop_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workshop_files: Vec<BackupFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<BackupLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workshop_links: Vec<BackupLink>,
+}
+
+/// A link recorded in [`BackupManifest`]. It is only written down there, so
+/// that a backup also fits on a drive that can't hold links.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupLink {
+    pub path: String,
+    pub target: String,
 }
 
 /// Single file entry recorded in [`BackupManifest`].
@@ -405,6 +417,8 @@ pub struct RestoreReport {
     pub install_dir: PathBuf,
     pub bytes_restored: u64,
     pub files_restored: usize,
+    /// Links that point outside the game. They are not made again.
+    pub links_left_out: Vec<String>,
     pub verified_aurora: bool,
 }
 
@@ -577,13 +591,25 @@ fn create_dirs_inside(root: &Path, canon_root: &Path, rel: &Path) -> Result<Path
 struct WalkedTree {
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, u64, bool)>,
+    /// Where each link is and what it points at.
+    links: Vec<(PathBuf, PathBuf)>,
     total_bytes: u64,
 }
 
 fn walk_dir_no_symlinks(root: &Path) -> Result<WalkedTree, String> {
+    let tree = walk_dir(root)?;
+    match tree.links.first() {
+        Some((rel, _)) => Err(format!("refusing symlink at {}", root.join(rel).display())),
+        None => Ok(tree),
+    }
+}
+
+/// Everything in a folder. Links are listed and never followed.
+fn walk_dir(root: &Path) -> Result<WalkedTree, String> {
     let canon_root = ensure_real_dir(root, "directory")?;
     let mut dirs = Vec::new();
     let mut files = Vec::new();
+    let mut links = Vec::new();
     let mut total_bytes = 0u64;
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
 
@@ -606,7 +632,9 @@ fn walk_dir_no_symlinks(root: &Path) -> Result<WalkedTree, String> {
             let rel_path = if rel_dir.as_os_str().is_empty() { PathBuf::from(name_str) } else { rel_dir.join(name_str) };
             let meta = fs::symlink_metadata(&abs_path).map_err(|e| format!("could not inspect {}: {e}", abs_path.display()))?;
             if crate::is_symlink_or_reparse(&meta) {
-                return Err(format!("refusing symlink at {}", abs_path.display()));
+                let target = fs::read_link(&abs_path).map_err(|e| format!("could not read the link {}: {e}", abs_path.display()))?;
+                links.push((rel_path, target));
+                continue;
             }
             let canon_entry = abs_path.canonicalize().map_err(|e| format!("could not resolve {}: {e}", abs_path.display()))?;
             if canon_entry == canon_root || !canon_entry.starts_with(&canon_root) {
@@ -634,7 +662,94 @@ fn walk_dir_no_symlinks(root: &Path) -> Result<WalkedTree, String> {
 
     dirs.sort();
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(WalkedTree { dirs, files, total_bytes })
+    links.sort();
+    Ok(WalkedTree { dirs, files, links, total_bytes })
+}
+
+/// Does the link at `rel` in the folder `root` point into that folder?
+fn link_inside(root: &Path, rel: &Path, target: &Path) -> bool {
+    let inner = if target.is_absolute() {
+        let Ok(inner) = target.strip_prefix(root) else { return false };
+        inner.to_path_buf()
+    } else {
+        rel.parent().unwrap_or(Path::new("")).join(target)
+    };
+    let mut depth = 0usize;
+    for part in inner.components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Stops the move of these folders for a link that would break: one that goes
+/// into them by a full path, or a relative one that leaves its own folder. The
+/// others are right as they are in the new place too.
+fn check_links(folders: &[(&Path, &WalkedTree)]) -> Result<(), String> {
+    let real: Vec<PathBuf> = folders.iter().filter_map(|(dir, _)| dir.canonicalize().ok()).collect();
+    for (dir, tree) in folders {
+        for (rel, target) in &tree.links {
+            let breaks = if target.is_absolute() {
+                // The link may know the folder by another path.
+                let end = target.canonicalize().unwrap_or_else(|_| target.clone());
+                folders.iter().any(|(dir, _)| link_inside(dir, rel, target)) || real.iter().any(|dir| end.starts_with(dir))
+            } else {
+                !link_inside(dir, rel, target)
+            };
+            if breaks {
+                return Err(format!("{} is a link that would break in another folder. Nothing was moved.", dir.join(rel).display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes the links out of `links` that may leave the folder they are in, and
+/// returns where they were.
+fn drop_outside_links(links: &mut Vec<(PathBuf, PathBuf)>) -> Vec<String> {
+    let mut dropped = Vec::new();
+    links.retain(|(rel, target)| {
+        // A ".." behind a name can lead out by way of another link.
+        let mut way = target.components().skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir));
+        let stays = !target.is_absolute() && link_inside(Path::new(""), rel, target) && !way.any(|c| c == Component::ParentDir);
+        if !stays {
+            dropped.push(rel.display().to_string());
+        }
+        stays
+    });
+    dropped
+}
+
+/// Make a link that points at `target`, whether or not that exists.
+fn make_link(target: &Path, at: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(windows)]
+    {
+        let full = at.parent().unwrap_or(Path::new("")).join(target);
+        if full.is_dir() { std::os::windows::fs::symlink_dir(target, at) } else { std::os::windows::fs::symlink_file(target, at) }
+    }
+}
+
+/// Make these links in `root`. Before its files: a drive that can't hold links
+/// says so at once, and no file can be written through one of them.
+fn make_links(root: &Path, canon_root: &Path, links: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    for (rel, target) in links {
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dirs_inside(root, canon_root, parent)?;
+        }
+        let at = resolve_inside_no_symlinks(root, canon_root, rel)?;
+        make_link(target, &at).map_err(|e| format!("Could not make the link {}: {e}. Drives with exFAT or FAT can't hold links.", rel.display()))?;
+    }
+    Ok(())
 }
 
 const IO_BUF_BYTES: usize = 256 * 1024;
@@ -706,6 +821,10 @@ fn copy_file_verified_with_buf(
         progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     dst_file.flush().map_err(|e| format!("could not flush {}: {e}", dst.display()))?;
+    // Steam Cloud tells the newer save by its time.
+    if let Ok(modified) = src_meta.modified() {
+        let _ = dst_file.set_modified(modified);
+    }
     drop(dst_file);
 
     #[cfg(unix)]
@@ -910,7 +1029,7 @@ fn validate_game_source(game: &InstalledGame) -> Result<ValidatedSource, String>
     if !dir_matches {
         return Err(format!("manifest installdir {acf_dir:?} does not match {}", game.install_dir.display()));
     }
-    let game_tree = walk_dir_no_symlinks(&game.install_dir)?;
+    let game_tree = walk_dir(&game.install_dir)?;
 
     let src_ws = src_steamapps.join("workshop");
     let mut ws_acf = None;
@@ -939,7 +1058,7 @@ fn validate_game_source(game: &InstalledGame) -> Result<ValidatedSource, String>
                     let app_ws = content_root.join(game.app_id.to_string());
                     match fs::symlink_metadata(&app_ws) {
                         Ok(_) => {
-                            let tree = walk_dir_no_symlinks(&app_ws)?;
+                            let tree = walk_dir(&app_ws)?;
                             ws_content = Some((app_ws, tree));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -982,6 +1101,7 @@ fn copy_walked_tree(
         }
         create_dirs_inside(dst_root, &canon_dst, rel_dir)?;
     }
+    make_links(dst_root, &canon_dst, &tree.links)?;
     let mut io_buf = vec![0u8; IO_BUF_BYTES];
     for (rel_file, size, exec) in &tree.files {
         let src_file = src_root.join(rel_file);
@@ -1140,6 +1260,9 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     if canon_dst_lib.starts_with(&src.canon_dir) || src.canon_dir.starts_with(&canon_dst_lib) {
         return Err("Destination library overlaps with the game folder.".into());
     }
+    let mut folders = vec![(game.install_dir.as_path(), &src.game_tree)];
+    folders.extend(src.ws_content.iter().map(|(dir, tree)| (dir.as_path(), tree)));
+    check_links(&folders)?;
 
     let targets = prepare_dst_targets(
         dst_library,
@@ -1291,6 +1414,17 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     })
 }
 
+fn backup_links(tree: &WalkedTree) -> Result<Vec<BackupLink>, String> {
+    let slashes = |text: &str| if cfg!(windows) { text.replace('\\', "/") } else { text.to_owned() };
+    tree.links
+        .iter()
+        .map(|(rel, target)| {
+            let target = target.to_str().ok_or_else(|| format!("non-UTF8 link target at {}", rel.display()))?;
+            Ok(BackupLink { path: slashes(&rel.to_string_lossy()), target: slashes(target) })
+        })
+        .collect()
+}
+
 /// Back up an installed game (`appmanifest_<id>.acf`, `common/<installdir>`, and `aurora-backup.json`)
 /// into `backup_dir`.
 pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress) -> Result<BackupReport, String> {
@@ -1398,6 +1532,8 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
         let mut appworkshop_sha256 = None;
         let mut workshop_dirs = Vec::new();
         let mut workshop_files = Vec::new();
+        let links = backup_links(&src.game_tree)?;
+        let mut workshop_links = Vec::new();
         if has_ws {
             let (stage_ws, canon_stage_ws) = ensure_real_subdir(&stage_root, &canon_stage, "workshop", "staging workshop")?;
             if let Some((_, ws_acf_bytes)) = &src.ws_acf {
@@ -1408,6 +1544,7 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
                 appworkshop_sha256 = Some(sha);
             }
             if let Some((src_ws_dir, ws_tree)) = &src.ws_content {
+                workshop_links = backup_links(ws_tree)?;
                 let (stage_ws_content, canon_ws_content) = ensure_real_subdir(&stage_ws, &canon_stage_ws, "content", "staging workshop content")?;
                 let (stage_ws_app, canon_ws_app) = ensure_real_subdir(&stage_ws_content, &canon_ws_content, &game.app_id.to_string(), "staging workshop app")?;
                 for rel_dir in &ws_tree.dirs {
@@ -1437,23 +1574,24 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
         progress.done_bytes.fetch_add(src.manifest_bytes.len() as u64, Ordering::Relaxed);
 
         let mut seen_files = HashSet::with_capacity(files.len());
-        for f in &files {
-            let rel = validate_rel_path(&f.path)?;
+        for path in files.iter().map(|f| &f.path).chain(links.iter().map(|l| &l.path)) {
+            let rel = validate_rel_path(path)?;
             if !seen_files.insert(dedup_rel_key(&rel)) {
-                return Err(format!("cannot create cross-platform backup: case-colliding file path {:?}", f.path));
+                return Err(format!("cannot create cross-platform backup: case-colliding file path {path:?}"));
             }
         }
         let mut seen_ws = HashSet::with_capacity(workshop_files.len());
-        for f in &workshop_files {
-            let rel = validate_rel_path(&f.path)?;
+        for path in workshop_files.iter().map(|f| &f.path).chain(workshop_links.iter().map(|l| &l.path)) {
+            let rel = validate_rel_path(path)?;
             if !seen_ws.insert(dedup_rel_key(&rel)) {
-                return Err(format!("cannot create cross-platform backup: case-colliding workshop path {:?}", f.path));
+                return Err(format!("cannot create cross-platform backup: case-colliding workshop path {path:?}"));
             }
         }
 
         let created_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let manifest = BackupManifest {
-            version: 1,
+            // An Aurora that would leave the links out without a word refuses version 2.
+            version: if links.is_empty() && workshop_links.is_empty() { 1 } else { 2 },
             app_id: game.app_id,
             name: src.game_name.clone(),
             install_dir: src.folder_name.clone(),
@@ -1468,6 +1606,8 @@ pub fn backup_game(game: &InstalledGame, backup_dir: &Path, progress: &Progress)
             appworkshop_sha256,
             workshop_dirs,
             workshop_files,
+            links,
+            workshop_links,
         };
         let json = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("could not serialize backup manifest: {e}"))?;
         if json.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
@@ -1564,6 +1704,11 @@ fn dedup_rel_key(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
+fn listed_links(links: &[BackupLink]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    // Put together again, a target has the separators of this system.
+    links.iter().map(|l| Ok((validate_rel_path(&l.path)?, Path::new(&l.target).components().collect()))).collect()
+}
+
 fn read_and_validate_aurora_backup(backup_dir: &Path) -> Result<BackupLayout, String> {
     let meta_path = backup_dir.join("aurora-backup.json");
     let _ = ensure_real_file(&meta_path, "aurora-backup.json")?;
@@ -1578,7 +1723,7 @@ fn read_and_validate_aurora_backup(backup_dir: &Path) -> Result<BackupLayout, St
     let raw = String::from_utf8(raw_bytes).map_err(|e| format!("invalid UTF-8 in aurora-backup.json: {e}"))?;
     let manifest: BackupManifest = serde_json::from_str(&raw).map_err(|e| format!("invalid aurora-backup.json: {e}"))?;
 
-    if manifest.version != 1 {
+    if !matches!(manifest.version, 1 | 2) {
         return Err(format!("unsupported backup manifest version {}", manifest.version));
     }
     if manifest.app_id == 0 {
@@ -1633,10 +1778,16 @@ fn read_and_validate_aurora_backup(backup_dir: &Path) -> Result<BackupLayout, St
             return Err(format!("duplicate file entry {:?} in aurora-backup.json", f.path));
         }
     }
+    for (rel, _) in listed_links(&manifest.links)? {
+        if !seen.insert(dedup_rel_key(&rel)) {
+            return Err(format!("duplicate link entry {:?} in aurora-backup.json", rel.display()));
+        }
+    }
 
     let mut ws_acf_path = None;
     let mut ws_content_dir = None;
-    if manifest.appworkshop.is_some() || !manifest.workshop_files.is_empty() || !manifest.workshop_dirs.is_empty() {
+    let ws_listed = !manifest.workshop_files.is_empty() || !manifest.workshop_dirs.is_empty() || !manifest.workshop_links.is_empty();
+    if manifest.appworkshop.is_some() || ws_listed {
         let ws_root = backup_dir.join("workshop");
         let _ = ensure_real_dir(&ws_root, "backup workshop")?;
         if let Some(ws_acf_name) = &manifest.appworkshop {
@@ -1668,7 +1819,12 @@ fn read_and_validate_aurora_backup(backup_dir: &Path) -> Result<BackupLayout, St
                 return Err(format!("duplicate workshop file {:?}", f.path));
             }
         }
-        if !manifest.workshop_files.is_empty() || !manifest.workshop_dirs.is_empty() {
+        for (rel, _) in listed_links(&manifest.workshop_links)? {
+            if !ws_seen.insert(dedup_rel_key(&rel)) {
+                return Err(format!("duplicate workshop link {:?}", rel.display()));
+            }
+        }
+        if ws_listed {
             let content = ws_root.join("content");
             let _ = ensure_real_dir(&content, "backup workshop content")?;
             let app_ws = content.join(manifest.app_id.to_string());
@@ -1819,11 +1975,15 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
 
     match layout {
         BackupLayout::Aurora { manifest, game_dir, acf_path, ws_acf_path, ws_content_dir } => {
-            // Reject any symlinks or unsafe entries inside the backup tree before copying.
+            // Reject any symlinks or unsafe entries inside the backup tree before copying:
+            // the links of the game are only written down in the manifest.
             let _ = walk_dir_no_symlinks(&game_dir)?;
             if let Some(ws_dir) = &ws_content_dir {
                 let _ = walk_dir_no_symlinks(ws_dir)?;
             }
+            let (mut links, mut ws_links) = (listed_links(&manifest.links)?, listed_links(&manifest.workshop_links)?);
+            let mut links_left_out = drop_outside_links(&mut links);
+            links_left_out.extend(drop_outside_links(&mut ws_links));
 
             let targets = prepare_dst_targets(
                 dst_library,
@@ -1868,6 +2028,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                     let rel = validate_rel_path(d)?;
                     create_dirs_inside(&staged.stage_game, &canon_stage, &rel)?;
                 }
+                make_links(&staged.stage_game, &canon_stage, &links)?;
                 let mut io_buf = vec![0u8; IO_BUF_BYTES];
                 for f in &manifest.files {
                     let rel = validate_rel_path(&f.path)?;
@@ -1891,6 +2052,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                         let rel = validate_rel_path(d)?;
                         create_dirs_inside(sws, &canon_sws, &rel)?;
                     }
+                    make_links(sws, &canon_sws, &ws_links)?;
                     for f in &manifest.workshop_files {
                         let rel = validate_rel_path(&f.path)?;
                         if let Some(p) = rel.parent()
@@ -1941,15 +2103,20 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 install_dir: targets.dst_dir,
                 bytes_restored: total_bytes,
                 files_restored: manifest.files.len() + manifest.workshop_files.len(),
+                links_left_out,
                 verified_aurora: true,
             })
         }
         BackupLayout::Standard { app_id, name, install_dir, acf_bytes, game_dir, ws_acf, ws_content_dir, .. } => {
-            let game_tree = walk_dir_no_symlinks(&game_dir)?;
-            let ws_tree = match &ws_content_dir {
-                Some(p) => Some((p.clone(), walk_dir_no_symlinks(p)?)),
+            let mut game_tree = walk_dir(&game_dir)?;
+            let mut ws_tree = match &ws_content_dir {
+                Some(p) => Some((p.clone(), walk_dir(p)?)),
                 None => None,
             };
+            let mut links_left_out = drop_outside_links(&mut game_tree.links);
+            if let Some((_, tree)) = &mut ws_tree {
+                links_left_out.extend(drop_outside_links(&mut tree.links));
+            }
 
             let targets = prepare_dst_targets(
                 dst_library,
@@ -2015,6 +2182,7 @@ pub fn restore_game(backup_dir: &Path, dst_library: &Path, progress: &Progress) 
                 install_dir: targets.dst_dir,
                 bytes_restored: total_bytes,
                 files_restored,
+                links_left_out,
                 verified_aurora: false,
             })
         }
@@ -2173,6 +2341,17 @@ mod tests {
         }
     }
 
+    fn modified(path: &Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Give a file a time long ago, and return that time.
+    fn make_old(path: &Path) -> SystemTime {
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+        old
+    }
+
     #[test]
     fn move_game_cross_dir_copy_and_same_fs_rename_with_workshop() {
         let root = temp_root("move");
@@ -2184,6 +2363,7 @@ mod tests {
         fs::create_dir_all(&lib3).unwrap();
 
         let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", true);
+        let old = make_old(&game.install_dir.join("readme.txt"));
 
         // 1) Cross-filesystem copy+verify path (allow_rename = false).
         let p_copy = Progress::default();
@@ -2198,6 +2378,7 @@ mod tests {
         assert!(!lib1.join("steamapps/workshop/content/620").exists());
 
         assert_eq!(fs::read(lib2.join("steamapps/common/Portal 2/readme.txt")).unwrap(), b"hello aurora");
+        assert_eq!(modified(&lib2.join("steamapps/common/Portal 2/readme.txt")), old);
         assert!(lib2.join("steamapps/common/Portal 2/empty_sub").is_dir());
         assert_eq!(fs::read(lib2.join("steamapps/workshop/content/620/9001/mod.pak")).unwrap(), b"workshop-payload");
         assert!(lib2.join("steamapps/workshop/appworkshop_620.acf").is_file());
@@ -2266,6 +2447,119 @@ mod tests {
     }
 
     #[test]
+    fn links_are_judged_by_where_they_point() {
+        let (root, rel) = (Path::new("/lib/game"), Path::new("bin/link"));
+        for (target, inside) in [("data", true), ("../top", true), ("./a/../b", true), ("..", true), ("../../outside", false), ("../a/../../b", false)] {
+            assert_eq!(link_inside(root, rel, Path::new(target)), inside, "{target}");
+        }
+        #[cfg(unix)]
+        for (target, inside) in [("/lib/game/x", true), ("/lib/game/../other", false), ("/lib/game2", false), ("/", false)] {
+            assert_eq!(link_inside(root, rel, Path::new(target)), inside, "{target}");
+        }
+
+        // From a backup: `up` leads to the top, so `sly` would end above it.
+        let mut links: Vec<_> = [("a/b/up", "../.."), ("sly", "a/b/up/../.."), ("dot", "./a"), ("out", "../x"), ("full", "/lib/game/x")].map(|(at, to)| (at.into(), to.into())).into();
+        assert_eq!(drop_outside_links(&mut links), ["sly", "out", "full"]);
+        assert_eq!(links.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_moves_with_its_links() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("links");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("mine.txt"), b"mine").unwrap();
+        for lib in ["lib1", "lib2", "lib3"] {
+            fs::create_dir_all(root.join(lib)).unwrap();
+        }
+        let game = make_test_game(&root.join("lib1"), 620, "Portal 2", "Portal 2", true);
+        symlink("run.sh", game.install_dir.join("bin/start")).unwrap();
+        symlink("../readme.txt", game.install_dir.join("bin/up")).unwrap();
+        symlink("nowhere", game.install_dir.join("dangling")).unwrap();
+        symlink(&outside, game.install_dir.join("mods")).unwrap();
+        symlink("9001", root.join("lib1/steamapps/workshop/content/620/latest")).unwrap();
+
+        // Copied, then renamed.
+        for (from, to, rename) in [("lib1", "lib2", false), ("lib2", "lib3", true)] {
+            let game = crate::scan_library(&root.join(from)).remove(0);
+            let report = move_game_impl(&game, &root.join(to), &Progress::default(), rename).unwrap();
+            assert_eq!(report.used_rename, rename);
+            assert!(!game.install_dir.exists());
+            let links = [("bin/start", Path::new("run.sh")), ("bin/up", Path::new("../readme.txt")), ("dangling", Path::new("nowhere")), ("mods", &outside)];
+            for (at, target) in links {
+                assert_eq!(fs::read_link(report.new_install_dir.join(at)).unwrap(), target, "{at} in {to}");
+            }
+            assert_eq!(fs::read_link(root.join(to).join("steamapps/workshop/content/620/latest")).unwrap(), Path::new("9001"));
+            assert_eq!(fs::read(outside.join("mine.txt")).unwrap(), b"mine", "what a link points at stays where it is");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_would_break_stops_the_move() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("links-break");
+        let (lib1, lib2) = (root.join("lib1"), root.join("lib2"));
+        fs::create_dir_all(&lib2).unwrap();
+        let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", true);
+        symlink(&lib1, root.join("alias")).unwrap();
+        let bad = game.install_dir.join("bad");
+        let into = [game.install_dir.join("gone"), root.join("alias/steamapps/common/Portal 2/bin"), lib1.join("steamapps/workshop/content/620/9001")];
+        for target in into.into_iter().chain(["../Other/x".into(), "../../../..".into()]) {
+            symlink(&target, &bad).unwrap();
+            for rename in [false, true] {
+                let e = move_game_impl(&game, &lib2, &Progress::default(), rename).unwrap_err();
+                assert!(e.starts_with(&bad.display().to_string()) && e.contains("would break"), "{e}");
+            }
+            assert!(game.install_dir.join("readme.txt").exists() && !lib2.join("steamapps").exists(), "nothing has changed");
+            fs::remove_file(&bad).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_writes_links_down_and_restores_those_that_stay_inside() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("links-backup");
+        let (lib1, lib2, bkp) = (root.join("lib1"), root.join("lib2"), root.join("backup"));
+        fs::create_dir_all(&lib2).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", true);
+        symlink("run.sh", game.install_dir.join("bin/start")).unwrap();
+        symlink("bin", game.install_dir.join("alias")).unwrap();
+        symlink(root.join("outside"), game.install_dir.join("mods")).unwrap();
+        symlink("9001", lib1.join("steamapps/workshop/content/620/latest")).unwrap();
+
+        backup_game(&game, &bkp, &Progress::default()).unwrap();
+        assert!(walk_dir(&bkp).unwrap().links.is_empty(), "the drive of a backup may not hold links");
+        let read = || serde_json::from_slice::<BackupManifest>(&fs::read(bkp.join("aurora-backup.json")).unwrap()).unwrap();
+        let mut manifest = read();
+        assert_eq!((manifest.version, manifest.links.len(), manifest.workshop_links.len()), (2, 3, 1));
+
+        let report = restore_game(&bkp, &lib2, &Progress::default()).unwrap();
+        assert_eq!(report.links_left_out, ["mods"]);
+        assert_eq!(fs::read_link(report.install_dir.join("bin/start")).unwrap(), Path::new("run.sh"));
+        assert_eq!(fs::read_link(report.install_dir.join("alias")).unwrap(), Path::new("bin"));
+        assert!(fs::symlink_metadata(report.install_dir.join("mods")).is_err());
+        assert_eq!(fs::read_link(lib2.join("steamapps/workshop/content/620/latest")).unwrap(), Path::new("9001"));
+
+        // A link in the place of a folder must not lead the files of the backup elsewhere.
+        for path in ["bin", "readme.txt", "../x"] {
+            manifest = BackupManifest { links: vec![BackupLink { path: path.into(), target: "empty_sub".into() }], ..manifest };
+            fs::write(bkp.join("aurora-backup.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let lib3 = root.join("lib3");
+            fs::create_dir_all(&lib3).unwrap();
+            assert!(restore_game(&bkp, &lib3, &Progress::default()).is_err(), "{path}");
+            assert!(!lib3.join("steamapps/common/Portal 2").exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn backup_reservation_and_rollback_preserve_other_artifacts() {
         let root = temp_root("backup-reservation");
         let lib = root.join("lib");
@@ -2312,14 +2606,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Nested symlink inside game folder must be rejected by move & backup.
-            let nested_sym = game.install_dir.join("escape");
-            std::os::unix::fs::symlink(&outside, &nested_sym).unwrap();
-            assert!(move_game(&game, &lib2, &Progress::default()).is_err());
-            assert!(backup_game(&game, &bkp, &Progress::default()).is_err());
-            assert!(outside.join("secret.txt").exists());
-            fs::remove_file(&nested_sym).unwrap();
-
             // Clean backup first, then plant a symlink inside the backup and verify restore rejects it.
             backup_game(&game, &bkp, &Progress::default()).unwrap();
             std::os::unix::fs::symlink(outside.join("secret.txt"), bkp.join("common/CS2/planted")).unwrap();
@@ -2347,6 +2633,7 @@ mod tests {
         fs::create_dir_all(root.join("backups")).unwrap();
 
         let game = make_test_game(&lib1, 1145360, "Hades", "Hades", true);
+        let old = make_old(&game.install_dir.join("readme.txt"));
         let p_bkp = Progress::default();
         let brep = backup_game(&game, &bkp, &p_bkp).unwrap();
         assert_eq!(brep.files_copied, 3);
@@ -2362,6 +2649,8 @@ mod tests {
         assert_eq!(info.install_dir, "Hades");
         assert_eq!(info.build_id, 4242);
         assert_eq!(info.file_count, 2);
+        let json = fs::read_to_string(bkp.join("aurora-backup.json")).unwrap();
+        assert!(json.contains("\"version\": 1,") && !json.contains("links"), "without links it is what an older Aurora writes and reads");
 
         // Corrupt a backed-up file: restore MUST fail SHA-256 check and leave lib2 clean.
         let bad_bkp = root.join("bad_bkp");
@@ -2395,6 +2684,7 @@ mod tests {
         assert!((p_res.fraction() - 1.0).abs() < 0.001);
 
         assert_eq!(fs::read(lib2.join("steamapps/common/Hades/readme.txt")).unwrap(), b"hello aurora");
+        assert_eq!(modified(&lib2.join("steamapps/common/Hades/readme.txt")), old);
         assert!(lib2.join("steamapps/common/Hades/empty_sub").is_dir());
         assert_eq!(fs::read(lib2.join("steamapps/workshop/content/1145360/9001/mod.pak")).unwrap(), b"workshop-payload");
         #[cfg(unix)]
@@ -2478,17 +2768,20 @@ mod tests {
         assert!(restore_game(&bkp_c, &lib_c, &Progress::default()).is_err());
         assert_eq!(fs::read(lib_c.join("steamapps/common/GameC/data.bin")).unwrap(), b"payload-c");
 
-        // Refuses symlink inside a standard Steam backup folder.
+        // A link that leaves a standard Steam backup folder isn't followed or made again.
         #[cfg(unix)]
         {
             let outside = root.join("outside_std");
             fs::create_dir_all(&outside).unwrap();
             fs::write(outside.join("leak.txt"), b"secret").unwrap();
             std::os::unix::fs::symlink(outside.join("leak.txt"), bkp_c.join("GameC/sym")).unwrap();
+            std::os::unix::fs::symlink("data.bin", bkp_c.join("GameC/same")).unwrap();
             let lib_c2 = root.join("lib_c2");
             fs::create_dir_all(&lib_c2).unwrap();
-            assert!(restore_game(&bkp_c, &lib_c2, &Progress::default()).is_err());
-            assert!(!lib_c2.join("steamapps/common/GameC").exists());
+            assert_eq!(restore_game(&bkp_c, &lib_c2, &Progress::default()).unwrap().links_left_out, ["sym"]);
+            let restored = lib_c2.join("steamapps/common/GameC");
+            assert!(fs::symlink_metadata(restored.join("sym")).is_err());
+            assert_eq!(fs::read_link(restored.join("same")).unwrap(), Path::new("data.bin"));
         }
 
         let _ = fs::remove_dir_all(&root);

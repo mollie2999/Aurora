@@ -474,6 +474,10 @@ impl Extension for Library {
             client::Event::RestoreFinished { result } => match result {
                 Ok(rep) => {
                     ctx.toast(t!("{name} restored to {path}", name = rep.name, path = rep.library.display()));
+                    if let n @ 1.. = rep.links_left_out.len() {
+                        let first = rep.links_left_out.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        ctx.toast(t!("Links that point outside the game were left out ({n}): {links}", n = n, links = first));
+                    }
                     ctx.act(extensions::Action::ReloadLocal);
                 }
                 Err(e) => ctx.toast(i18n::tr_dyn(e)),

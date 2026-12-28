@@ -2020,6 +2020,7 @@
 "{name} moved to {path}" = "{name} 已移动至 {path}"
 "{name} backed up to {path}" = "{name} 已备份至 {path}"
 "{name} restored to {path}" = "{name} 已恢复至 {path}"
+"Links that point outside the game were left out ({n}): {links}" = "已略过指向游戏之外的链接（{n}）：{links}"
 "Moving… {pct}%" = "正在移动… {pct}%"
 "Backing up… {pct}%" = "正在备份… {pct}%"
 "Aurora Steam Input and non-Xbox controller bridging are disabled for this game." = "此游戏已禁用 Aurora 的 Steam 输入以及非 Xbox 控制器桥接。"

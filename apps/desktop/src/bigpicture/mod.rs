@@ -1112,12 +1112,7 @@ impl BigPicture {
                 sc.reveal(top, top + field.height(), visible_h, 16.0 * s);
             }
             if !osk_active && !page_has_own_scroll && let (true, Some((r, Place::Page))) = (moved, focused) {
-                let top = r.top() - (view.top() - sc.pos);
-                sc.reveal(top, top + r.height(), view.height(), view.height() * 0.2);
-                // Near the start: show the very top (the page title, the hero).
-                if sc.target < view.height() * 0.35 {
-                    sc.target = 0.0;
-                }
+                follow(sc, r.top() - (view.top() - sc.pos), r.height(), view.height());
             }
             sc.clamp(height, visible_h);
             sc.step(ui);
@@ -1734,6 +1729,17 @@ fn apply_field_overlay_action(
     Some(outcome)
 }
 
+/// Scroll a page to what is focused, `height` tall and `top` below the start
+/// of the page, in a view of `view`.
+fn follow(sc: &mut Scroller, top: f32, height: f32, view: f32) {
+    sc.reveal(top, top + height, view, view * 0.2);
+    // Near the start: show the very top (the page title, the hero), unless
+    // that would hide what's focused.
+    if sc.target < view * 0.35 && top + height <= view {
+        sc.target = 0.0;
+    }
+}
+
 fn hint_bar_height(screen: Rect, s: f32) -> f32 {
     (74.0 * s).min(screen.height() * 0.30).max(0.0)
 }
@@ -1901,6 +1907,41 @@ mod layout_tests {
         assert_eq!(scale(rect(3840.0, 2160.0), 1.0, Some(110.0), 1.0, true), 2.0);
         assert_eq!(scale(rect(1920.0, 1080.0), 2.0, Some(220.0), 1.0, false), 1.0);
         assert_eq!(scale(Rect::ZERO, 0.0, Some(f32::NAN), f32::NAN, false), 0.55);
+    }
+
+    #[test]
+    fn moving_down_a_page_keeps_the_focused_row_in_view() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        // The buttons of a game's page, then a row that ends below the view
+        // although the page only has to scroll a little for it.
+        let rows = [(300.0, 72.0), (520.0, 132.0), (700.0, 132.0)];
+        let id = |i: usize| Id::unique(("row", i));
+        let (mut focus, mut sc) = (Focus::default(), Scroller::default());
+        focus.current = Some(id(0));
+        let mut press = |dir: Option<Dir>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                focus.begin(ui, dir, false);
+                for (i, (top, height)) in rows.iter().enumerate() {
+                    focus.item(ui, id(i), Rect::from_min_size(pos2(0.0, top - sc.pos), vec2(200.0, *height)), view, Place::Page);
+                }
+                if focus.moved && let Some((r, _)) = focus.focused() {
+                    let top = r.top() + sc.pos;
+                    follow(&mut sc, top, r.height(), view.height());
+                }
+                sc.pos = sc.target;
+            });
+            out.textures_delta.clear();
+            let i = (0..rows.len()).position(|i| focus.current == Some(id(i))).unwrap();
+            assert!(sc.pos <= rows[i].0 && rows[i].0 + rows[i].1 <= sc.pos + view.height(), "row {i} is out of view at {}", sc.pos);
+            (i, sc.pos)
+        };
+        assert_eq!(press(None), (0, 0.0));
+        let (row, pos) = press(Some(Dir::Down));
+        assert!(row == 1 && pos < 600.0 * 0.35, "near the start: {pos}");
+        assert_eq!(press(Some(Dir::Down)).0, 2);
+        press(Some(Dir::Up));
+        assert_eq!(press(Some(Dir::Up)), (0, 0.0), "the top shows again");
     }
 
     #[test]

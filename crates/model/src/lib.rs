@@ -562,6 +562,26 @@ fn is_safe_connect_password(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '\\'))
 }
 
+/// "-connect=HOST" with "-port=N" and "-password=PW" if they are given
+/// (Bohemia's engines: Arma, DayZ), each once and in any order.
+fn dash_connect_tokens(tokens: &[&str]) -> Option<Vec<String>> {
+    let (mut host, mut port, mut password) = (None, None, None);
+    for t in tokens {
+        let (key, value) = t.split_once('=')?;
+        let slot = match key {
+            "-connect" if is_safe_host_port(value) => &mut host,
+            "-port" if is_u64_digits(value) && value.parse::<u16>().is_ok() => &mut port,
+            "-password" if is_safe_connect_password(value) => &mut password,
+            _ => return None,
+        };
+        if slot.replace(*t).is_some() {
+            return None;
+        }
+    }
+    host?;
+    Some([host, port, password].into_iter().flatten().map(String::from).collect())
+}
+
 /// Validate an untrusted remote join/invite `connect` string into argv tokens.
 /// Empty or whitespace-only strings return `Ok(Vec::new())`.
 pub fn safe_connect_tokens(connect: &str) -> Result<Vec<String>, &'static str> {
@@ -580,7 +600,7 @@ pub fn safe_connect_tokens(connect: &str) -> Result<Vec<String>, &'static str> {
         ["+connect", addr, "+password", pw] if is_safe_host_port(addr) && is_safe_connect_password(pw) => {
             Ok(vec!["+connect".into(), (*addr).into(), "+password".into(), (*pw).into()])
         }
-        _ => Err("unsafe connect arguments"),
+        _ => dash_connect_tokens(&tokens).ok_or("unsafe connect arguments"),
     }
 }
 
@@ -3224,6 +3244,7 @@ mod trade_url_tests {
             "LD_PRELOAD=/tmp/x.so /bin/sh %command%",
             "%command%",
             "+connect 1.2.3.4:27015 +password %COMMAND%",
+            "-connect=1.2.3.4 -password=%COMMAND%",
             "--gpu-launcher=/bin/sh",
             "+exec autoexec.cfg",
         ] {

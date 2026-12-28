@@ -5,7 +5,11 @@
 //!
 //! Most items are depot content: the item's `hcontent_file` is a manifest in
 //! the game's own depot (depot id = app id), fetched and installed like a
-//! game. Old ("legacy") items are a single file at `file_url`.
+//! game. Old ("legacy") items are a single file at `file_url`. Their
+//! `hcontent_file` is that file's handle, not a manifest. Steam keeps it as
+//! `<handle>_legacy.bin`, and the record has the handle as `ugchandle`, both as
+//! here. Games are given the file itself for those (see the steamclient's
+//! `GetItemInstallInfo`).
 
 use model::{AppId, SteamId};
 use net::Connection;
@@ -107,10 +111,19 @@ pub async fn sync(
                 continue;
             }
         };
-        if record.installed.get(&id).is_some_and(|i| i.manifest == manifest && i.updated >= d.time_updated()) && dir.is_dir() {
+        // A file link means a legacy item, whatever `hcontent_file` holds.
+        let legacy = !d.file_url().is_empty();
+        if record.installed.get(&id).is_some_and(|i| i.is_current(&dir, manifest, legacy, d.time_updated())) {
             continue;
         }
-        let result = if manifest != 0 {
+        let result = if legacy {
+            if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
+                Err("Workshop item exceeds 512 MiB limit".into())
+            } else {
+                let file_sha = ugc_file_sha(conn, app, manifest).await;
+                legacy_item(d.file_url(), &legacy_file_name(manifest), file_sha.as_bytes(), &dir).await
+            }
+        } else if manifest != 0 {
             if cdn.is_none() {
                 let mut servers = crate::download::content_servers(conn, cell_id).await?;
                 if let Some(host) = options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h)) {
@@ -126,19 +139,13 @@ pub async fn sync(
                 cdn = Some(c);
             }
             depot_item(conn, cdn.clone().unwrap(), app, manifest, &dir, options.concurrency, options.limit_kbps).await
-        } else if !d.file_url().is_empty() {
-            if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
-                Err("Workshop item exceeds 512 MiB limit".into())
-            } else {
-                legacy_item(d.file_url(), d.filename(), &[], &dir).await
-            }
         } else {
             Err("Steam has no files for this item".into())
         };
         match result {
             Ok(size) => {
                 tracing::info!("workshop {app}/{id} ({title}): {size} bytes");
-                record.installed.insert(id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me });
+                record.installed.insert(id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me, legacy });
                 // Saved after each item, so an interrupted sync keeps what's done.
                 record.save(&ws, app).map_err(|e| e.to_string())?;
                 report.downloaded.push((id, title));
@@ -181,6 +188,22 @@ async fn depot_item(
     let job = depot::DepotJob { depot: app, manifest, key, old: None };
     depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps)).await.map_err(|e| e.to_string())?;
     Ok(size)
+}
+
+/// The SHA-1 of a legacy item's file, as Steam Cloud has it. Empty when Steam
+/// doesn't say: the file is then taken without a check.
+async fn ugc_file_sha(conn: &Connection, app: AppId, ugcid: u64) -> String {
+    if ugcid == 0 {
+        return String::new();
+    }
+    let req = CCloudGetFileDetailsRequest { ugcid: Some(ugcid), appid: Some(app) };
+    match conn.call::<_, CCloudGetFileDetailsResponse>("Cloud.GetFileDetails#1", &req).await {
+        Ok(r) => r.details.and_then(|d| d.file_sha).unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("no checksum for Workshop file {ugcid}: {e}");
+            String::new()
+        }
+    }
 }
 
 fn legacy_http() -> &'static reqwest::Client {
@@ -276,6 +299,10 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+fn legacy_file_name(handle: u64) -> String {
+    format!("{handle}_legacy.bin")
+}
+
 fn safe_legacy_filename(filename: &str) -> String {
     let raw = filename.rsplit(['/', '\\']).next().unwrap_or("");
     if is_safe_filename(raw) {
@@ -367,8 +394,19 @@ async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> 
     {
         return Err("refusing symlink Workshop file".into());
     }
-    std::fs::write(target, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    remove_older_files(dir, &target);
     Ok(bytes.len() as u64)
+}
+
+/// Remove the file of an older version of a legacy item.
+fn remove_older_files(dir: &Path, keep: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // `file_type` doesn't follow a link.
+        if e.path() != keep && e.file_name().to_string_lossy().ends_with("_legacy.bin") && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -439,8 +477,20 @@ mod legacy_tests {
 struct Installed {
     size: u64,
     updated: u32,
+    /// The item's `hcontent_file`: for a legacy item the handle of its file.
     manifest: u64,
     subscribed_by: SteamId,
+    /// A single file (see the module notes).
+    legacy: bool,
+}
+
+impl Installed {
+    /// Is it what Steam has now, and still in the item's folder?
+    fn is_current(&self, dir: &Path, manifest: u64, legacy: bool, updated: u32) -> bool {
+        (self.manifest, self.legacy) == (manifest, legacy)
+            && self.updated >= updated
+            && if legacy { dir.join(legacy_file_name(manifest)).is_file() } else { dir.is_dir() }
+    }
 }
 
 /// `appworkshop_<app>.acf`, the record Steam keeps of installed items.
@@ -457,10 +507,18 @@ impl Record {
             if let Some(items) = doc.path(&["AppWorkshop", "WorkshopItemsInstalled"]) {
                 for (id, v) in items.iter() {
                     let (Ok(id), Some(o)) = (id.parse::<u64>(), v.as_obj()) else { continue };
-                    let by = details.and_then(|d| d.obj(&id.to_string())).and_then(|d| d.u64("subscribedby")).unwrap_or(0);
+                    let detail = details.and_then(|d| d.obj(&id.to_string()));
+                    let by = detail.and_then(|d| d.u64("subscribedby")).unwrap_or(0);
+                    let handle = o.u64("ugchandle");
                     installed.insert(
                         id,
-                        Installed { size: o.u64("size").unwrap_or(0), updated: o.u64("timeupdated").unwrap_or(0) as u32, manifest: o.u64("manifest").unwrap_or(0), subscribed_by: by },
+                        Installed {
+                            size: o.u64("size").unwrap_or(0),
+                            updated: o.u64("timeupdated").unwrap_or(0) as u32,
+                            manifest: handle.or(o.u64("manifest")).unwrap_or(0),
+                            subscribed_by: by,
+                            legacy: handle.is_some(),
+                        },
                     );
                 }
             }
@@ -473,14 +531,15 @@ impl Record {
         let mut installed = vdf::Obj::default();
         let mut details = vdf::Obj::default();
         for (id, i) in &self.installed {
+            // Steam writes -1 as the manifest of a legacy item.
+            let manifest = |o: vdf::Obj| if i.legacy { o.with("manifest", "-1").with("ugchandle", i.manifest.to_string()) } else { o.with("manifest", i.manifest.to_string()) };
             installed = installed.with_obj(
                 &id.to_string(),
-                vdf::Obj::default().with("size", i.size.to_string()).with("timeupdated", i.updated.to_string()).with("manifest", i.manifest.to_string()),
+                manifest(vdf::Obj::default().with("size", i.size.to_string()).with("timeupdated", i.updated.to_string())),
             );
             details = details.with_obj(
                 &id.to_string(),
-                vdf::Obj::default()
-                    .with("manifest", i.manifest.to_string())
+                manifest(vdf::Obj::default())
                     .with("timeupdated", i.updated.to_string())
                     .with("timetouched", now.to_string())
                     .with("subscribedby", i.subscribed_by.to_string()),
@@ -526,12 +585,63 @@ mod tests {
     fn record_round_trips() {
         let dir = std::env::temp_dir().join(format!("sir-ws-{}", std::process::id()));
         let mut r = Record { installed: BTreeMap::new() };
-        r.installed.insert(42, Installed { size: 10, updated: 5, manifest: 7, subscribed_by: 9 });
+        r.installed.insert(42, Installed { size: 10, updated: 5, manifest: 7, subscribed_by: 9, legacy: false });
         r.save(&dir, 477160).unwrap();
         let back = Record::load(&dir, 477160);
         let i = &back.installed[&42];
         assert_eq!((i.size, i.updated, i.manifest, i.subscribed_by), (10, 5, 7, 9));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A record in the form that Steam gives it, with a legacy item and one of a depot.
+    #[test]
+    fn a_legacy_item_that_steam_installed_is_known() {
+        let ws = tempfile::tempdir().unwrap();
+        let acf = ws.path().join("appworkshop_322330.acf");
+        let item = r#""manifest" "-1" "ugchandle" "796488803078597442" "timeupdated" "1560219401""#;
+        let text = format!(r#""AppWorkshop" {{
+            "WorkshopItemsInstalled" {{ "42" {{ "size" "5" {item} }} "7" {{ "size" "1" "timeupdated" "1" "manifest" "9" }} }}
+            "WorkshopItemDetails" {{ "42" {{ {item} "timetouched" "1" "subscribedby" "3" }} "7" {{ "manifest" "9" "timeupdated" "1" }} }} }}"#);
+        std::fs::write(&acf, text).unwrap();
+        let handle = 796488803078597442;
+        let dir = ws.path().join("content/322330/42");
+        std::fs::create_dir_all(&dir).unwrap();
+        for _ in 0..2 {
+            let record = Record::load(ws.path(), 322330);
+            let (old, new) = (&record.installed[&42], &record.installed[&7]);
+            assert_eq!((old.size, old.updated, old.manifest, old.subscribed_by, old.legacy), (5, 1560219401, handle, 3, true));
+            assert_eq!((new.manifest, new.legacy), (9, false));
+            // Not without its file.
+            let file = dir.join("796488803078597442_legacy.bin");
+            let _ = std::fs::remove_file(&file);
+            assert!(!old.is_current(&dir, handle, true, 1560219401));
+            std::fs::write(&file, b"file").unwrap();
+            assert!(old.is_current(&dir, handle, true, 1560219401));
+            assert!(!old.is_current(&dir, handle, true, 1560219402) && !old.is_current(&dir, 9, true, 1) && !old.is_current(&dir, handle, false, 1));
+            assert!(new.is_current(&dir, 9, false, 1));
+            // Ours has the same keys in both places.
+            record.save(ws.path(), 322330).unwrap();
+            let doc = vdf::parse(&std::fs::read_to_string(&acf).unwrap()).unwrap();
+            for part in ["WorkshopItemsInstalled", "WorkshopItemDetails"] {
+                let of = |id: &str| doc.path(&["AppWorkshop", part, id]).map(|o| (o.str("manifest").unwrap().to_string(), o.str("ugchandle").map(str::to_string))).unwrap();
+                assert_eq!(of("42"), ("-1".into(), Some("796488803078597442".into())));
+                assert_eq!(of("7"), ("9".into(), None));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_older_file_of_a_legacy_item_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir(dir.join("sub_legacy.bin")).unwrap();
+        for file in ["1_legacy.bin", "2_legacy.bin", "readme.txt"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        remove_older_files(dir, &dir.join("2_legacy.bin"));
+        let mut left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["2_legacy.bin", "readme.txt", "sub_legacy.bin"]);
     }
 
     #[cfg(unix)]

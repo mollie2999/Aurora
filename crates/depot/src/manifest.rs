@@ -14,6 +14,9 @@ const END: u32 = 0x32C4_15AB;
 const FLAG_DIRECTORY: u32 = 64;
 /// EDepotFileFlag::Executable: a Linux or macOS program (needs the x bit).
 const FLAG_EXECUTABLE: u32 = 32;
+/// EDepotFileFlag::InstallScript: what Steam runs once before the first start.
+const FLAG_INSTALL_SCRIPT: u32 = 256;
+const FLAG_SYMLINK: u32 = 512;
 const MAX_MANIFEST_SIZE: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST_PREALLOC: usize = 1024 * 1024;
 
@@ -35,6 +38,8 @@ pub struct FileEntry {
     pub directory: bool,
     /// A program to mark executable (Linux builds).
     pub executable: bool,
+    pub install_script: bool,
+    /// Where a symbolic link leads, from its own folder.
     pub link: Option<String>,
 }
 
@@ -99,6 +104,7 @@ impl Manifest {
                     chunks,
                     directory: f.flags() & FLAG_DIRECTORY != 0,
                     executable: f.flags() & FLAG_EXECUTABLE != 0,
+                    install_script: f.flags() & FLAG_INSTALL_SCRIPT != 0,
                     link: Some(f.linktarget().to_string()).filter(|l| !l.is_empty()),
                 }
             })
@@ -138,7 +144,12 @@ impl Manifest {
                 .map(|f| FileMapping {
                     filename: Some(f.name.replace('/', "\\")),
                     size: Some(f.size),
-                    flags: Some(if f.directory { FLAG_DIRECTORY } else { 0 } | if f.executable { FLAG_EXECUTABLE } else { 0 }),
+                    flags: Some(
+                        [(f.directory, FLAG_DIRECTORY), (f.executable, FLAG_EXECUTABLE), (f.install_script, FLAG_INSTALL_SCRIPT), (f.link.is_some(), FLAG_SYMLINK)]
+                            .iter()
+                            .map(|(set, flag)| if *set { *flag } else { 0 })
+                            .sum(),
+                    ),
                     sha_content: Some(f.sha.clone()),
                     linktarget: f.link.clone(),
                     chunks: f
@@ -191,14 +202,25 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    /// Our cached copy keeps which files are programs.
+    /// Our cached copy keeps which files are programs, scripts and links.
     #[test]
-    fn keeps_the_executable_flag() {
-        let file = |name: &str, executable| FileEntry { name: name.into(), size: 0, sha: vec![0; 20], chunks: vec![], directory: false, executable, link: None };
-        let m = Manifest { depot: 1, gid: 2, encrypted_names: false, files: vec![file("Crab Game.x86_64", true), file("UnityPlayer.so", false)], ..Default::default() };
+    fn keeps_the_flags() {
+        let file = |name: &str| FileEntry { name: name.into(), size: 0, sha: vec![0; 20], chunks: vec![], directory: false, executable: false, install_script: false, link: None };
+        let files = vec![
+            FileEntry { executable: true, ..file("Crab Game.x86_64") },
+            FileEntry { install_script: true, ..file("installscript.vdf") },
+            FileEntry { link: Some("../lib/libfoo.so.1".into()), ..file("bin/libfoo.so") },
+            file("UnityPlayer.so"),
+        ];
+        let m = Manifest { depot: 1, gid: 2, encrypted_names: false, files, ..Default::default() };
         let back = Manifest::parse(&m.to_bytes()).unwrap();
-        let flags: Vec<(&str, bool)> = back.files.iter().map(|f| (f.name.as_str(), f.executable)).collect();
-        assert_eq!(flags, vec![("Crab Game.x86_64", true), ("UnityPlayer.so", false)]);
+        let flags: Vec<_> = back.files.iter().map(|f| (f.name.as_str(), f.executable, f.install_script, f.link.as_deref())).collect();
+        assert_eq!(flags, vec![
+            ("Crab Game.x86_64", true, false, None),
+            ("installscript.vdf", false, true, None),
+            ("bin/libfoo.so", false, false, Some("../lib/libfoo.so.1")),
+            ("UnityPlayer.so", false, false, None),
+        ]);
     }
 
     #[test]

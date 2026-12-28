@@ -366,11 +366,7 @@ fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept
             if keep.contains(&norm(&f.name)) {
                 continue;
             }
-            if let Ok(path) = depot::install::resolve_inside(dir, &f.name)
-                && std::fs::remove_file(&path).is_ok()
-            {
-                removed += 1;
-            }
+            removed += usize::from(depot::install::remove_entry(dir, f));
         }
         tracing::info!("depot {depot} no longer installed: removed {removed} files");
     }
@@ -759,6 +755,7 @@ mod cancel_tests {
                     chunks: vec![],
                     directory: false,
                     executable: false,
+                    install_script: false,
                     link: None,
                 },
                 depot::manifest::FileEntry {
@@ -768,6 +765,7 @@ mod cancel_tests {
                     chunks: vec![],
                     directory: false,
                     executable: false,
+                    install_script: false,
                     link: None,
                 },
             ],

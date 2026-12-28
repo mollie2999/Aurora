@@ -12,7 +12,7 @@ use crate::manifest::{Chunk, FileEntry, Manifest};
 use crate::{Error, Result, chunk, crypto};
 use futures_util::StreamExt;
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -276,6 +276,55 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
+/// The place of a link inside `dir`. Only the link itself may be one, not a
+/// folder on the way to it.
+fn link_path(dir: &Path, rel: &str) -> Result<PathBuf> {
+    let rel = validate_rel_path(rel)?;
+    match rel.parent().and_then(Path::to_str).filter(|p| !p.is_empty()) {
+        Some(parent) => Ok(resolve_inside(dir, parent)?.join(rel.file_name().unwrap_or_default())),
+        None => ensure_real_dir(dir).map(|()| dir.join(rel)),
+    }
+}
+
+/// Delete `rel` if it is a symbolic link.
+fn remove_link(dir: &Path, rel: &str) -> bool {
+    link_path(dir, rel).is_ok_and(|p| fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) && fs::remove_file(p).is_ok())
+}
+
+/// Delete the file or the link that `f` stands for.
+pub fn remove_entry(dir: &Path, f: &FileEntry) -> bool {
+    if f.link.is_some() { remove_link(dir, &f.name) } else { resolve_inside(dir, &f.name).is_ok_and(|p| fs::remove_file(p).is_ok()) }
+}
+
+/// Delete `dir` if it holds nothing but empty folders.
+#[cfg(unix)]
+fn remove_empty(dir: &Path) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        remove_empty(&e.path())?;
+    }
+    fs::remove_dir(dir)
+}
+
+/// Make `rel` a symbolic link to `target`, a path from the link's own folder
+/// that may start with `..` but not leave `dir`.
+#[cfg(unix)]
+fn make_link(dir: &Path, rel: &str, target: &str) -> Result<()> {
+    let path = link_path(dir, rel)?;
+    let up = target.split('/').take_while(|s| *s == "..").count();
+    // `..` further on could follow another link out of the folder.
+    if up > validate_rel_path(rel)?.components().count() - 1 || !target.split('/').skip(up).all(is_valid_segment) {
+        return Err(Error::Format("the target is outside the install folder".into()));
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() && fs::read_link(&path)? == Path::new(target) => return Ok(()),
+        // The older version's folder: its files are gone by now.
+        Ok(m) if m.is_dir() => remove_empty(&path).map_err(|e| Error::Format(format!("a folder is in its place: {e}")))?,
+        Ok(_) => fs::remove_file(&path)?,
+        Err(_) => fs::create_dir_all(path.parent().unwrap_or(dir))?,
+    }
+    Ok(std::os::unix::fs::symlink(target, &path)?)
+}
+
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
@@ -283,7 +332,8 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
 
     // Run blocking manifest validation, existing-file SHA-1 checking, and `.sirpart`
     // preallocation on a blocking thread so tokio's async workers stay responsive.
-    let (jobs, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
+    #[cfg_attr(not(unix), allow(unused_variables))] // Only the links ask for `owner` again.
+    let (jobs, owner, mut report, files, work) = tokio::task::spawn_blocking(move || -> Result<_> {
         let dir = dir_buf.as_path();
         let mut report = Report::default();
         ensure_real_dir(dir)?;
@@ -300,6 +350,12 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         // earlier one is skipped, so the file is never written (and its
         // temporary file renamed) twice.
         let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
+        // A link of the installed version that is a file or a folder now
+        // would be in the way.
+        let real: HashSet<String> = jobs.iter().flat_map(|j| &j.manifest.files).filter(|f| f.link.is_none()).map(|f| key_of(&f.name)).collect();
+        for f in jobs.iter().filter_map(|j| j.old.as_ref()).flat_map(|m| &m.files).filter(|f| f.link.is_some() && real.contains(&key_of(&f.name))) {
+            remove_link(dir, &f.name);
+        }
         let mut owner: HashMap<String, usize> = HashMap::new();
         for (i, job) in jobs.iter().enumerate() {
             for f in job.manifest.files.iter().filter(|f| !f.directory) {
@@ -332,7 +388,8 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     }
                 }
             }
-            for f in &job.manifest.files {
+            // Links are made at the end.
+            for f in job.manifest.files.iter().filter(|f| f.link.is_none()) {
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
                     fs::create_dir_all(&path)?;
@@ -340,7 +397,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     continue;
                 }
                 let fkey = key_of(&f.name);
-                if f.link.is_some() || owner.get(&fkey) != Some(&job_index) {
+                if owner.get(&fkey) != Some(&job_index) {
                     continue;
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
@@ -391,7 +448,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok((jobs, report, files, work))
+        Ok((jobs, owner, report, files, work))
     })
     .await
     .map_err(|e| Error::Format(format!("install plan task failed: {e}")))??;
@@ -522,7 +579,8 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     }
     open_handles.lock().unwrap().clear();
 
-    // Remove files the new version no longer has and apply executable bits on blocking thread.
+    // Remove files the new version no longer has, make its links and apply
+    // executable bits on blocking thread.
     progress.set_phase(Phase::Finishing);
     let dir_finish = dir.to_path_buf();
     let removed = tokio::task::spawn_blocking(move || -> usize {
@@ -533,11 +591,16 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             if let Some(old) = &job.old {
                 let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
                 for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
-                    if let Ok(path) = resolve_inside(dir, &f.name)
-                        && fs::remove_file(path).is_ok()
-                    {
-                        removed += 1;
-                    }
+                    removed += usize::from(remove_entry(dir, f));
+                }
+            }
+        }
+        #[cfg(unix)]
+        for (i, job) in jobs.iter().enumerate() {
+            // The copy of a later depot counts here too, a link or a file.
+            for f in job.manifest.files.iter().filter(|f| owner.get(&key_of(&f.name)) == Some(&i)) {
+                if let Some(Err(e)) = f.link.as_ref().map(|to| make_link(dir, &f.name, to)) {
+                    tracing::warn!("couldn't link {} to {:?}: {e}", f.name, f.link);
                 }
             }
         }
@@ -795,6 +858,7 @@ mod exec_tests {
             chunks: vec![],
             directory: false,
             executable: false,
+            install_script: false,
             link: None,
         };
         let m = Manifest {
@@ -830,6 +894,7 @@ mod security_tests {
             chunks: vec![],
             directory: false,
             executable: true,
+            install_script: false,
             link: None,
         }
     }
@@ -915,6 +980,111 @@ mod security_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn makes_the_links_of_a_depot_and_changes_them_on_an_update() {
+        let root = std::env::temp_dir().join(format!("sir-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tool");
+        let link = |name: &str, to: &str| FileEntry { link: Some(to.into()), ..empty_file(name) };
+        let manifest = |gid, files| Manifest { depot: 1, gid, files, ..Default::default() };
+        let run = async |new: &Manifest, old: Option<&Manifest>| {
+            let job = DepotJob { depot: 1, manifest: new.clone(), key: vec![0; 32], old: old.cloned() };
+            install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await
+        };
+        let to = |name: &str| fs::read_link(dir.join(name)).ok().map(|p| p.to_string_lossy().into_owned());
+
+        let first = manifest(1, vec![
+            empty_file("lib/libfoo.so.1.2"),
+            link("lib/libfoo.so.1", "libfoo.so.1.2"),
+            link("bin/foo", "../lib/libfoo.so.1"),
+            link("bin/old", "foo"),
+            link("bin/tool", "foo"),
+            link("top", "lib"),
+        ]);
+        run(&first, None).await.unwrap();
+        assert_eq!(to("lib/libfoo.so.1").as_deref(), Some("libfoo.so.1.2"));
+        assert_eq!(to("bin/foo").as_deref(), Some("../lib/libfoo.so.1"));
+        assert!(dir.join("bin/foo").is_file(), "both links lead to the file");
+        // The same version again: the links on the disk aren't an error.
+        run(&first, Some(&first)).await.unwrap();
+
+        // Another target, one gone, one a file now, and a file that is a link now.
+        let second = manifest(2, vec![
+            empty_file("lib/libfoo.so.2"),
+            link("lib/libfoo.so.1", "libfoo.so.2"),
+            link("lib/libfoo.so.1.2", "libfoo.so.2"),
+            link("bin/foo", "../lib/libfoo.so.1"),
+            empty_file("bin/tool"),
+            link("top", "lib"),
+        ]);
+        run(&second, Some(&first)).await.unwrap();
+        assert_eq!(to("lib/libfoo.so.1").as_deref(), Some("libfoo.so.2"));
+        assert_eq!(to("lib/libfoo.so.1.2").as_deref(), Some("libfoo.so.2"));
+        assert!(fs::symlink_metadata(dir.join("bin/old")).is_err());
+        assert!(fs::symlink_metadata(dir.join("bin/tool")).unwrap().is_file());
+
+        // Links that would lead outside are left out.
+        let bad = ["/etc/passwd", "../../outside", "..", "lib/../../../outside", "", "a//b", "./a"];
+        let third = manifest(3, bad.iter().enumerate().map(|(i, to)| link(&format!("bad{i}"), to)).collect());
+        run(&third, None).await.unwrap();
+        for i in 0..bad.len() {
+            assert!(fs::symlink_metadata(dir.join(format!("bad{i}"))).is_err(), "{:?}", bad[i]);
+        }
+        // Nor is one made through a folder that is itself a link.
+        run(&manifest(4, vec![link("top/evil", "libfoo.so.2")]), None).await.unwrap();
+        assert!(fs::symlink_metadata(dir.join("lib/evil")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_of_the_older_version_makes_room_for_a_link() {
+        let root = std::env::temp_dir().join(format!("sir-folder-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tool");
+        let manifest = |gid, files| Manifest { depot: 1, gid, files, ..Default::default() };
+        let run = async |new: &Manifest, old: Option<&Manifest>| {
+            let job = DepotJob { depot: 1, manifest: new.clone(), key: vec![0; 32], old: old.cloned() };
+            install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await.unwrap();
+            fs::symlink_metadata(dir.join("lib64")).unwrap().file_type().is_symlink()
+        };
+        let first = manifest(1, vec![empty_file("lib/liba.so"), empty_file("lib64/liba.so"), empty_file("lib64/gst/libb.so")]);
+        let second = manifest(2, vec![empty_file("lib/liba.so"), FileEntry { link: Some("lib".into()), ..empty_file("lib64") }]);
+        assert!(!run(&first, None).await);
+        // The player's own file in the old folder stays, and so does the folder.
+        fs::write(dir.join("lib64/gst/mine.txt"), b"mine").unwrap();
+        assert!(!run(&second, Some(&first)).await);
+        assert_eq!(fs::read(dir.join("lib64/gst/mine.txt")).unwrap(), b"mine");
+        // Without it, installing the version again is enough.
+        fs::remove_file(dir.join("lib64/gst/mine.txt")).unwrap();
+        assert!(run(&second, Some(&second)).await);
+        assert!(dir.join("lib64/liba.so").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_later_depot_wins_for_links_too() {
+        let root = std::env::temp_dir().join(format!("sir-link-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let link = |to: &str| FileEntry { link: Some(to.into()), ..empty_file("lib/x") };
+        for (name, first, second, target) in [("file", link("a"), empty_file("lib/x"), None), ("link", empty_file("lib/x"), link("b"), Some("b")), ("links", link("a"), link("b"), Some("b"))] {
+            let dir = root.join(name);
+            // The second time finds what the first has installed.
+            for again in [false, true] {
+                let job = |depot, f: &FileEntry| {
+                    let manifest = Manifest { depot, gid: 1, files: vec![f.clone()], ..Default::default() };
+                    DepotJob { depot, old: again.then(|| manifest.clone()), manifest, key: vec![0; 32] }
+                };
+                install(Arc::new(Cdn::new(vec![])), &dir, vec![job(1, &first), job(2, &second)], Arc::new(Progress::default())).await.unwrap();
+                assert_eq!(fs::read_link(dir.join("lib/x")).ok().as_deref(), target.map(Path::new), "{name}");
+                assert!(fs::symlink_metadata(dir.join("lib/x")).is_ok(), "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn does_not_skip_existing_file_when_manifest_sha_is_empty() {
         let root = std::env::temp_dir().join(format!("sir-aur02-sha-{}", std::process::id()));
@@ -930,6 +1100,7 @@ mod security_tests {
             chunks: vec![Chunk { sha: vec![], offset: 0, size: 4, compressed: 4 }],
             directory: false,
             executable: false,
+            install_script: false,
             link: None,
         };
         let m = Manifest { depot: 1, gid: 2, files: vec![f], ..Default::default() };

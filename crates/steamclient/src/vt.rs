@@ -384,6 +384,19 @@ mod tests {
     }
 
     #[test]
+    fn first_controller_interface_is_not_a_later_one() {
+        // Its Init takes a path, that of SteamController005 takes nothing: the
+        // wrong table breaks a 32-bit game's stack. Order and sizes are those
+        // of the wrappers in Proton's 32-bit lsteamclient.dll.
+        let (kind, m) = layout32("STEAMCONTROLLER_INTERFACE_VERSION").unwrap();
+        assert_eq!(kind, "ISteamController");
+        assert_eq!(m, [("Init", 4), ("Shutdown", 0), ("RunFrame", 0), ("GetControllerState", 8), ("TriggerHapticPulse", 12), ("SetOverrideMode", 4)]);
+        assert_eq!(layout("STEAMCONTROLLER_INTERFACE_VERSION").unwrap().1, m.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        // No implementation behind it: the stub's false means "no controller".
+        assert!(crate::ifaces::imp(kind, "GetControllerState").is_none());
+    }
+
+    #[test]
     fn old_versions_have_their_own_layout() {
         // 64-bit games on old SDKs get their exact version, not a neighbour's.
         assert_eq!(layout("SteamUser019").unwrap().1.len(), 29);

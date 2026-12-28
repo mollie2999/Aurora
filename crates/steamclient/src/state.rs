@@ -10,6 +10,8 @@ use std::time::Instant;
 /// Callback ids (k_iCallback values) used here.
 pub mod cb {
     pub const API_CALL_COMPLETED: i32 = 703;
+    pub const CHECK_FILE_SIGNATURE: i32 = 705;
+    pub const FILE_DETAILS_RESULT: i32 = 1023;
     pub const USER_STATS_RECEIVED: i32 = 1101;
     pub const USER_STATS_STORED: i32 = 1102;
     pub const USER_ACHIEVEMENT_STORED: i32 = 1103;

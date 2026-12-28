@@ -803,12 +803,14 @@ mod cancel_tests {
             name: name.into(),
             ..Default::default()
         };
-        for bad in ["..", ".", "../outside", "a/b", r"a\b", "/etc", r"C:\Windows", "CON", "game.sirpart"] {
+        for bad in ["..", ".", "../outside", "a/b", r"a\b", "/etc", r"C:\Windows", "game.sirpart"] {
             assert!(install_folder_name(&mk(bad, "Good")).is_err(), "accepted {bad:?}");
         }
+        // Only Windows can't have a folder of this name.
+        assert_eq!(install_folder_name(&mk("CON", "Good")).is_err(), cfg!(windows));
         assert!(install_folder_name(&mk("", "..")).is_err());
         assert!(install_folder_name(&mk("", "../outside")).is_err());
-        assert!(install_folder_name(&mk("", "NUL")).is_err());
+        assert_eq!(install_folder_name(&mk("", "NUL")).is_err(), cfg!(windows));
         assert_eq!(install_folder_name(&mk("Half-Life 2", "HL2")).unwrap(), "Half-Life 2");
         assert_eq!(install_folder_name(&mk("", "Half-Life: Source")).unwrap(), "Half-Life_ Source");
     }

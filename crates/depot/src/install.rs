@@ -177,14 +177,19 @@ fn is_windows_reserved(seg: &str) -> bool {
     false
 }
 
+/// A name that Windows can't store, or reads as something else.
+fn is_bad_on_windows(seg: &str) -> bool {
+    seg.ends_with(['.', ' ']) || seg.contains(':') || is_windows_reserved(seg)
+}
+
 fn is_valid_segment(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+    if seg.is_empty() || seg == "." || seg == ".." || (cfg!(windows) && is_bad_on_windows(seg)) {
         return false;
     }
-    if seg.contains(['/', '\\', ':', '\0']) || seg.chars().any(|c| (c as u32) < 0x20) {
+    if seg.contains(['/', '\\', '\0']) || seg.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
-    if seg.to_ascii_lowercase().ends_with(".sirpart") || is_windows_reserved(seg) {
+    if seg.to_ascii_lowercase().ends_with(".sirpart") {
         return false;
     }
     let mut comps = Path::new(seg).components();
@@ -192,6 +197,8 @@ fn is_valid_segment(seg: &str) -> bool {
 }
 
 /// Validate a single folder name (e.g. `<library>/steamapps/common/<folder>`).
+/// The same names pass where the installed games are read
+/// (`local::is_valid_folder_name`).
 pub fn validate_folder_name(name: &str) -> Result<String> {
     if !is_valid_segment(name) {
         return Err(Error::Format(format!("unsafe folder name: {name:?}")));
@@ -200,7 +207,8 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
 }
 
 /// Validate a relative manifest path (`\` normalized to `/`), allowing only
-/// non-empty `Component::Normal` segments without reserved names or `.sirpart`.
+/// non-empty `Component::Normal` segments without `.sirpart`, and on Windows
+/// without the names it reserves.
 pub fn validate_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') {
         return Err(Error::Format(format!("unsafe manifest path: {rel:?}")));
@@ -850,12 +858,9 @@ mod security_tests {
             "sub/./dot.txt",
             "/abs_escaped.txt",
             r"\abs_escaped.txt",
-            r"C:\evil.dll",
-            "C:evil.dll",
             "bad\0name.txt",
-            "CON",
-            "sub/NUL.txt",
-            "com1.bin",
+            "bad\nname.txt",
+            "sub//twice.txt",
             "game.exe.sirpart",
             "GAME.EXE.SIRPART",
         ] {
@@ -865,6 +870,19 @@ mod security_tests {
             assert!(res.is_err(), "expected {bad:?} to be rejected");
         }
         assert!(!root.join("escaped.txt").exists());
+
+        // Only Windows has a problem with these. Elsewhere they are files like
+        // any other, inside the folder.
+        let names = [r"C:\evil.dll", "C:evil.dll", "CON", "sub/NUL.txt", "com1.bin", "lua/aux.lua", "etc.", "a /b ", "shot 12:30.png"];
+        for name in names {
+            let m = Manifest { depot: 1, gid: 1, files: vec![empty_file(name)], ..Default::default() };
+            let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+            let res = install(cdn.clone(), &dir, vec![job], Arc::new(Progress::default())).await;
+            assert_eq!(res.is_ok(), !cfg!(windows), "{name:?}: {res:?}");
+            assert_eq!(dir.join(name.replace('\\', "/")).is_file(), !cfg!(windows), "{name:?}");
+        }
+        // The same goes for a game's own folder.
+        assert!(["CON", "etc.", "a:b"].iter().all(|name| validate_folder_name(name).is_ok() != cfg!(windows)));
         let _ = fs::remove_dir_all(&root);
     }
 

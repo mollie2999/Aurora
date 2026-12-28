@@ -456,16 +456,17 @@ fn is_windows_reserved(seg: &str) -> bool {
 }
 
 /// True when `name` is a single safe directory entry name (never empty, `.`,
-/// `..`, a path containing `/` or `\`, a drive/ADS `:`, control characters, or
-/// a Windows reserved device name).
+/// `..`, a path containing `/` or `\`, or control characters).
 pub fn is_valid_folder_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." || name.ends_with(' ') || name.ends_with('.') {
+    if name.is_empty() || name == "." || name == ".." {
         return false;
     }
-    if name.contains(['/', '\\', ':', '\0']) || name.chars().any(|c| (c as u32) < 0x20) {
+    if name.contains(['/', '\\', '\0']) || name.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
-    if is_windows_reserved(name) {
+    // Names only Windows can't hold (a trailing dot or space, a drive or
+    // stream colon, CON/NUL/COM1...): fine as Mac and Linux folder names.
+    if cfg!(windows) && (name.ends_with([' ', '.']) || name.contains(':') || is_windows_reserved(name)) {
         return false;
     }
     let mut comps = Path::new(name).components();
@@ -643,7 +644,11 @@ mod tests {
         let apps = lib.join("steamapps");
         fs::create_dir_all(apps.join("common")).unwrap();
 
-        for (idx, bad) in ["..", ".", "", "../outside", "a/b", r"a\b", "C:evil", "/etc", "CON", "trailing."].iter().enumerate() {
+        // Folders that Linux has and Windows can't have: Proton's `c:`, a game called `Name.`
+        let foreign = ["C:evil", "CON", "trailing.", "trailing "];
+        assert!(foreign.iter().all(|name| is_valid_folder_name(name) != cfg!(windows)));
+        let foreign = foreign.iter().filter(|_| cfg!(windows));
+        for (idx, bad) in ["..", ".", "", "../outside", "a/b", r"a\b", "/etc", "a\0b", "a\nb"].iter().chain(foreign).enumerate() {
             assert!(!is_valid_folder_name(bad), "accepted {bad:?}");
             let id = 1000 + idx as u32;
             let state = vdf::Obj::default()

@@ -731,9 +731,9 @@ impl Library {
     }
 
     fn tab_updates(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let branch = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "public".into());
         if let Some(g) = installed {
-            let (build, _) = local::manage::installed_build(g);
+            let (build, installed_branch) = local::manage::installed_build(g);
+            let branch = super::branch_to_get(self.games.get(&app).map_or("", |g| &g.branch), Some(&installed_branch), owned);
             let latest = owned.and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| (b.build_id, b.updated));
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());

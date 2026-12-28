@@ -3241,11 +3241,14 @@ impl Library {
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
+        let installed = ctx.local.games.iter().find(|g| g.app_id == id).map(|g| local::manage::installed_build(g).1);
+        let app = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
+        let branch = branch_to_get(&s.branch, installed.as_deref(), app);
         ctx.send(Command::Install(client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
-            branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
+            branch,
             language,
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
@@ -4554,6 +4557,17 @@ fn merge_activity_times(
     times
 }
 
+/// The version to download: the one the player chose, else the installed one.
+/// Public, if the installed one needs a code (it can't be fetched) or is no
+/// longer offered.
+fn branch_to_get(chosen: &str, installed: Option<&str>, app: Option<&model::OwnedApp>) -> String {
+    if !chosen.is_empty() {
+        return chosen.into();
+    }
+    let offered = |name: &&str| app.is_some_and(|a| a.branches.iter().any(|b| b.name == *name && !b.password));
+    installed.filter(offered).unwrap_or("public").into()
+}
+
 /// Steam's library activity: playing a game counts, and so does acquiring it.
 fn library_activity_times(ctx: &Ctx) -> BTreeMap<AppId, u64> {
     let account = ctx.state.player_games.get(&ctx.state.steam_id)
@@ -5668,6 +5682,18 @@ impl crate::theme_renderer::LibraryHost for Library {
 #[cfg(test)]
 mod themed_library_tests {
     use super::*;
+
+    #[test]
+    fn a_game_stays_on_the_installed_version() {
+        let branch = |name: &str, password| model::Branch { name: name.into(), password, ..Default::default() };
+        let app = model::OwnedApp { branches: vec![branch("public", false), branch("beta", false), branch("staff", true)], ..Default::default() };
+        let get = |chosen, installed| branch_to_get(chosen, installed, Some(&app));
+        assert_eq!(get("", Some("beta")), "beta");
+        assert_eq!(get("public", Some("beta")), "public", "the player's choice counts");
+        assert_eq!(get("", Some("staff")), "public", "this one needs a code");
+        assert_eq!(get("", Some("gone")), "public");
+        assert_eq!(get("", None), "public");
+    }
 
     #[test]
     fn game_page_requests_family_again_after_account_switch() {

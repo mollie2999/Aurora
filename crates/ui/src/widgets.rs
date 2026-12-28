@@ -250,7 +250,10 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
     };
     match result {
         Ok(TexturePoll::Ready { texture }) => (ImageState::Ready, Some(texture)),
-        Ok(TexturePoll::Pending { .. }) => (ImageState::Loading, None),
+        Ok(TexturePoll::Pending { .. }) => {
+            note_pending(ui.ctx());
+            (ImageState::Loading, None)
+        }
         // The picture doesn't exist (404 and friends): no point retrying,
         // and a fallback image can load right away.
         Err(egui::load::LoadError::Loading(e)) if e.starts_with("HTTP 4") => (ImageState::Missing, None),
@@ -275,6 +278,7 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
                 }
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            note_pending(ui.ctx());
             (ImageState::Loading, None)
         }
     }
@@ -753,13 +757,20 @@ pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
+            let state = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps);
+            if let Ok(TexturePoll::Ready { texture }) = state {
                 paint_cover_texture(ui, rect, texture, radius);
                 return true;
             }
+            if state.is_ok() {
+                note_pending(ctx);
+            }
             false
         }
-        Ok(BytesPoll::Pending { .. }) => false,
+        Ok(BytesPoll::Pending { .. }) => {
+            note_pending(ctx);
+            false
+        }
         _ => paint_cover(ui, rect, url, radius),
     }
 }
@@ -769,13 +780,20 @@ pub fn paint_contain_animated(ui: &Ui, rect: Rect, url: &str, align: Align2, max
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
+            let state = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps);
+            if let Ok(TexturePoll::Ready { texture }) = state {
                 paint_contain_texture(ui, rect, texture, align);
                 return true;
             }
+            if state.is_ok() {
+                note_pending(ctx);
+            }
             false
         }
-        Ok(BytesPoll::Pending { .. }) => false,
+        Ok(BytesPoll::Pending { .. }) => {
+            note_pending(ctx);
+            false
+        }
         _ => paint_contain(ui, rect, url, align),
     }
 }
@@ -813,18 +831,43 @@ pub fn picture_fit_width(ui: &mut Ui, t: &Theme, url: &str, width: f32, max_heig
         }
         _ => {
             let (rect, resp) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::click());
+            note_pending(ui.ctx());
             skeleton(ui, t, rect, CornerRadius::ZERO);
             resp
         }
     }
 }
 
-/// Animated loading placeholder.
+/// Where the last pass of this window that waited for a picture is kept.
+/// Each window counts its own passes.
+fn pending_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("picture-pending", ctx.viewport_id()))
+}
+
+/// A picture of this window is still on its way: its placeholders pulse.
+fn note_pending(ctx: &egui::Context) {
+    let (id, pass) = (pending_id(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+}
+
+/// Loading placeholder. It pulses while pictures of the window are on their
+/// way. For a picture that never comes, or data that is late, it stands still,
+/// so an idle window hardly draws; what arrives wakes the window by itself.
 pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius) {
-    let time = ui.input(|i| i.time) as f32;
-    let k = (time * 2.2 + rect.left() * 0.004).sin() * 0.5 + 0.5;
+    let ctx = ui.ctx();
+    let (id, pass) = (pending_id(ctx), ctx.cumulative_pass_nr());
+    // A window that was closed and opened again starts at pass 0.
+    let since = ctx.data(|d| d.get_temp::<u64>(id)).and_then(|last| pass.checked_sub(last));
+    let (k, again) = if since.is_some_and(|passes| passes <= 2) {
+        let time = ui.input(|i| i.time) as f32;
+        // Ten frames a second are smooth enough for this pulse.
+        ((time * 2.2 + rect.left() * 0.004).sin() * 0.5 + 0.5, 100)
+    } else {
+        // Pages ask again when an answer never came, but only while they draw.
+        (0.5, 5000)
+    };
     ui.painter().rect_filled(rect, radius, mix(t.surface, t.surface_hover, k));
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    ctx.request_repaint_after(std::time::Duration::from_millis(again));
 }
 
 /// Placeholder with a title, for apps that have no art.
@@ -1691,6 +1734,58 @@ mod markup_tests {
             });
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn placeholders_pulse_only_while_a_picture_is_on_its_way() {
+        use egui::load::{ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A server that lets us wait, then has no such picture.
+        #[derive(Default)]
+        struct Server(AtomicBool);
+        impl ImageLoader for Server {
+            fn id(&self) -> &str {
+                egui::generate_loader_id!(Server)
+            }
+            fn load(&self, _: &egui::Context, _: &str, _: SizeHint) -> ImageLoadResult {
+                if self.0.load(Ordering::Relaxed) { Err(LoadError::Loading("HTTP 404".into())) } else { Ok(ImagePoll::Pending { size: None }) }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let server = std::sync::Arc::new(Server::default());
+        ctx.add_image_loader(server.clone());
+        let theme = crate::Theme::aurora();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        // How long the window sleeps after some passes.
+        let sleeps = |draw: &dyn Fn(&egui::Ui)| {
+            let mut delay = std::time::Duration::ZERO;
+            for _ in 0..6 {
+                let mut output = ctx.run_ui(Default::default(), |ui| draw(ui));
+                output.textures_delta.clear();
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay.as_millis()
+        };
+        let data = |ui: &egui::Ui| super::skeleton(ui, &theme, rect, egui::CornerRadius::ZERO);
+        let picture = |ui: &egui::Ui| super::image_or_skeleton(ui, &theme, rect, "https://example.com/a.gif", egui::CornerRadius::ZERO);
+        assert_eq!(sleeps(&data), 5000, "a placeholder for data stands still");
+        assert_eq!(sleeps(&picture), 100);
+        assert_eq!(sleeps(&|ui| { picture(ui); data(ui) }), 100);
+        assert_eq!(sleeps(&data), 5000, "nothing is on its way any more");
+        server.0.store(true, Ordering::Relaxed);
+        assert!(sleeps(&picture) > 5000, "a picture that doesn't exist asks for nothing");
+        // Left by a window that was closed and has opened again.
+        let id = super::pending_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, u64::MAX));
+        assert_eq!(sleeps(&data), 5000);
     }
 
     #[test]

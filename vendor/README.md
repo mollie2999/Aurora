@@ -24,6 +24,12 @@ the in-game overlay responsive on Wayland.
   `wl_surface_destroy` on Wayland), and recover from `BadSurface` on
   `swap_buffers` by dropping and recreating the surface instead of exiting.
 
+- `native/glow_integration.rs` `run_viewport`: when egui threw a pass away and
+  another window was painted in the next one, the whole font atlas goes up
+  again. Upstream applies the glyphs of the discarded pass last, over newer
+  ones that the other window has uploaded: a window that opened together with
+  the main one (`--arg=props:620`) lost most of its letters.
+
 ## epaint
 
 - `FontData::lcd` (+ `FontData::lcd(bool)` builder): rasterize this font per

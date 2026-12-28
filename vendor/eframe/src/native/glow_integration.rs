@@ -1008,6 +1008,19 @@ impl GlowWinitRunning<'_> {
         } = full_output;
         pending_deltas.append(textures_delta);
 
+        // Aurora: what a discarded pass put into the font atlas only arrives here, after an
+        // immediate viewport of the next pass has painted, and has uploaded newer glyphs. The old
+        // atlas would go over them and leave holes in every text, so the present one goes up.
+        let font_atlas = egui::TextureId::default();
+        if platform_output.num_completed_passes > 1
+            && glutin.viewports.len() > 1
+            && pending_deltas.set.contains_key(&font_atlas)
+        {
+            let image = integration.egui_ctx.fonts(|fonts| fonts.image());
+            let options = egui::epaint::TextureAtlas::texture_options();
+            pending_deltas.push(font_atlas, egui::epaint::ImageDelta::full(image, options));
+        }
+
         glutin.remove_viewports_not_in(&viewport_output);
 
         let GlutinWindowContext {

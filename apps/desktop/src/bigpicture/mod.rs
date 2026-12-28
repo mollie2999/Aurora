@@ -797,7 +797,7 @@ impl BigPicture {
         if !self.windowed && ctx.input(|i| i.viewport().fullscreen) != Some(true) {
             if now - self.fullscreen_asked > 0.5 {
                 self.fullscreen_asked = now;
-                if ctx.input(|i| i.viewport().maximized) == Some(true) {
+                if !crate::chrome::on_hyprland() && ctx.input(|i| i.viewport().maximized) == Some(true) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 }
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Fullscreen(true));

@@ -1614,13 +1614,15 @@ impl eframe::App for SteamApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min.into()));
             // Main: restore the last size/position/maximized. Sign-in and
             // splash: always small and centered on the main display.
-            if mode == WindowMode::Main && self.prefs.win_maximized {
+            if mode == WindowMode::Main && self.prefs.win_maximized && !crate::chrome::on_hyprland() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                 self.center_window = None;
                 self.pending_size = None;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                if !crate::chrome::on_hyprland() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
                 self.pending_size = Some((size, resizable, 0));
                 // Restore a saved main-window position, else center once the
@@ -1677,7 +1679,7 @@ impl eframe::App for SteamApp {
                 }
                 self.pending_size = None;
             } else {
-                if maximized {
+                if maximized && !crate::chrome::on_hyprland() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 } else if tries % 10 == 9 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));

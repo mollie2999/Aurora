@@ -40,6 +40,13 @@ pub fn drag_area(ui: &mut Ui, rect: Rect, can_maximize: bool) {
     }
 }
 
+/// Hyprland reports every window as maximized, and takes each wish about that as
+/// a switch: `Maximized(false)` maximizes a window that isn't.
+pub fn on_hyprland() -> bool {
+    static HYPRLAND: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_lowercase().contains("hyprland")));
+    *HYPRLAND
+}
+
 pub fn toggle_maximized(ctx: &egui::Context) {
     let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));

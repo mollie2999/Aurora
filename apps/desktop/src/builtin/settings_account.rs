@@ -32,6 +32,8 @@ enum FamilyConfirm {
 pub struct AccountPages {
     pub view: AccountView,
     license_filter: String,
+    /// The heights of the lines of the licenses, for that filter and width.
+    license_heights: ((String, f32), Vec<f32>),
     shared_filter: String,
     /// Loads already asked for this visit: security, purchases, licenses, family.
     asked: [bool; 4],
@@ -53,6 +55,7 @@ impl Default for AccountPages {
         Self {
             view: AccountView::Home,
             license_filter: String::new(),
+            license_heights: Default::default(),
             shared_filter: String::new(),
             asked: [false; 4],
             loading_more: false,
@@ -334,12 +337,29 @@ impl AccountPages {
         row(ui, t, &WIDTHS, false, |i, ui| {
             ui.label(w::text_bold([t!("DATE"), t!("ITEM"), t!("ACQUISITION METHOD")][i], 10.5, t.text_faint));
         });
+        // An old account has thousands of them: a line out of sight only takes the height it had.
+        let size = (needle.clone(), ui.available_width());
+        if self.license_heights.0 != size {
+            self.license_heights = (size, Vec::new());
+        }
         for (n, l) in list.iter().filter(|l| needle.is_empty() || l.name.to_lowercase().contains(&needle)).enumerate() {
-            row(ui, t, &WIDTHS, n % 2 == 0, |i, ui| match i {
+            let known = self.license_heights.1.get(n).copied();
+            if let Some(height) = known {
+                let size = vec2(ui.available_width(), height);
+                if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+                    ui.allocate_space(size);
+                    continue;
+                }
+            }
+            let height = row(ui, t, &WIDTHS, n % 2 == 0, |i, ui| match i {
                 0 => wrapped(ui, w::text(&l.date, 12.5, t.text_dim)),
                 1 => wrapped(ui, w::text(&l.name, 13.0, t.text)),
                 _ => wrapped(ui, w::text(&l.method, 12.5, t.text_dim)),
-            });
+            }).height();
+            match known {
+                Some(_) => self.license_heights.1[n] = height,
+                None => self.license_heights.1.push(height),
+            }
         }
     }
 

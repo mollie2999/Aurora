@@ -31,8 +31,12 @@ fn manifest_file(game: &InstalledGame) -> PathBuf {
 }
 
 pub fn installed_depots(game: &InstalledGame) -> Vec<InstalledDepot> {
-    let Ok(text) = fs::read_to_string(manifest_file(game)) else { return Vec::new() };
-    let Ok(doc) = vdf::parse(&text) else { return Vec::new() };
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, u64, Vec<InstalledDepot>)>>> = std::sync::Mutex::new(None);
+    cached_read(&CACHE, &manifest_file(game), parse_installed_depots)
+}
+
+fn parse_installed_depots(text: Option<String>) -> Vec<InstalledDepot> {
+    let Some(doc) = text.and_then(|t| vdf::parse(&t).ok()) else { return Vec::new() };
     let Some(depots) = doc.path(&["AppState", "InstalledDepots"]) else { return Vec::new() };
     depots
         .iter()

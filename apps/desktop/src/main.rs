@@ -155,6 +155,17 @@ fn init_logging() {
     let file = open_log_file(&dir);
     let to_file = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)).with_filter(filter()));
     tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter())).with(to_file).init();
+    log_panics();
+}
+
+/// A crash leaves its reason and its place in the log too: most players
+/// start Aurora without a terminal that would show them.
+fn log_panics() {
+    let earlier = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("{info}");
+        earlier(info);
+    }));
 }
 
 #[cfg(all(test, unix))]
@@ -181,5 +192,39 @@ mod log_tests {
         assert!(super::open_log_file(&dir).is_none());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_crash_is_in_the_log() {
+        let (log, earlier) = (Log::default(), Arc::new(Mutex::new(String::new())));
+        let (writer, seen) = (log.clone(), earlier.clone());
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| seen.lock().unwrap().push_str(&info.to_string())));
+        super::log_panics();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        // The log of this thread alone; other tests go on beside this one.
+        let crash = tracing::subscriber::with_default(subscriber, || std::panic::catch_unwind(|| panic!("the picture has no size")));
+        std::panic::set_hook(before);
+        assert!(crash.is_err());
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("ERROR") && text.contains("the picture has no size") && text.contains("main.rs:"), "{text}");
+        assert!(earlier.lock().unwrap().contains("the picture has no size"), "the hook from before runs too");
     }
 }

@@ -207,7 +207,11 @@ fn validate_https_url(url: &str) -> Result<reqwest::Url, String> {
     if url.is_empty() || url.contains('\\') || url.chars().any(|c| c.is_control()) {
         return Err("invalid Workshop item URL".into());
     }
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid Workshop item URL: {e}"))?;
+    let mut parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid Workshop item URL: {e}"))?;
+    // Some older items have an http address. Their file only comes over HTTPS.
+    if parsed.scheme() == "http" {
+        parsed.set_scheme("https").map_err(|()| "invalid Workshop item URL")?;
+    }
     if parsed.scheme() != "https" {
         return Err("refusing non-HTTPS Workshop item URL".into());
     }
@@ -376,29 +380,20 @@ mod legacy_tests {
     use super::*;
 
     #[test]
-    fn legacy_item_rejects_plaintext_http() {
+    fn legacy_item_never_asks_in_clear_text() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let hit_srv = hit.clone();
-            let srv = tokio::spawn(async move {
-                if let Ok((mut sock, _)) = tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept()).await.unwrap_or(Err(std::io::Error::other("timeout"))) {
-                    hit_srv.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest").await;
-                }
-            });
+            let (addr, first) = crate::cloud::first_bytes_sent().await;
 
             let dir = std::env::temp_dir().join(format!("sir-ws-http-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let url = format!("http://{addr}/item.bin");
             let res = legacy_item(&url, r"sub\mod.pak", &[], &dir).await;
-            let _ = srv.await;
+            let first = first.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
 
-            assert!(res.is_err(), "legacy_item accepted plaintext HTTP URL!");
-            assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "legacy_item connected over plaintext HTTP!");
+            assert!(res.is_err(), "a server without TLS gave an item");
+            assert_eq!(first.first(), Some(&0x16), "not a TLS handshake: {first:?}");
         });
     }
 
@@ -413,7 +408,7 @@ mod legacy_tests {
         assert_eq!(safe_legacy_filename("CON.zip"), "item");
 
         assert!(validate_https_url("https://steamuserimages-a.akamaihd.net/ugc/123/mod.zip").is_ok());
-        assert!(validate_https_url("http://steamuserimages-a.akamaihd.net/ugc/123/mod.zip").is_err());
+        assert_eq!(validate_https_url("http://steamuserimages-a.akamaihd.net/ugc/123/mod.zip").unwrap().as_str(), "https://steamuserimages-a.akamaihd.net/ugc/123/mod.zip");
         assert!(validate_https_url("file:///etc/passwd").is_err());
         assert!(validate_https_url("https://user:pass@example.com/mod.zip").is_err());
 

@@ -308,7 +308,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         }
 
         // Plan: which files need work, and where each chunk comes from.
-        let mut files: Vec<(PathBuf, String, FileEntry)> = Vec::new();
+        let mut files: Vec<(PathBuf, String, FileEntry, usize)> = Vec::new();
         let mut work: Vec<Work> = Vec::new();
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
@@ -356,7 +356,20 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     continue;
                 }
                 let idx = files.len();
+                // What an earlier attempt left of this file: the chunks that
+                // are there already don't come over the network again.
+                let part = part_path(&path);
+                let begun = fs::symlink_metadata(&part).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size);
+                let mut left = 0;
                 for c in &f.chunks {
+                    if progress_plan.cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    if begun && read_range(&part, c.offset, c.size as usize).is_some_and(|d| chunk::verify(&d, &c.sha)) {
+                        progress_plan.disk_done.fetch_add(c.size as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                    left += 1;
                     let reuse_from = if c.sha.len() == 20 {
                         old_chunks.get(c.sha.as_slice()).cloned()
                     } else {
@@ -367,13 +380,13 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     }
                     work.push(Work { file: idx, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from });
                 }
-                files.push((path, f.name.clone(), f.clone()));
+                files.push((path, f.name.clone(), f.clone(), left));
             }
         }
         progress_plan.files_total.store(files.len(), Ordering::Relaxed);
 
         // Pre-allocate partial files.
-        for (path, rel, f) in &files {
+        for (path, rel, f, _) in &files {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -383,9 +396,9 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             let file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
             file.set_len(f.size)?;
         }
-        // Empty files are complete immediately.
-        for (path, rel, f) in &files {
-            if f.chunks.is_empty() {
+        // Files that need no chunk (empty, or all of it was there) are complete immediately.
+        for (path, rel, _, left) in &files {
+            if *left == 0 {
                 resolve_inside(dir, rel)?;
                 finish_file(path)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
@@ -399,7 +412,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     let remaining: Arc<Vec<AtomicUsize>> = Arc::new(
         files
             .iter()
-            .map(|(_, _, f)| AtomicUsize::new(if f.chunks.is_empty() { usize::MAX } else { f.chunks.len() }))
+            .map(|(_, _, _, left)| AtomicUsize::new(if *left == 0 { usize::MAX } else { *left }))
             .collect(),
     );
 
@@ -468,7 +481,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                let (path, rel, _) = &files[file_idx];
+                let (path, rel, ..) = &files[file_idx];
                 let handle = {
                     let existing = open_handles.lock().unwrap().get(&file_idx).cloned();
                     match existing {
@@ -936,6 +949,36 @@ mod security_tests {
         let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_file_goes_on_from_the_chunks_that_are_there() {
+        let root = std::env::temp_dir().join(format!("sir-parts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| FileEntry {
+            size: 8,
+            sha: Sha1::digest(b"aaaabbbb").to_vec(),
+            chunks: [(&b"aaaa"[..], 0), (b"bbbb", 4)].map(|(d, offset)| Chunk { sha: Sha1::digest(d).to_vec(), offset, size: 4, compressed: 3 }).to_vec(),
+            ..empty_file(name)
+        };
+        // No server: only what is on the disk can be used.
+        let run = async |name: &str| {
+            let manifest = Manifest { depot: 1, gid: 1, files: vec![entry(name)], ..Default::default() };
+            let progress = Arc::new(Progress::default());
+            let done = install(Arc::new(Cdn::new(vec![])), &dir, vec![DepotJob { depot: 1, manifest, key: vec![0; 32], old: None }], progress.clone()).await;
+            (done.is_ok(), progress.download_total.load(Ordering::Relaxed), progress.disk_done.load(Ordering::Relaxed))
+        };
+        fs::write(dir.join("whole.pak.sirpart"), b"aaaabbbb").unwrap();
+        assert_eq!(run("whole.pak").await, (true, 0, 8));
+        assert_eq!(fs::read(dir.join("whole.pak")).unwrap(), b"aaaabbbb");
+        fs::write(dir.join("half.pak.sirpart"), b"aaaa\0\0\0\0").unwrap();
+        assert_eq!(run("half.pak").await, (false, 3, 4), "one chunk is left to fetch");
+        // Left over from a version of another size.
+        fs::write(dir.join("other.pak.sirpart"), b"aaaa").unwrap();
+        assert_eq!(run("other.pak").await, (false, 6, 0));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -8,6 +8,7 @@
 //!   interrupted install never leaves a half-written game file.
 
 use crate::cdn::Cdn;
+use crate::limit::Limiter;
 use crate::manifest::{Chunk, FileEntry, Manifest};
 use crate::{Error, Result, chunk, crypto};
 use futures_util::StreamExt;
@@ -18,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub struct DepotJob {
@@ -47,8 +48,8 @@ pub struct Progress {
     /// Bytes actually written to disk (not files found already complete),
     /// for an honest disk speed.
     pub written: AtomicU64,
-    /// KB/s, 0 = unlimited.
-    pub limit_kbps: AtomicU64,
+    /// The speed limit, shared with any other download running.
+    pub limiter: Arc<Limiter>,
     /// Parallel chunk downloads.
     pub concurrency: AtomicU32,
     pub phase: std::sync::Mutex<Phase>,
@@ -409,7 +410,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     // files use positional writes (`pwrite`/`seek_write`) instead of open+close per chunk.
     let open_handles: Arc<Mutex<HashMap<usize, Arc<File>>>> = Arc::new(Mutex::new(HashMap::new()));
     let reused = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
     let writes = Arc::new(Semaphore::new(concurrency));
@@ -453,11 +453,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                         }
                         None => {
                             progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
-                            download(&cdn, &w, &progress, started).await?
+                            download(&cdn, &w, &progress).await?
                         }
                     }
                 }
-                None => download(&cdn, &w, &progress, started).await?,
+                None => download(&cdn, &w, &progress).await?,
             };
             let data_len = data.len() as u64;
             let file_idx = w.file;
@@ -566,9 +566,10 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     Ok(report)
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) -> Result<Vec<u8>> {
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
+        wait_for_limit(progress, w.chunk.compressed as u64).await?;
         let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
         let len = raw.len() as u64;
         let key = w.key.clone();
@@ -586,8 +587,7 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
         match decoded {
             Ok(Some(data)) => {
-                let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                throttle(progress, total, started).await;
+                progress.downloaded.fetch_add(len, Ordering::Relaxed);
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -597,16 +597,21 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
     Err(last.unwrap_or(Error::NoServers))
 }
 
-/// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
-    let limit = progress.limit_kbps.load(Ordering::Relaxed);
-    if limit == 0 {
-        return;
-    }
-    let should_take = Duration::from_secs_f64(total as f64 / (limit as f64 * 1024.0));
-    let took = started.elapsed();
-    if should_take > took {
-        tokio::time::sleep(should_take - took).await;
+/// Hold the next request back until the speed limit allows it. A pause or
+/// cancel while waiting takes effect before anything more is requested.
+async fn wait_for_limit(progress: &Progress, bytes: u64) -> Result<()> {
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if progress.paused.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        match progress.limiter.try_take(bytes) {
+            Ok(()) => return Ok(()),
+            Err(wait) => tokio::time::sleep(wait).await,
+        }
     }
 }
 
@@ -937,5 +942,23 @@ mod security_tests {
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_limit_honours_pause_and_cancel() {
+        let progress = Arc::new(Progress { limiter: Arc::new(Limiter::new(1)), ..Default::default() });
+        // Paused: nothing is claimed from the limit.
+        progress.paused.store(true, Ordering::Relaxed);
+        assert!(tokio::time::timeout(Duration::from_millis(300), wait_for_limit(&progress, 1 << 20)).await.is_err());
+        progress.paused.store(false, Ordering::Relaxed);
+        wait_for_limit(&progress, 1 << 20).await.unwrap();
+        // Now in debt for a long while: a cancel still ends the wait.
+        let waiting = tokio::spawn({
+            let progress = progress.clone();
+            async move { wait_for_limit(&progress, 1 << 20).await }
+        });
+        progress.cancel.store(true, Ordering::Relaxed);
+        let ended = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap();
+        assert!(matches!(ended, Err(Error::Cancelled)));
     }
 }

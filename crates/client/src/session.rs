@@ -537,7 +537,8 @@ struct Online {
     licenses: Vec<pics::License>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
-    limit_kbps: u64,
+    /// Every download goes through this, so a limit change reaches them all.
+    limiter: std::sync::Arc<depot::Limiter>,
     concurrency: u32,
     refresh_token: String,
     /// Short-lived web token for steamcommunity.com (memory only).
@@ -679,7 +680,7 @@ async fn online(
         licenses: Vec::new(),
         verifying: HashMap::new(),
         active: None,
-        limit_kbps: 0,
+        limiter: Default::default(),
         concurrency: 16,
         refresh_token: account.refresh_token.clone(),
         web: Default::default(),
@@ -1735,11 +1736,8 @@ async fn online(
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
                 Some(Command::DownloadLimits { limit_kbps, concurrency }) => {
-                    st.limit_kbps = limit_kbps;
+                    st.limiter.set(limit_kbps);
                     st.concurrency = concurrency.clamp(1, 64);
-                    if let Some((_, p)) = &st.active {
-                        p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
-                    }
                 }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, sink),
                 Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
@@ -2445,8 +2443,7 @@ impl Online {
         };
         self.active_req = Some(req.clone());
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
-        let progress = std::sync::Arc::new(depot::Progress::default());
-        progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
+        let progress = std::sync::Arc::new(depot::Progress { limiter: self.limiter.clone(), ..Default::default() });
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.active = Some((app_id, progress.clone()));
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
@@ -2610,7 +2607,7 @@ impl Online {
     fn workshop_options(&self) -> crate::workshop::SyncOptions {
         crate::workshop::SyncOptions {
             concurrency: self.concurrency,
-            limit_kbps: self.limit_kbps,
+            limiter: self.limiter.clone(),
             preferred_host: self.download_host.clone(),
         }
     }

@@ -111,8 +111,9 @@ pub struct State {
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
-    /// `None` until PICS has answered.
+    /// The saved library may arrive before Steam answers.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
+    pub apps_fresh: bool,
     pub friends: HashMap<SteamId, Relationship>,
     pub personas: HashMap<SteamId, Persona>,
     /// Conversations by friend, oldest message first.
@@ -445,7 +446,8 @@ impl State {
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
-            Event::Apps(apps) => {
+            Event::Apps { apps, fresh } => {
+                self.apps_fresh = *fresh;
                 for a in apps.iter() {
                     for path in &a.art {
                         model::art::remember(a.app_id, path);
@@ -962,6 +964,11 @@ impl State {
     /// True if the friend sent a typing notice in the last 8 seconds.
     pub fn is_typing(&self, id: SteamId) -> bool {
         self.typing.get(&id).is_some_and(|t| now().saturating_sub(*t) < 8)
+    }
+
+    /// Local manifests can belong to another account. Check ownership once Steam confirms the library.
+    pub fn allows_local_update(&self, id: AppId) -> bool {
+        !self.apps_fresh || self.apps.as_ref().is_some_and(|apps| apps.contains_key(&id))
     }
 
     pub fn app_name(&self, id: AppId) -> Option<&str> {

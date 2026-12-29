@@ -73,7 +73,7 @@ fn main() {
             }
             Event::Badges { result, .. } => println!("badges: {:?}", result.map(|b| (b.level, b.xp, b.next, b.progress, b.items.len(), b.items.first().map(|x| (x.title.clone(), x.detail.clone(), x.icon.is_some()))))),
             Event::Comments { result, .. } => println!("comments: {:?}", result.map(|c| (c.total, c.items.len(), c.items.first().map(|x| (x.name.clone(), x.time, x.avatar.is_some(), x.html.chars().count()))))),
-            Event::Apps(apps) => {
+            Event::Apps { apps, .. } => {
                 for a in apps.iter().filter(|a| a.parent == Some(570) || a.parent == Some(4204530) || a.parent == Some(252490)) {
                     println!("dlc of {:?}: {} {} kind={} store_assets={} art={:?}", a.parent, a.app_id, a.name, a.kind, a.store_assets, a.art);
                 }

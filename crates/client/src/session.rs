@@ -496,6 +496,16 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
 /// How often to ask Steam for new game builds while signed in.
 const LIBRARY_REFRESH: Duration = Duration::from_secs(60 * 60);
 
+fn missing_app_error(app_id: AppId, library_loaded: bool, link: Link, loading_message: &str) -> String {
+    if library_loaded {
+        format!("This account does not own app {app_id}.")
+    } else if link == Link::Offline {
+        "Cannot launch this app while offline: it is not in your cached library.".into()
+    } else {
+        loading_message.into()
+    }
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     conn: Connection,
@@ -744,7 +754,7 @@ async fn online(
         if let Some(cache) = offline::load_account(me).filter(|c| !c.apps.is_empty()) {
             tracing::info!("showing the saved library ({} apps) while Steam sends the current one", cache.apps.len());
             st.apps = cache.apps.iter().map(|a| (a.app_id, a.clone())).collect();
-            sink(Event::Apps(cache.apps));
+            sink(Event::Apps { apps: cache.apps, fresh: false });
         }
         // Play time and stats from an earlier offline run go to Steam now.
         st.flush_offline(sink);
@@ -1847,7 +1857,7 @@ async fn online(
             },
             Some(apps) = apps_rx.recv() => {
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
-                sink(Event::Apps(apps));
+                sink(Event::Apps { apps, fresh: true });
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
                     st.apps_fresh = true;
@@ -2440,7 +2450,7 @@ impl Online {
         let Some(req) = next else { return };
         let app_id = req.app_id;
         let Some(app) = self.apps.get(&app_id).cloned() else {
-            let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
+            let _ = done.send((app_id, Err(format!("This account does not own app {app_id}."))));
             return;
         };
         self.active_req = Some(req.clone());
@@ -3286,7 +3296,8 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.apps.get(&app_id) else {
-            sink(Event::Error("Library is still loading, try again in a moment".into()));
+            let error = missing_app_error(app_id, self.apps_fresh, self.link, "Library is still loading, try again in a moment");
+            sink(Event::Error(error));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {
@@ -4176,7 +4187,7 @@ impl Online {
         sink(Event::Link(Link::Offline));
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         sink(Event::AccountInfo { persona_name: name, country: cache.country });
-        sink(Event::Apps(cache.apps));
+        sink(Event::Apps { apps: cache.apps, fresh: false });
         sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
         sink(Event::Personas(self.personas.values().cloned().collect()));
     }
@@ -4570,6 +4581,38 @@ mod invite_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_app_reports_loading_offline_or_unowned() {
+        let loading = "Library is still loading, try again in a moment";
+        let offline = "Cannot launch this app while offline: it is not in your cached library.";
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Online, loading), loading);
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Reconnecting { attempt: 1, retry_in: 5 }, loading), loading);
+        assert_eq!(super::missing_app_error(223850, false, crate::Link::Offline, loading), offline);
+        assert_eq!(super::missing_app_error(223850, true, crate::Link::Online, loading), "This account does not own app 223850.");
+        assert_eq!(super::missing_app_error(223850, true, crate::Link::Offline, loading), "This account does not own app 223850.");
+    }
+
+    #[test]
+    fn local_updates_wait_for_steam_before_filtering_unowned_manifests() {
+        let mut state = crate::State::default();
+        assert!(state.allows_local_update(223850));
+        let apps = vec![model::OwnedApp { app_id: 42, ..Default::default() }];
+        state.apply(&crate::Event::Apps { apps: apps.clone(), fresh: false });
+        assert!(state.allows_local_update(223850));
+        state.apply(&crate::Event::Apps { apps, fresh: true });
+        assert!(state.allows_local_update(42));
+        assert!(!state.allows_local_update(223850));
+    }
+
+    #[test]
+    fn only_a_confirmed_empty_library_hides_all_local_updates() {
+        let mut state = crate::State::default();
+        state.apply(&crate::Event::Apps { apps: Vec::new(), fresh: false });
+        assert!(state.allows_local_update(42));
+        state.apply(&crate::Event::Apps { apps: Vec::new(), fresh: true });
+        assert!(!state.allows_local_update(42));
+    }
+
     #[test]
     fn cloud_operations_share_a_lock_only_for_the_same_account_and_app() {
         let guard = super::cloud_lock(10, 20).try_lock_owned().unwrap();

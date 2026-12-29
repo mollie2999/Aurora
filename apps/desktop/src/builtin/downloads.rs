@@ -162,7 +162,10 @@ impl Extension for Downloads {
                 let updates = ctx.with_ext::<super::library::Library, _>("library", |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
                 // Games already downloading or queued are listed above, not here.
                 let busy = |id: model::AppId| running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
-                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| (matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.iter().any(|u| u.0 == g.app_id)) && !busy(g.app_id)).collect();
+                let mut queue: Vec<_> = ctx.local.games.iter()
+                    .filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.iter().any(|u| u.0 == g.app_id))
+                    .filter(|g| ctx.state.allows_local_update(g.app_id) && !busy(g.app_id))
+                    .collect();
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                 w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
                 if queue.is_empty() {

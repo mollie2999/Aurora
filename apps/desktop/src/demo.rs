@@ -64,7 +64,7 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
         Event::AccountInfo { persona_name: "You".into(), country: "US".into() },
         Event::Level(27),
         Event::Licenses { count: apps.len() },
-        Event::Apps(apps),
+        Event::Apps { apps, fresh: true },
         Event::Friends((0..friends.len()).map(|i| (BASE + 100 + i as u64, Relationship::Friend)).collect()),
         Event::Personas(personas),
     ];

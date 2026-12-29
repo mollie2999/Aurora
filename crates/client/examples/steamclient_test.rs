@@ -31,7 +31,7 @@ fn main() {
         match e {
             Event::LoggedIn { steam_id, .. } => println!("signed in as {steam_id}"),
             Event::LoginFailed(e) => panic!("login failed: {e}"),
-            Event::Apps(apps) => {
+            Event::Apps { apps, .. } => {
                 match apps.iter().find(|a| a.app_id == app_id) {
                     Some(a) => {
                         println!("{} ({app_id}) is in the library: {:?} categories {:?}", a.name, client::launch_mode(a, &dir), a.categories);

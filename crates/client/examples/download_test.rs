@@ -27,7 +27,7 @@ fn main() {
         match e {
             Event::LoggedIn { .. } => println!("signed in"),
             Event::LoginFailed(e) => panic!("login failed: {e}"),
-            Event::Apps(apps) => {
+            Event::Apps { apps, .. } => {
                 // Smallest game with Windows content.
                 let best = apps
                     .iter()

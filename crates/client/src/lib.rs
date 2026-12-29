@@ -597,7 +597,8 @@ pub enum Event {
     AccountInfo { persona_name: String, country: String },
     /// Number of licenses; owned apps follow in [`Event::Apps`].
     Licenses { count: usize },
-    Apps(Vec<OwnedApp>),
+    /// Only a fresh list from Steam confirms ownership.
+    Apps { apps: Vec<OwnedApp>, fresh: bool },
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
     /// Personas whose details changed (friends and yourself).

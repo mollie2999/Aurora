@@ -890,12 +890,12 @@ fn appearance(
                 let name = m.meta.name.clone();
                 let values = st.manager.load_option_values(&id);
                 let opts: Vec<(String, themes::ThemeOption)> = m.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                Some((id, name, values, opts))
+                Some((id, name, values, opts, m.native.is_some()))
             }
         })
     };
 
-    if let Some((theme_id, theme_name, values, options)) = active_options {
+    if let Some((theme_id, theme_name, values, options, native)) = active_options {
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.label(w::text_semibold(format!("{theme_name} Options"), 15.0, t.text));
@@ -947,6 +947,17 @@ fn appearance(
                         OptionKind::Select => {
                             let selected = current.as_str().unwrap_or("");
                             ui.horizontal_wrapped(|ui| {
+                                if native && opt.is_native_accent() {
+                                    let mut rgb = [t.accent.r(), t.accent.g(), t.accent.b()];
+                                    if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Custom accent color").changed() {
+                                        let [r, g, b] = rgb;
+                                        ctx.act(Action::SetThemeOption {
+                                            theme_id: theme_id.clone(),
+                                            key: key.clone(),
+                                            value: format!("#{r:02X}{g:02X}{b:02X}"),
+                                        });
+                                    }
+                                }
                                 for choice in opt.choices.iter().rev() {
                                     if w::chip(ui, t, &choice.label, choice.value == selected).clicked() {
                                         ctx.act(Action::SetThemeOption {

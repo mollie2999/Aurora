@@ -50,12 +50,14 @@ pub enum NativeAccent {
     Pink,
     Purple,
     Slate,
+    Custom([u8; 3]),
 }
 
 impl NativeAccent {
     pub fn color(self) -> Option<Color32> {
         let rgb = match self {
             Self::System => return None,
+            Self::Custom([r, g, b]) => return Some(Color32::from_rgb(r, g, b)),
             Self::Blue => 0x3584e4,
             Self::Teal => 0x2190a4,
             Self::Green => 0x3a944a,
@@ -114,7 +116,7 @@ impl NativeThemeConfig {
             colors.apply_to(&mut theme);
         }
         let native_index = match self.accent {
-            NativeAccent::System => None,
+            NativeAccent::System | NativeAccent::Custom(_) => None,
             NativeAccent::Blue => Some(0),
             NativeAccent::Teal => Some(1),
             NativeAccent::Green => Some(2),
@@ -137,15 +139,31 @@ impl NativeThemeConfig {
             .unwrap_or_else(|| NativeAccent::Blue.color().unwrap());
         theme.accent = accent;
         theme.accent_2 = accent;
-        theme.on_accent = Color32::WHITE;
+        let custom = matches!(self.accent, NativeAccent::Custom(_));
+        theme.on_accent = if custom {
+            let luminance = ui::theme::relative_luminance(accent);
+            let black_contrast = (luminance + 0.05) / 0.05;
+            let white_contrast = 1.05 / (luminance + 0.05);
+            if black_contrast > white_contrast {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            }
+        } else {
+            Color32::WHITE
+        };
         if let Some(library) = appearance.library {
             let colors = if dark { library.dark } else { library.light };
-            let accent_text = library
-                .accents
-                .iter()
-                .find(|colors| colors[0] == accent)
-                .map(|colors| colors[if dark { 2 } else { 1 }])
-                .unwrap_or(colors.accent_text);
+            let accent_text = if custom {
+                theme.custom_accent_text()
+            } else {
+                library
+                    .accents
+                    .iter()
+                    .find(|colors| colors[0] == accent)
+                    .map(|colors| colors[if dark { 2 } else { 1 }])
+                    .unwrap_or(colors.accent_text)
+            };
             theme.native_metrics = Some(ui::native_style::NativeControlMetrics {
                 min_height: library.button_min_height,
                 padding: library.button_padding,
@@ -601,6 +619,92 @@ fn parse_accent(raw: &str) -> Option<Color32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_accent_preserves_legacy_names_and_round_trips_custom_rgb() {
+        let legacy: NativeThemeConfig = toml::from_str("accent = 'purple'").unwrap();
+        assert_eq!(legacy.accent, NativeAccent::Purple);
+        assert_eq!(serde_json::to_string(&legacy.accent).unwrap(), r#""purple""#);
+        let system: NativeThemeConfig = serde_json::from_str(r#"{"accent":"system"}"#).unwrap();
+        assert_eq!(system, NativeThemeConfig::default());
+
+        let custom = NativeThemeConfig {
+            accent: NativeAccent::Custom([16, 16, 64]),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let toml = toml::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<NativeThemeConfig>(&json).unwrap(), custom);
+        assert_eq!(toml::from_str::<NativeThemeConfig>(&toml).unwrap(), custom);
+    }
+
+    #[test]
+    fn only_pure_accent_choices_allow_custom_colors() {
+        let mut manifest = crate::ThemeManifest::parse(include_str!(
+            "../../../docs/examples/adwaita/theme.toml"
+        ))
+        .unwrap();
+        let option = manifest.options.get_mut("accent").unwrap();
+        assert!(option.is_native_accent());
+
+        let bundle = option.choices[0].overrides.as_mut().unwrap();
+        bundle.native.as_mut().unwrap().color_scheme = Some(NativeColorScheme::Dark);
+        assert!(!option.is_native_accent());
+
+        let bundle = option.choices[0].overrides.as_mut().unwrap();
+        bundle.native.as_mut().unwrap().color_scheme = None;
+        bundle.layout_file = Some("alternate.toml".into());
+        assert!(!option.is_native_accent());
+    }
+
+    #[test]
+    fn adwaita_hex_option_chooses_contrasting_foreground() {
+        let manifest = crate::ThemeManifest::parse(include_str!(
+            "../../../docs/examples/adwaita/theme.toml"
+        ))
+        .unwrap();
+        for (hex, foreground) in [
+            ("#FFFF00", Color32::BLACK),
+            ("#101040", Color32::WHITE),
+            ("#757575", Color32::WHITE),
+            ("#767676", Color32::BLACK),
+        ] {
+            let options = std::collections::BTreeMap::from([
+                ("accent".into(), crate::OptionValue::Text(hex.into())),
+            ]);
+            let theme = manifest.resolve_tokens(&options).theme;
+            assert_eq!(theme.accent, crate::parse_hex_color(hex).unwrap());
+            assert_eq!(theme.accent_2, theme.accent);
+            assert_eq!(theme.on_accent, foreground);
+        }
+    }
+
+    #[test]
+    fn custom_accent_text_is_tinted_and_readable_on_both_palettes() {
+        for dark in [false, true] {
+            for rgb in [[255, 255, 0], [16, 16, 64]] {
+                let theme = NativeThemeConfig {
+                    accent: NativeAccent::Custom(rgb),
+                    ..Default::default()
+                }
+                .resolve(NativeAppearance {
+                    dark: Some(dark),
+                    ..Default::default()
+                });
+                let text = theme.accent_text();
+                assert_ne!(text.r(), text.b());
+                let fg = ui::theme::relative_luminance(text);
+                let fill = ui::theme::relative_luminance(theme.accent);
+                let bg = ui::theme::relative_luminance(theme.bg);
+                if (fill.max(bg) + 0.05) / (fill.min(bg) + 0.05) >= 4.5 {
+                    assert_eq!(text, theme.accent);
+                } else {
+                    assert!(if dark { fg > fill } else { fg < fill });
+                }
+                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+            }
+        }
+    }
 
     #[test]
     fn gsettings_values_reject_unknown_values_instead_of_inventing_preferences() {

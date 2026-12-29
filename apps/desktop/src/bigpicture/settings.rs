@@ -972,8 +972,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         }
                         themes::OptionKind::Select if !opt.choices.is_empty() => {
                             let cur_val = current.as_str().unwrap_or("");
-                            let idx = opt.choices.iter().position(|c| c.value == cur_val).unwrap_or(0);
-                            let label_shown = opt.choices[idx].label.clone();
+                            let selected = opt.choices.iter().position(|c| c.value == cur_val);
+                            let idx = selected.unwrap_or(0);
+                            let label_shown = if selected.is_none() && cur_val.starts_with('#') {
+                                t!("Custom").to_string()
+                            } else {
+                                opt.choices[idx].label.clone()
+                            };
                             let choices: Vec<String> = opt.choices.iter().map(|c| c.value.clone()).collect();
                             let tid = theme_id.clone();
                             let k = opt_key.clone();

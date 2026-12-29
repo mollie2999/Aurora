@@ -2743,3 +2743,9 @@
 "Hidden by your store preferences" = "已根据你的商店偏好隐藏"
 "{n} results hidden by your store preferences." = "已根据你的商店偏好隐藏 {n} 个结果。"
 "Page {page}" = "第 {page} 页"
+
+# Overlay screenshots
+"Screenshot task stopped unexpectedly" = "截图任务意外停止"
+"Game disconnected during capture" = "截图期间游戏已断开连接"
+"The game could not capture or save the frame." = "游戏无法捕获或保存画面。"
+"Screenshots require the in-game overlay." = "截图需要启用游戏内覆盖界面。"

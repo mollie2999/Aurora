@@ -2745,3 +2745,9 @@
 "Hidden by your store preferences" = "Masqué par vos préférences du Magasin"
 "{n} results hidden by your store preferences." = "{n} résultats masqués par vos préférences du Magasin."
 "Page {page}" = "Page {page}"
+
+# Overlay screenshots
+"Screenshot task stopped unexpectedly" = "La tâche de capture d'écran s'est arrêtée de manière inattendue"
+"Game disconnected during capture" = "Le jeu s'est déconnecté pendant la capture"
+"The game could not capture or save the frame." = "Le jeu n'a pas pu capturer ou enregistrer l'image."
+"Screenshots require the in-game overlay." = "Les captures d'écran nécessitent l'overlay en jeu."

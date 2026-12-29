@@ -153,6 +153,12 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// Keep the clear ahead of TakeScreenshot even if the writer is stalled.
+    pub fn clear_for_screenshot(&self, pixels_per_point: f32) -> bool {
+        let frame = ToGame::Frame { pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] };
+        self.to_game.push_reliable(frame.encode(), true)
+    }
+
     /// Queue a message; false once the game is gone.
     /// Mesh-only frames coalesce into a single latest-frame slot so a stalled
     /// game never causes unbounded memory growth.
@@ -558,6 +564,21 @@ mod tests {
         delete_screenshot(&saved).unwrap();
         assert!(list_screenshots(&root, 12345, 553850).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn screenshot_clear_precedes_capture_even_with_a_stalled_writer() {
+        let out = Outbound::new();
+        let conn = Conn { app_id: 1, pid: 1, size: (1, 1), from_game: std::sync::mpsc::channel().1, to_game: out.clone() };
+        assert!(conn.send(&ToGame::SetOpen(false)));
+        assert!(conn.clear_for_screenshot(1.0));
+        assert!(conn.send(&ToGame::TakeScreenshot));
+        assert!(out.push_frame_only(b"next".to_vec()));
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            assert_eq!(ToGame::decode(&out.recv().await.unwrap()).unwrap(), ToGame::SetOpen(false));
+            assert!(matches!(ToGame::decode(&out.recv().await.unwrap()).unwrap(), ToGame::Frame { meshes, .. } if meshes.is_empty()));
+            assert_eq!(ToGame::decode(&out.recv().await.unwrap()).unwrap(), ToGame::TakeScreenshot);
+        });
     }
 
     #[test]

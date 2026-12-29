@@ -2854,3 +2854,9 @@
 "Hidden by your store preferences" = "Скрыто настройками магазина"
 "{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
 "Page {page}" = "Страница {page}"
+
+# Overlay screenshots
+"Screenshot task stopped unexpectedly" = "Задача создания снимка экрана неожиданно остановилась"
+"Game disconnected during capture" = "Игра отключилась во время захвата"
+"The game could not capture or save the frame." = "Игре не удалось захватить или сохранить кадр."
+"Screenshots require the in-game overlay." = "Для снимков экрана требуется оверлей в игре."

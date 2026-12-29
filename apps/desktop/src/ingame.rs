@@ -22,6 +22,20 @@ pub struct PollResult {
 
 const MAX_SCREENSHOT_BYTES: usize = 64 * 1024 * 1024;
 
+fn screenshot_bytes(w: u32, h: u32) -> Option<usize> {
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    (1..=MAX_SCREENSHOT_BYTES).contains(&bytes).then_some(bytes)
+}
+
+impl PollResult {
+    fn finish_screenshot(&mut self, shot: Option<(u32, u32, Vec<u8>)>) {
+        self.screenshot_rgb = shot.filter(|(w, h, rgb)| screenshot_bytes(*w, *h) == Some(rgb.len()));
+        if self.screenshot_rgb.is_none() {
+            self.screenshot_saved = Some(false);
+        }
+    }
+}
+
 pub struct Session {
     pub conn: Conn,
     pub ctx: egui::Context,
@@ -39,6 +53,7 @@ pub struct Session {
     pixels_per_point: f32,
     theme: Option<ui::Theme>,
     fps: Option<u32>,
+    screenshot_pending: bool,
     shot_buf: Option<(u32, u32, Vec<u8>)>,
 }
 
@@ -76,6 +91,7 @@ impl Session {
             pixels_per_point: 1.0,
             theme: Some(theme.clone()),
             fps: None,
+            screenshot_pending: false,
             shot_buf: None,
         }
     }
@@ -84,8 +100,20 @@ impl Session {
         self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
     }
 
-    pub fn take_screenshot(&self) {
-        self.conn.send(&ToGame::TakeScreenshot);
+    /// Called once per UI frame, after set_open. Keep the overlay clear
+    /// through the next frame, even when pinned windows would normally draw.
+    pub fn update_screenshot(&mut self, main: &egui::Context, requested: bool) -> bool {
+        if requested {
+            self.sent_empty = self.conn.clear_for_screenshot(self.pixels_per_point);
+            self.screenshot_pending = self.sent_empty;
+            wake(main, Duration::from_millis(16));
+            return self.sent_empty;
+        }
+        if std::mem::take(&mut self.screenshot_pending) {
+            wake(main, Duration::from_millis(16));
+            return self.conn.send(&ToGame::TakeScreenshot);
+        }
+        true
     }
 
     /// Read what the game sent. Returns events and whether the game is still alive.
@@ -116,18 +144,19 @@ impl Session {
                 Ok(FromGame::Screenshot(ok)) => {
                     res.screenshot_saved = Some(ok);
                     self.wake_now();
+                    return res;
                 }
                 Ok(FromGame::ScreenshotStart { width, height }) => {
-                    let expected = (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3));
-                    if let Some(cap) = expected.filter(|&c| c > 0 && c <= MAX_SCREENSHOT_BYTES) {
+                    if let Some(cap) = screenshot_bytes(width, height) {
                         self.shot_buf = Some((width, height, Vec::with_capacity(cap)));
                     } else {
+                        tracing::warn!(width, height, "invalid or oversized overlay screenshot");
                         self.shot_buf = None;
                     }
                 }
                 Ok(FromGame::ScreenshotChunk(chunk)) => {
-                    if let Some((_, _, buf)) = self.shot_buf.as_mut() {
-                        if buf.len().saturating_add(chunk.len()) <= MAX_SCREENSHOT_BYTES {
+                    if let Some((w, h, buf)) = self.shot_buf.as_mut() {
+                        if screenshot_bytes(*w, *h).is_some_and(|cap| buf.len().saturating_add(chunk.len()) <= cap) {
                             buf.extend_from_slice(&chunk);
                         } else {
                             self.shot_buf = None;
@@ -135,14 +164,18 @@ impl Session {
                     }
                 }
                 Ok(FromGame::ScreenshotEnd) => {
-                    if let Some((w, h, rgb)) = self.shot_buf.take() {
-                        res.screenshot_rgb = Some((w, h, rgb));
-                        self.wake_now();
-                    }
+                    res.finish_screenshot(self.shot_buf.take());
+                    // Deliver this image before a second capture or disconnect can overwrite it.
+                    self.wake_now();
+                    return res;
                 }
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.shot_buf.take().is_some() {
+                        tracing::warn!("overlay disconnected during screenshot transfer");
+                        res.screenshot_saved = Some(false);
+                    }
                     res.alive = false;
                     return res;
                 }
@@ -254,7 +287,7 @@ impl Session {
     /// Run the overlay UI with the game's input and send the frame. `draw`
     /// is false when nothing should show (closed, nothing pinned).
     pub fn run(&mut self, main: &egui::Context, draw: bool, ui: impl FnMut(&mut egui::Ui)) {
-        if !draw {
+        if !draw || self.screenshot_pending {
             if !self.sent_empty {
                 self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] });
                 self.sent_empty = true;
@@ -415,6 +448,19 @@ fn key_from_vk(vk: u32) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_end_requires_exact_rgb_size() {
+        for len in [5, 6, 7] {
+            let mut res = PollResult { alive: true, opened: None, fps: None, screenshot_saved: None, screenshot_rgb: None };
+            res.finish_screenshot(Some((2, 1, vec![0; len])));
+            assert_eq!(res.screenshot_rgb.is_some(), len == 6);
+            assert_eq!(res.screenshot_saved, (len != 6).then_some(false));
+        }
+        assert_eq!(screenshot_bytes(0, 1), None);
+        assert_eq!(screenshot_bytes(8192, 8192), None);
+        assert_eq!(screenshot_bytes(u32::MAX, u32::MAX), None);
+    }
 
     #[test]
     fn keys() {

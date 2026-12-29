@@ -804,7 +804,10 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             false
         }
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            completed_saves.push((*origin_app, Err(t!("Screenshot task stopped unexpectedly").to_string())));
+            false
+        }
     });
     for (origin_app, saved) in completed_saves {
         match saved {
@@ -847,6 +850,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.open = false;
         app.overlay.fps = None;
         app.overlay.checked = None;
+        if res.screenshot_saved == Some(false) {
+            app.toast(now, t!("Couldn't save screenshot"), t!("Game disconnected during capture"));
+        }
         return;
     }
     if let Some(fps) = res.fps {
@@ -868,7 +874,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             app.overlay.screenshots_dirty = true;
             app.toast(now, t!("Screenshot saved"), "");
         } else {
-            app.toast(now, t!("Couldn't save screenshot"), "");
+            tracing::warn!("overlay screenshot capture or save failed");
+            app.toast(now, t!("Couldn't save screenshot"), t!("The game could not capture or save the frame."));
         }
     }
     if let Some((w, h, rgb)) = res.screenshot_rgb {
@@ -908,9 +915,6 @@ fn load_once(app: &mut SteamApp) {
 fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     load_once(app);
     let Some(mut s) = app.overlay.ingame.take() else { return };
-    if std::mem::take(&mut app.overlay.take_shot_requested) {
-        s.take_screenshot();
-    }
     let t = app.prefs.theme.clone();
     s.theme(&t);
     // Opened or closed here (tray, a game's dialog request): tell the game.
@@ -920,14 +924,19 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let has_toasts = !app.toasts.is_empty();
     let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible();
     let mut close = false;
-    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active));
+    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active, true));
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    if close {
+    let requested = std::mem::take(&mut app.overlay.take_shot_requested);
+    if close || requested {
         app.overlay.open = false;
     }
     s.set_open(app.overlay.open);
+    if !s.update_screenshot(ctx, requested) {
+        tracing::warn!("could not queue overlay screenshot request");
+        app.toast(ctx.input(|i| i.time), t!("Couldn't save screenshot"), t!("Game disconnected during capture"));
+    }
     app.overlay.ingame = Some(s);
 }
 
@@ -1237,7 +1246,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             }
             let t = app.prefs.theme.clone();
             let mut actions = std::mem::take(&mut app.overlay.pending);
-            if content(app, ui, &t, &mut actions, active) {
+            if content(app, ui, &t, &mut actions, active, false) {
                 app.overlay.close();
             }
             app.overlay.pending = actions;
@@ -1283,7 +1292,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             app.overlay.focused = true;
         }
-        if content(app, ui, &t, actions, active) {
+        if content(app, ui, &t, actions, active, false) {
             app.overlay.close();
         }
     });
@@ -1291,7 +1300,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
 
 /// The overlay itself: the dimmed game, the top bar and the windows. Shared
 /// by the window overlay and the in-game one. Returns true to close.
-fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool) -> bool {
+fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool, ingame: bool) -> bool {
     let first_action = actions.len();
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let fill = if active { Color32::from_black_alpha(150) } else { Color32::TRANSPARENT };
@@ -1312,6 +1321,15 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     chat_window(app, &ctx, t, actions);
     notes_window(app, &ctx, t);
     screenshots_window(app, &ctx, t);
+    // Session is temporarily taken during in-game rendering, so use the caller's mode.
+    let fallback_f12 = !ingame && active && ctx.input(|i| i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: Key::F12, pressed: true, repeat: false, .. })
+    }));
+    if !ingame && (std::mem::take(&mut app.overlay.take_shot_requested) || fallback_f12) {
+        tracing::debug!("screenshot unavailable in the separate overlay window");
+        app.toast(ctx.input(|i| i.time), t!("Couldn't save screenshot"), t!("Screenshots require the in-game overlay."));
+        ctx.request_repaint();
+    }
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
@@ -2081,12 +2099,6 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
                 app.overlay.take_shot_requested = true;
-                // Close overlay so the screenshot captures the game itself.
-                if app.overlay.ingame.is_none() {
-                    app.overlay.close();
-                } else {
-                    app.overlay.open = false;
-                }
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 let account = (app.state.steam_id & 0xFFFF_FFFF) as u32;
@@ -2317,7 +2329,7 @@ mod win_path_tests {
 }
 
 fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
-    if app.toasts.is_empty() || app.overlay.ingame.is_none() {
+    if app.toasts.is_empty() {
         return;
     }
     egui::Area::new(egui::Id::unique("ov-toasts-hud"))

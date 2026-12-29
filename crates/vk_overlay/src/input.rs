@@ -1570,6 +1570,19 @@ mod tests {
     }
 
     #[test]
+    fn f12_triggers_once_per_press_across_polling_and_events() {
+        assert_eq!(vk_to_keysym(0x7B), Some(0xffc9));
+        assert_eq!(keysym_to_vk(0xffc9), Some(0x7B));
+        let mut latch = HotkeyLatch::default();
+        assert_eq!(latch.poll(false, false, true), (false, false, true));
+        assert!(!latch.trigger_shot_event());
+        assert!(!latch.poll(false, false, true).2);
+        latch.poll(false, false, false);
+        assert!(latch.trigger_shot_event());
+        assert!(!latch.poll(false, false, true).2);
+    }
+
+    #[test]
     fn hotkey_latch_prevents_open_to_immediate_close_bounce() {
         let mut l = HotkeyLatch::default();
         // Polling detects Shift+Tab -> opens overlay and latches ov_held.

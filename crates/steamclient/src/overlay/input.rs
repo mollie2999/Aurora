@@ -31,6 +31,7 @@ static BB_W: AtomicU32 = AtomicU32::new(0);
 static BB_H: AtomicU32 = AtomicU32::new(0);
 /// Swallow the WM_CHAR '\t' that follows our Shift+Tab.
 static EAT_TAB_CHAR: AtomicBool = AtomicBool::new(false);
+static SHOT_DOWN: AtomicBool = AtomicBool::new(false);
 /// Tab and Shift as raw input last reported them (raw input has no repeat flag).
 static RAW_TAB_DOWN: AtomicBool = AtomicBool::new(false);
 static RAW_SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -169,7 +170,10 @@ fn set_cursor_shape() {
 }
 
 fn modifiers() -> u8 {
-    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+    modifier_mask(|vk| unsafe { GetKeyState(vk.0 as i32) } < 0)
+}
+
+fn modifier_mask(down: impl Fn(VIRTUAL_KEY) -> bool) -> u8 {
     let mut m = 0;
     if down(VK_SHIFT) {
         m |= wire::MOD_SHIFT;
@@ -248,6 +252,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+fn screenshot_input(vk: u32, down: bool, repeat: bool, read_modifiers: impl FnOnce() -> u8) {
+    let (mods, key) = super::screenshot_hotkey();
+    if vk == key && super::screenshot_press(&SHOT_DOWN, down, repeat) && read_modifiers() == mods {
+        let action = shared::with(|s| {
+            s.connected.then(|| super::direct_screenshot_action(s.open, &mut s.overlay_shot))
+        });
+        match action {
+            Some(super::ShotAction::CloseAndDefer) => shared::set_open(false, true, false),
+            Some(super::ShotAction::CaptureNow) => super::screenshot_key(),
+            None => {}
+        }
+    }
+}
+
 /// `Some` when the overlay handled the message.
 unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let open = OPEN.load(Ordering::Acquire);
@@ -258,6 +276,11 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         LEGACY_KEYS.store(true, Ordering::Relaxed);
     }
+    if msg == WM_KILLFOCUS {
+        SHOT_DOWN.store(false, Ordering::Relaxed);
+    } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+        screenshot_input(wp.0 as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN), lp.0 & (1 << 30) != 0, modifiers);
+    }
     // Shift+Tab, on key down only (not repeats).
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 as u16 == VK_TAB.0 && lp.0 & (1 << 30) == 0 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 && shift_tab(open) {
         return Some(LRESULT(0));
@@ -265,6 +288,12 @@ unsafe fn ours(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> 
     // The same from raw input, for games that turned legacy messages off.
     if msg == WM_INPUT {
         if let Some((vk, down)) = unsafe { raw_key(lp) } {
+            // RIM_INPUT only, never background input from RIDEV_INPUTSINK.
+            if wp.0 == 0 {
+                screenshot_input(vk as u32, down, false, || {
+                    modifier_mask(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+                });
+            }
             if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
                 RAW_SHIFT_DOWN.store(down, Ordering::Relaxed);
             }

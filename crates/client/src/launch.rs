@@ -68,7 +68,7 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
             }
             #[cfg(not(windows))]
             if let Ok(p) = linux::plan(app, install_dir)
-                && linux::client_dll(&p, install_dir).is_some()
+                && linux::client_dll(&p).is_some()
             {
                 return LaunchMode::Aurora;
             }
@@ -84,7 +84,7 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
             return LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() };
         }
         return match linux::plan(app, install_dir) {
-            Ok(p) if linux::client_dll(&p, install_dir).is_some() => LaunchMode::Aurora,
+            Ok(p) if linux::client_dll(&p).is_some() => LaunchMode::Aurora,
             Ok(p) => LaunchMode::NoSteam { reason: p.describe() },
             Err(_) => LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() },
         };
@@ -279,7 +279,7 @@ fn scan_markers(dir: &Path, depth: u32) -> Option<&'static str> {
 // ---------------------------------------------------------- spawning
 
 fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains(':') || rel.starts_with('/') || rel.starts_with('\\') {
+    if rel.is_empty() || rel.contains('\0') || (cfg!(windows) && rel.contains(':')) || rel.starts_with('/') || rel.starts_with('\\') {
         return None;
     }
     let mut out = install_dir.to_path_buf();
@@ -314,6 +314,9 @@ fn select_launch_option<'a>(
             continue;
         }
         let beta_match = opt.is_beta_specific(branch);
+        #[cfg(not(windows))]
+        let on_disk = linux::resolve(install_dir, opt).is_ok();
+        #[cfg(windows)]
         let on_disk = safe_install_rel(install_dir, &opt.executable).is_some_and(|p| p.is_file());
         let better = match best {
             None => true,
@@ -342,7 +345,7 @@ pub const STEAM_DRM: &str = "Steam DRM";
 /// The program Play starts (on Linux, the one the plan picked).
 fn launch_exe(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
-    return linux::plan(app, install_dir).ok().map(|p| p.exe(install_dir));
+    return linux::plan(app, install_dir).ok().map(|p| p.exe);
     #[allow(unreachable_code)]
     executable(app, install_dir)
 }
@@ -480,6 +483,15 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
     model::safe_connect_tokens(connect).map_err(|why| format!("refusing launch: {why}"))
 }
 
+fn spawn_command(app: &OwnedApp, cmd: &mut Command) -> Result<Child, String> {
+    cmd.spawn().map_err(|e| {
+        let exe = Path::new(cmd.get_program()).display();
+        let workingdir = cmd.get_current_dir().unwrap_or(Path::new(".")).display();
+        tracing::warn!(app_id = app.app_id, %exe, %workingdir, error = %e, "could not start application");
+        format!("could not start {} (exe={exe}, workingdir={workingdir}): {e}", app.name)
+    })
+}
+
 pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Option<(u16, &str)>) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
     let opts = UserOptions::parse(&args.user);
@@ -488,7 +500,7 @@ pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Opt
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    spawn_command(app, &mut cmd)
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -599,7 +611,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     apply_vk_overlay_env(&mut cmd, overlay, overlay_on);
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    spawn_command(app, &mut cmd)
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -717,10 +729,6 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         .env("SteamAppId", app.app_id.to_string())
         .env("SteamGameId", app.app_id.to_string());
     Ok(cmd)
-}
-
-fn normalize(p: &str) -> String {
-    if cfg!(windows) { p.replace('/', "\\") } else { p.replace('\\', "/") }
 }
 
 /// Minimal shell-style split that respects double quotes.
@@ -1219,7 +1227,7 @@ pub fn repair_registry() {
 /// Is the game's executable 64-bit? (`None`: no executable / not a program.)
 pub fn exe_is_64bit(app: &OwnedApp, install_dir: &Path) -> Option<bool> {
     #[cfg(not(windows))]
-    return pe_is_64bit(&linux::plan(app, install_dir).ok()?.exe(install_dir));
+    return pe_is_64bit(&linux::plan(app, install_dir).ok()?.exe);
     #[allow(unreachable_code)]
     pe_is_64bit(&executable(app, install_dir)?)
 }
@@ -2718,7 +2726,7 @@ mod colon;
 
 #[cfg(not(windows))]
 mod linux {
-    use super::{normalize, split_args};
+    use super::{safe_install_rel, split_args};
     use local::compat::{self, CompatTool};
     use model::{LaunchOption, OwnedApp};
     use std::path::{Path, PathBuf};
@@ -2727,7 +2735,9 @@ mod linux {
     /// How a game starts here: its executable, and the Proton to run it
     /// with when it's a Windows program.
     pub struct Plan {
-        option: LaunchOption,
+        pub(super) exe: PathBuf,
+        cwd: PathBuf,
+        arguments: String,
         tool: Option<CompatTool>,
         steam_root: Option<PathBuf>,
     }
@@ -2739,10 +2749,52 @@ mod linux {
     /// Likewise, nothing forced but only the Windows files on disk (Crab
     /// Game, downloaded for Windows) runs those with Proton.
     pub(super) fn use_native(forced: bool, native_installed: bool, windows_installed: bool) -> bool {
-        if !native_installed && windows_installed {
-            return false;
+        native_installed && (!forced || !windows_installed)
+    }
+
+    // Only walk components already validated by safe_install_rel.
+    fn actual_case(install_dir: &Path, path: &Path, leaf_is_dir: bool) -> Option<PathBuf> {
+        let mut dir = install_dir.to_path_buf();
+        let mut parts = path.strip_prefix(install_dir).ok()?.iter().peekable();
+        while let Some(part) = parts.next() {
+            let want_dir = leaf_is_dir || parts.peek().is_some();
+            let matches_type = |p: &Path| if want_dir { p.is_dir() } else { p.is_file() };
+            let exact = dir.join(part);
+            dir = if matches_type(&exact) {
+                exact
+            } else {
+                std::fs::read_dir(&dir).ok()?.flatten()
+                    .find(|entry| entry.file_name().eq_ignore_ascii_case(part) && matches_type(&entry.path()))?.path()
+            };
         }
-        !forced || (native_installed && !windows_installed)
+        Some(dir)
+    }
+
+    pub(super) fn resolve(install_dir: &Path, o: &LaunchOption) -> Result<(PathBuf, PathBuf), String> {
+        let exe = safe_install_rel(install_dir, &o.executable).ok_or("unsafe launch executable path")?;
+        let cwd = match o.working_dir.as_str() {
+            "" => None,
+            rel if rel.starts_with('.') && rel.split(['/', '\\']).all(|part| matches!(part, "" | ".")) => Some(install_dir.to_path_buf()),
+            rel => {
+                let dir = safe_install_rel(install_dir, rel).ok_or("unsafe working directory path")?;
+                Some(if dir.is_dir() { dir } else { actual_case(install_dir, &dir, true).unwrap_or(dir) })
+            }
+        };
+        // Steam usually names the executable relative to the install root,
+        // but some launch options name it relative to workingdir.
+        let alternate = cwd.as_deref().filter(|dir| *dir != install_dir).and_then(|dir| safe_install_rel(dir, &o.executable));
+        let mut paths = std::iter::once(&exe).chain(&alternate);
+        let found = paths.clone().find(|p| p.is_file()).cloned()
+            .or_else(|| paths.find_map(|p| actual_case(install_dir, p, false)))
+            .ok_or_else(|| {
+                let other = alternate.map(|p| format!(" or {}", p.display())).unwrap_or_default();
+                format!("executable not found at {}{other}", exe.display())
+            })?;
+        let cwd = cwd.unwrap_or_else(|| found.parent().unwrap_or(install_dir).to_path_buf());
+        if !cwd.is_dir() {
+            return Err(format!("working directory not found at {}", cwd.display()));
+        }
+        Ok((found, cwd))
     }
 
     fn is_windows_exe(o: &LaunchOption) -> bool {
@@ -2770,7 +2822,7 @@ mod linux {
     /// else (the Linux build is what runs without a choice here, the Windows
     /// build is installed too).
     pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> {
-        let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
+        let installed = |o: &LaunchOption| resolve(install_dir, o).is_ok();
         let (native, windows) = builds(app, install_dir);
         let native = native.is_some_and(installed);
         let windows = windows.is_some_and(installed);
@@ -2795,13 +2847,21 @@ mod linux {
             && (choice.as_deref() == Some(super::DEFAULT_PROTON) || own.is_some() || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id)));
         // A Linux build, unless the player forced a compatibility tool.
         let (native, windows) = builds(app, install_dir);
-        let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
+        let windows = windows.map(|o| (o, resolve(install_dir, o)));
         if let Some(o) = native {
-            if use_native(forced, installed(o), windows.is_some_and(installed)) {
-                return Ok(Plan { option: o.clone(), tool: None, steam_root: root });
+            let has_windows = windows.as_ref().is_some_and(|(_, paths)| paths.is_ok());
+            let paths = resolve(install_dir, o);
+            let run_native = use_native(forced, paths.is_ok(), has_windows);
+            match paths {
+                Ok((exe, cwd)) if run_native => {
+                    return Ok(Plan { exe, cwd, arguments: o.arguments.clone(), tool: None, steam_root: root });
+                }
+                Err(e) if !forced && !has_windows => return Err(format!("{}: {e}", app.name)),
+                _ => {}
             }
         }
-        let windows = windows.ok_or_else(|| format!("{} has no launch option for this system", app.name))?;
+        let (windows, paths) = windows.ok_or_else(|| format!("{} has no launch option for this system", app.name))?;
+        let (exe, cwd) = paths.map_err(|e| format!("{}: {e}", app.name))?;
         let root = root.ok_or("Steam Play needs a Steam install for Proton")?;
         // The player's choice for this game wins, then their global choice in
         // Aurora, then Steam's mapping, then the best installed Proton.
@@ -2809,10 +2869,7 @@ mod linux {
             .or_else(|| super::proton_override().and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name))))
             .or_else(|| compat::tool_for(&root, app.app_id))
             .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
-        if !install_dir.join(normalize(&windows.executable)).exists() {
-            return Err(format!("{} isn't installed completely", app.name));
-        }
-        Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root) })
+        Ok(Plan { exe, cwd, arguments: windows.arguments.clone(), tool: Some(tool), steam_root: Some(root) })
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
@@ -2908,11 +2965,11 @@ mod linux {
     /// Our steamclient DLL for a Proton game (matching its bitness), unless
     /// it's a native game, the DLL isn't there, or
     /// `STEAMINRUST_PROTON_CLIENT=0` turns this off.
-    pub fn client_dll(plan: &Plan, install_dir: &Path) -> Option<PathBuf> {
+    pub fn client_dll(plan: &Plan) -> Option<PathBuf> {
         if !plan.uses_proton() || std::env::var("STEAMINRUST_PROTON_CLIENT").as_deref() == Ok("0") {
             return None;
         }
-        super::steamclient_dll(super::pe_is_64bit(&plan.exe(install_dir))?)
+        super::steamclient_dll(super::pe_is_64bit(&plan.exe)?)
     }
 
     /// A stand-in for the Steam folder, given to Proton as
@@ -2997,10 +3054,6 @@ mod linux {
             Some(cmd)
         }
 
-        pub fn exe(&self, install_dir: &Path) -> PathBuf {
-            install_dir.join(normalize(&self.option.executable))
-        }
-
         pub fn describe(&self) -> String {
             match &self.tool {
                 Some(t) => format!("Runs with {}", t.display),
@@ -3010,23 +3063,21 @@ mod linux {
 
         pub fn command(&self, app: &OwnedApp, install_dir: &Path) -> Command {
             use std::os::unix::process::CommandExt;
-            let o = &self.option;
-            let exe = install_dir.join(normalize(&o.executable));
-            let cwd = if o.working_dir.is_empty() { exe.parent().unwrap_or(install_dir).to_path_buf() } else { install_dir.join(normalize(&o.working_dir)) };
+            let exe = &self.exe;
             let id = app.app_id.to_string();
             let mut cmd = match &self.tool {
                 None => {
                     // Installed before Aurora kept the files' executable flag
                     // ("Permission denied"): fix it, like Steam would have set it.
-                    make_executable(&exe);
-                    let mut c = Command::new(&exe);
-                    c.args(split_args(&o.arguments));
+                    make_executable(exe);
+                    let mut c = Command::new(exe);
+                    c.args(split_args(&self.arguments));
                     c
                 }
-                Some(tool) => self.proton(tool, app, install_dir, &exe),
+                Some(tool) => self.proton(tool, app, install_dir, exe),
             };
             tracing::info!("launching {} ({}) {}", app.name, exe.display(), self.describe());
-            cmd.current_dir(cwd).env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
+            cmd.current_dir(&self.cwd).env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
             // Like Steam: the driver reads and writes the game's shader cache.
             crate::shaders::apply_env(&mut cmd, install_dir, app.app_id);
             // Its own process group, so stopping the game stops everything it started.
@@ -3041,7 +3092,7 @@ mod linux {
             let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
             let _ = std::fs::create_dir_all(&data);
             let mut cmd = proton_base(tool, &root);
-            cmd.arg("waitforexitandrun").arg(exe).args(split_args(&self.option.arguments));
+            cmd.arg("waitforexitandrun").arg(exe).args(split_args(&self.arguments));
             let library = install_dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
             cmd.env("STEAM_COMPAT_DATA_PATH", &data)
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
@@ -3406,12 +3457,122 @@ mod tests {
         assert!(!use_native(true, true, true));
         // Proton forced, only the Linux build on disk (Dead Island Riptide DE).
         assert!(use_native(true, true, false));
-        // Proton forced, nothing installed: Proton's error, as before.
         assert!(!use_native(true, false, false));
         // Nothing forced, only the Windows build on disk (Crab Game): Proton.
         assert!(!use_native(false, false, true));
-        // Nothing forced, nothing installed: the Linux build's error, as before.
-        assert!(use_native(false, false, false));
+        assert!(!use_native(false, false, false));
+    }
+
+    #[test]
+    fn spawn_error_identifies_program_and_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("missing");
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(dir.path());
+        let error = spawn_command(&app(vec![], "missing"), &mut cmd).unwrap_err();
+        assert!(error.contains(&format!("exe={}", exe.display())), "{error}");
+        assert!(error.contains(&format!("workingdir={}", dir.path().display())), "{error}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_linux_and_windows_executables_report_expected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(vec![], "Windows.exe");
+        app.launch.push(model::LaunchOption { executable: "Godot".into(), os_list: "linux".into(), ..Default::default() });
+        let error = linux::plan(&app, dir.path()).err().expect("no installed build");
+        assert!(error.contains(&dir.path().join("Godot").display().to_string()), "{error}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn forced_proton_reports_missing_windows_executable_when_both_builds_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(vec![], "Windows.exe");
+        app.app_id = 4_000_000_200;
+        app.launch.push(model::LaunchOption { executable: "Godot".into(), os_list: "linux".into(), ..Default::default() });
+        set_app_proton(app.app_id, Some(DEFAULT_PROTON.into()));
+        let result = linux::plan(&app, dir.path());
+        set_app_proton(app.app_id, None);
+        let error = result.err().expect("no installed build");
+        assert!(error.contains(&dir.path().join("Windows.exe").display().to_string()), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_launch_paths_allow_colons() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin:linux");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = bin.join("game:64");
+        std::fs::write(&exe, b"").unwrap();
+        let opt = model::LaunchOption { executable: "game:64".into(), working_dir: "bin:linux".into(), ..Default::default() };
+        assert_eq!(linux::resolve(dir.path(), &opt).unwrap(), (exe, bin));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn case_lookup_skips_exact_names_of_the_wrong_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("Bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(dir.path().join("bin"), b"").unwrap();
+        std::fs::create_dir(bin.join("game")).unwrap();
+        let exe = bin.join("Game");
+        std::fs::write(&exe, b"").unwrap();
+        let opt = model::LaunchOption { executable: "bin/game".into(), working_dir: "bin".into(), ..Default::default() };
+        assert_eq!(linux::resolve(dir.path(), &opt).unwrap(), (exe, bin));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dot_only_working_directories_resolve_to_install_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/game"), b"").unwrap();
+        let mut opt = model::LaunchOption { executable: "bin/game".into(), ..Default::default() };
+        for rel in ["./.", r".\.", r".//.\./"] {
+            opt.working_dir = rel.into();
+            assert_eq!(linux::resolve(dir.path(), &opt).unwrap().1, dir.path());
+        }
+        for rel in ["/.", r"\.", "./..", "./\0"] {
+            opt.working_dir = rel.into();
+            assert_eq!(linux::resolve(dir.path(), &opt).unwrap_err(), "unsafe working directory path");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_command_resolves_executable_relative_to_workingdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("Godot"), b"").unwrap();
+        let mut app = app(vec![], "Godot");
+        app.launch[0].os_list = "linux".into();
+        app.launch[0].working_dir = "bin".into();
+        let plan = linux::plan(&app, dir.path()).unwrap();
+        let cmd = plan.command(&app, dir.path());
+        assert_eq!(Path::new(cmd.get_program()), bin.join("Godot"));
+        assert_eq!(cmd.get_current_dir(), Some(bin.as_path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_executable_prefers_exact_case_then_matches_each_component() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Bin")).unwrap();
+        let exe = dir.path().join("Bin/Godot");
+        std::fs::write(&exe, b"").unwrap();
+        let mut app = app(vec![], "missing");
+        app.launch[0].os_list = "linux".into();
+        app.launch.push(model::LaunchOption { executable: "bin/godot".into(), os_list: "linux".into(), ..Default::default() });
+        assert_eq!(native_build(&app, dir.path()), Some((true, false)));
+        assert_eq!(linux::plan(&app, dir.path()).unwrap().exe, exe);
+        app.launch[1].executable = "Bin/godot".into();
+        let exact = dir.path().join("Bin/godot");
+        std::fs::write(&exact, b"").unwrap();
+        assert_eq!(linux::plan(&app, dir.path()).unwrap().exe, exact);
     }
 
     /// Crab Game's case end to end: Linux and Windows launch options, only

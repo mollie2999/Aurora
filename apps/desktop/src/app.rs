@@ -4,7 +4,7 @@ use client::{Client, Command, Event, SavedAccount, State, state::Phase};
 use extensions::{Action, Env, Registry};
 use local::LocalState;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use ui::Theme;
@@ -35,6 +35,9 @@ pub struct Prefs {
     pub page: String,
     pub friends_open: bool,
     pub overlay_enabled: bool,
+    /// Outer window bounds in egui points: [x, y, width, height].
+    #[serde(default)]
+    pub overlay_windows: BTreeMap<String, [f32; 4]>,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
     #[serde(default)]
@@ -156,6 +159,7 @@ impl Default for Prefs {
             page: "library".into(),
             friends_open: true,
             overlay_enabled: true,
+            overlay_windows: BTreeMap::new(),
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
             show_whats_new: true,
@@ -1381,6 +1385,10 @@ impl eframe::App for SteamApp {
             }
         }
         crate::overlay::logic(self, ctx);
+        if self.overlay.commit_window_bounds(&mut self.prefs) && let Some(storage) = frame.storage_mut() {
+            eframe::set_value(storage, "prefs", &self.prefs);
+            storage.flush();
+        }
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1835,6 +1843,7 @@ impl eframe::App for SteamApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.overlay.flush_window_bounds(&mut self.prefs);
         self.sync_client_preferences(true);
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
@@ -1983,6 +1992,18 @@ fn sync_texture(
 #[cfg(test)]
 mod tests {
     use super::{Prefs, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
+
+    #[test]
+    fn overlay_windows_are_optional_and_round_trip() {
+        let mut prefs: Prefs = serde_json::from_str(r#"{"overlay_enabled":false}"#).unwrap();
+        assert!(!prefs.overlay_enabled);
+        assert!(prefs.overlay_windows.is_empty());
+
+        prefs.overlay_windows.insert("friends".into(), [12.5, 80.0, 330.0, 600.0]);
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.overlay_windows, prefs.overlay_windows);
+    }
 
     #[test]
     fn steam_deck_1280x800_window_clamping_clears_kde_taskbar() {

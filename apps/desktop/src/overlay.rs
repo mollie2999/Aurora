@@ -44,6 +44,20 @@ enum Win {
 }
 
 impl Win {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Achievements => "achievements",
+            Self::Friends => "friends",
+            Self::Chat => "chat",
+            Self::Notes => "notes",
+            Self::Community => "community",
+            Self::Screenshots => "screenshots",
+            Self::Controller => "controller",
+            Self::Pages => "pages",
+        }
+    }
+
     const ALL: [Win; 9] = [
         Win::Overview,
         Win::Achievements,
@@ -61,6 +75,9 @@ impl Win {
 struct WinState {
     open: bool,
     pinned: bool,
+    pending_bounds: Option<[f32; 4]>,
+    /// Content rect and whether the overlay was interactive on the last pass.
+    last_screen: Option<(Rect, bool)>,
     /// How see-through the window is while pinned over the game.
     opacity: f32,
 }
@@ -193,7 +210,11 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
-        let closed = WinState { open: false, pinned: false, opacity: 0.85 };
+        Self::with_hotkey(manager, hotkey, pressed)
+    }
+
+    fn with_hotkey(manager: Option<GlobalHotKeyManager>, hotkey: HotKey, pressed: Arc<AtomicBool>) -> Self {
+        let closed = WinState { open: false, pinned: false, pending_bounds: None, last_screen: None, opacity: 0.85 };
         let mut wins = [closed; 9];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
@@ -497,6 +518,32 @@ impl Overlay {
             }
             _ => false,
         }
+    }
+
+    /// Commit on close even if the next eframe save is far away.
+    /// The game's Shift+Tab can also clear `open` directly, bypassing `close`.
+    pub fn commit_window_bounds(&mut self, prefs: &mut crate::app::Prefs) -> bool {
+        if self.open {
+            return false;
+        }
+        for state in &mut self.wins {
+            if state.last_screen.is_some_and(|(_, active)| active) {
+                state.last_screen = None;
+            }
+        }
+        self.flush_window_bounds(prefs)
+    }
+
+    /// Also used by eframe autosave and shutdown while the overlay is open.
+    pub fn flush_window_bounds(&mut self, prefs: &mut crate::app::Prefs) -> bool {
+        let mut changed = false;
+        for win in Win::ALL {
+            if let Some(bounds) = self.win_mut(win).pending_bounds.take() {
+                prefs.overlay_windows.insert(win.key().into(), bounds);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn win(&self, w: Win) -> WinState {
@@ -1607,6 +1654,84 @@ fn window_frame(t: &Theme, opacity: f32) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+const WINDOW_MIN: Vec2 = vec2(260.0, 160.0);
+
+fn valid_rect(rect: Rect) -> bool {
+    rect.is_positive() && rect.is_finite() && rect.size().is_finite()
+}
+
+fn overlay_window_rect([x, y, w, h]: [f32; 4], screen: Rect) -> Option<Rect> {
+    if !valid_rect(screen) || ![x, y, w, h].into_iter().all(f32::is_finite) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let size = vec2(w, h).max(WINDOW_MIN).min(screen.size());
+    let pos = pos2(x, y).min(screen.max - size).max(screen.min);
+    Some(Rect::from_min_size(pos, size))
+}
+
+fn window_bounds(rect: Rect) -> [f32; 4] {
+    [rect.left(), rect.top(), rect.width(), rect.height()]
+}
+
+fn bounds_differ(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.into_iter().zip(b).any(|(x, y)| (x - y).abs() > 0.5)
+}
+
+impl WinState {
+    fn record_bounds(&mut self, saved: Option<[f32; 4]>, target: Rect, actual: Rect, edited: bool) {
+        if !valid_rect(actual) {
+            return;
+        }
+        let bounds = window_bounds(actual);
+        if let Some(original) = self.pending_bounds.or(saved) {
+            let clamped = bounds_differ(original, window_bounds(target));
+            if clamped && (!edited || !bounds_differ(window_bounds(target), bounds)) {
+                return;
+            }
+            if !bounds_differ(original, bounds) {
+                return;
+            }
+        }
+        self.pending_bounds = saved.is_none_or(|old| bounds_differ(old, bounds)).then_some(bounds);
+    }
+}
+
+// egui 0.37 uses separate drag widgets for the window's edges and corners.
+// The requested size is applied on the following pass, possibly after release.
+fn resizing_window(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    let edge = egui::Id::unique(layer).with("edge_drag");
+    [ctx.dragged_id(), ctx.drag_stopped_id()].into_iter().flatten().any(|drag| {
+        ["left", "right", "top", "bottom", "left_top", "right_top", "left_bottom", "right_bottom"]
+            .iter().any(|side| edge.with(*side) == drag)
+    })
+}
+
+fn position_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, layer: egui::LayerId, rect: Rect, screen: Rect, active: bool, restore: bool) -> egui::Window<'a> {
+    if restore {
+        let last_became_visible_at = egui::AreaState::load(ctx, layer.id)
+            .and_then(|a| a.last_became_visible_at);
+        ctx.memory_mut(|m| m.areas_mut().set_state(layer, egui::AreaState {
+            pivot_pos: Some(rect.min),
+            size: Some(rect.size()),
+            interactable: active,
+            last_became_visible_at,
+            ..Default::default()
+        }));
+    }
+    // Resize remembers its own desired size independently of AreaState.
+    // Clamp it to the restored size for just the first pass.
+    let mut window = window
+        .id(layer.id)
+        .title_bar(false)
+        .default_rect(rect)
+        .constrain_to(screen)
+        .min_size(WINDOW_MIN.min(screen.size()));
+    if restore {
+        window = window.fixed_size(rect.size().min(screen.size()));
+    }
+    window.resizable(true)
+}
+
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
@@ -1617,14 +1742,20 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
-    egui::Window::new(title)
-        .id(egui::Id::unique(("ov-window", win as u8)))
-        .title_bar(false)
-        .frame(window_frame(t, opacity))
-        .default_pos(pos)
-        .default_size(size)
-        .min_size(vec2(260.0, 160.0))
-        .resizable(true)
+    let screen = ctx.content_rect();
+    if !valid_rect(screen) {
+        return;
+    }
+    let saved = app.prefs.overlay_windows.get(win.key()).copied()
+        .filter(|&bounds| overlay_window_rect(bounds, screen).is_some());
+    let rect = s.pending_bounds.or(saved).and_then(|bounds| overlay_window_rect(bounds, screen))
+        .unwrap_or_else(|| Rect::from_min_size(pos, size));
+    let id = egui::Id::unique(("ov-window", win as u8));
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    let previous = ctx.memory(|m| m.area_rect(id));
+    let restore = s.last_screen != Some((screen, active)) || previous.is_none();
+    let window = egui::Window::new(title).frame(window_frame(t, opacity));
+    let response = position_window(ctx, window, layer, rect, screen, active, restore)
         .movable(active)
         .interactable(active)
         .collapsible(false)
@@ -1652,6 +1783,14 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             body(app, ui);
         });
     let s = app.overlay.win_mut(win);
+    // Pinned windows lose their title row while the overlay is closed.
+    if active && !ctx.will_discard() && let Some(response) = response {
+        let actual = response.response.rect;
+        let edited = !restore && previous.is_some_and(|old| old != actual)
+            && (response.response.dragged() || resizing_window(ctx, layer));
+        s.record_bounds(saved, rect, actual, edited);
+    }
+    s.last_screen = Some((screen, active));
     s.opacity = level;
     if pin {
         s.pinned = !s.pinned;
@@ -2300,6 +2439,117 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                     );
                 });
         });
+}
+
+#[cfg(test)]
+mod overlay_window_tests {
+    use super::*;
+
+    fn test_overlay() -> Overlay {
+        Overlay::with_hotkey(None, HotKey::new(Some(Modifiers::SHIFT), Code::Tab), Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn commit_waits_for_close_and_drains_once() {
+        let mut overlay = test_overlay();
+        let mut prefs = crate::app::Prefs::default();
+        let bounds = [80.0, 40.0, 330.0, 600.0];
+        overlay.open = true;
+        overlay.win_mut(Win::Friends).pending_bounds = Some(bounds);
+        assert!(!overlay.commit_window_bounds(&mut prefs));
+        assert!(prefs.overlay_windows.is_empty());
+        overlay.open = false;
+        assert!(overlay.commit_window_bounds(&mut prefs));
+        assert_eq!(prefs.overlay_windows[Win::Friends.key()], bounds);
+        assert!(!overlay.commit_window_bounds(&mut prefs));
+    }
+
+    #[test]
+    fn flush_saves_all_windows_while_open() {
+        let mut overlay = test_overlay();
+        let mut prefs = crate::app::Prefs::default();
+        overlay.open = true;
+        for win in Win::ALL {
+            overlay.win_mut(win).pending_bounds = Some([win as u8 as f32, 40.0, 330.0, 600.0]);
+        }
+        assert!(overlay.flush_window_bounds(&mut prefs));
+        assert_eq!(prefs.overlay_windows.len(), Win::ALL.len());
+        assert!(!overlay.flush_window_bounds(&mut prefs));
+        assert!(overlay.open);
+    }
+
+    #[test]
+    fn temporary_clamp_preserves_saved_and_pending_bounds_until_edited() {
+        let mut state = test_overlay().win(Win::Friends);
+        let saved = [1900.0, 500.0, 600.0, 900.0];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let target = overlay_window_rect(saved, screen).unwrap();
+        state.record_bounds(Some(saved), target, target, false);
+        assert_eq!(state.pending_bounds, None);
+        let pending = [1800.0, 450.0, 600.0, 900.0];
+        state.pending_bounds = Some(pending);
+        let moved = target.translate(vec2(-10.0, 0.0));
+        state.record_bounds(Some(saved), target, moved, false);
+        state.record_bounds(Some(saved), target, target.translate(vec2(-0.5, 0.0)), true);
+        assert_eq!(state.pending_bounds, Some(pending));
+        state.record_bounds(Some(saved), target, moved, true);
+        assert_eq!(state.pending_bounds, Some(window_bounds(moved)));
+    }
+
+    #[test]
+    fn ignores_half_point_jitter_and_clears_pending_on_return() {
+        let mut state = test_overlay().win(Win::Overview);
+        let rect = Rect::from_min_size(pos2(40.0, 50.0), vec2(460.0, 600.0));
+        let saved = Some(window_bounds(rect));
+        state.record_bounds(saved, rect, rect.translate(vec2(0.5, -0.5)), false);
+        assert_eq!(state.pending_bounds, None);
+        let resized = Rect::from_min_size(rect.min, rect.size() + vec2(0.6, 0.0));
+        state.record_bounds(saved, rect, resized, false);
+        assert_eq!(state.pending_bounds, Some(window_bounds(resized)));
+        state.record_bounds(saved, resized, rect, true);
+        assert_eq!(state.pending_bounds, None);
+    }
+
+    #[test]
+    fn restoration_overrides_egui_area_and_resize_memory() {
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("restore-test"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let old = Rect::from_min_size(pos2(30.0, 30.0), vec2(480.0, 400.0));
+        let target = Rect::from_min_size(pos2(680.0, 0.0), vec2(600.0, 720.0));
+        for (rect, restore) in [(old, true), (target, true), (target, false)] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let window = egui::Window::new("test");
+                let response = position_window(ui.ctx(), window, layer, rect, screen, true, restore)
+                    .show(ui.ctx(), |ui| ui.set_min_size(ui.available_size())).unwrap();
+                assert_eq!(response.response.rect, rect);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn fits_smaller_screen_after_resolution_change() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = overlay_window_rect([1900.0, 500.0, 600.0, 900.0], screen).unwrap();
+        assert_eq!(rect, Rect::from_min_size(pos2(680.0, 0.0), vec2(600.0, 720.0)));
+        let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0));
+        assert_eq!(overlay_window_rect([-50.0, -70.0, 300.0, 200.0], tiny), Some(tiny));
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_empty_screens() {
+        let bounds = [12.0, 40.0, 330.0, 600.0];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (index, value) in [(0, f32::NAN), (1, f32::INFINITY), (2, -1.0), (3, 0.0)] {
+            let mut invalid = bounds;
+            invalid[index] = value;
+            assert_eq!(overlay_window_rect(invalid, screen), None);
+        }
+        for invalid in [Rect::ZERO, Rect::NOTHING, Rect::EVERYTHING] {
+            assert_eq!(overlay_window_rect(bounds, invalid), None);
+        }
+    }
 }
 
 #[cfg(test)]

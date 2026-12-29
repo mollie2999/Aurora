@@ -47,9 +47,12 @@ impl Count {
 
 /// Steam stores binding commands in ordered activators with duplicate keys.
 pub fn commands(input: &Obj) -> impl Iterator<Item = &str> {
-    input.obj("activators").into_iter().flat_map(Obj::iter).filter_map(|(_, act)| {
-        act.as_obj()?.obj("bindings")
-    }).flat_map(Obj::iter).filter_map(|(key, value)| {
+    input.obj("activators").into_iter().flat_map(Obj::iter)
+        .filter_map(|(_, act)| act.as_obj()).flat_map(activator_commands)
+}
+
+pub fn activator_commands(activator: &Obj) -> impl Iterator<Item = &str> {
+    activator.obj("bindings").into_iter().flat_map(Obj::iter).filter_map(|(key, value)| {
         key.eq_ignore_ascii_case("binding").then(|| value.as_str()).flatten()
     })
 }
@@ -261,6 +264,12 @@ impl LayoutDocument {
     /// Compile Steam's simple legacy groups from the default preset. Aurora
     /// overrides apply last. Native Steam Input presets use their own actions.
     pub fn legacy_map(&self) -> LegacyMap {
+        self.legacy_map_with_inputs().0
+    }
+
+    /// Keep the winning Steam inputs for clients that evaluate activator timing.
+    pub fn legacy_map_with_inputs(&self) -> (LegacyMap, std::collections::BTreeMap<Control, &Obj>) {
+        let mut inputs = std::collections::BTreeMap::new();
         let mut map = LegacyMap::default();
         let m = self.mappings();
         let groups: HashMap<_, _> = m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("group"))
@@ -270,7 +279,9 @@ impl LayoutDocument {
         for (id, raw) in preset.and_then(|p| p.obj("group_source_bindings")).into_iter().flat_map(Obj::iter) {
             let mut words = raw.as_str().unwrap_or_default().split_whitespace();
             let Some(source) = words.next() else { continue };
-            if words.next() != Some("active") {
+            if !words.next().is_some_and(|status| status.eq_ignore_ascii_case("active"))
+                || words.next().is_some_and(|kind| kind.eq_ignore_ascii_case("modeshift"))
+            {
                 continue;
             }
             let Some(group) = groups.get(id) else { continue };
@@ -293,14 +304,16 @@ impl LayoutDocument {
                 let outputs: Vec<_> = commands(input).filter_map(Output::parse)
                     .filter(|o| !matches!(o, Output::Native(..))).collect();
                 if !outputs.is_empty() {
+                    inputs.insert(control, input);
                     map.0.insert(control, outputs);
                 }
             }
         }
         for (input, output) in self.overrides() {
+            inputs.remove(&input);
             map.0.insert(input, vec![output]);
         }
-        map
+        (map, inputs)
     }
 }
 
@@ -363,7 +376,8 @@ controls! {
 impl Control {
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|c| c.name().eq_ignore_ascii_case(name)).or_else(|| match name.to_ascii_uppercase().as_str() {
-            "LEFT_BUMPER" => Some(Self::LB), "RIGHT_BUMPER" => Some(Self::RB),
+            "LEFT_BUMPER" | "SHOULDER_LEFT" => Some(Self::LB),
+            "RIGHT_BUMPER" | "SHOULDER_RIGHT" => Some(Self::RB),
             "LEFT_TRIGGER" => Some(Self::LT), "RIGHT_TRIGGER" => Some(Self::RT),
             "LEFT_STICK" => Some(Self::L3), "RIGHT_STICK" => Some(Self::R3),
             "DPAD_UP" => Some(Self::Up), "DPAD_DOWN" => Some(Self::Down),

@@ -35,6 +35,7 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 local.workspace = true
 
 [dev-dependencies]
+image = { workspace = true, features = ["gif"] }
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]

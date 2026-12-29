@@ -103,6 +103,7 @@ fn package() -> Result {
     let release = root.join("target").join("release");
     copy(&release.join("aurora.exe"), &stage.join("aurora.exe"))?;
     copy(&release.join("steamclient.dll"), &stage.join("steamclient.dll"))?;
+    copy(&release.join("steamclient.dll"), &stage.join("steamclient64.dll"))?;
     // The headless Steam host for Steam-DRM games (loads the user's own
     // steamclient64.dll; nothing of Valve's is bundled).
     copy(&release.join("steamhost.exe"), &stage.join("steamhost.exe"))?;

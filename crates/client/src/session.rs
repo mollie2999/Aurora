@@ -3403,7 +3403,7 @@ impl Online {
                 let swapped = if primary_ok {
                     launch::swap_begin_both(&token, dll64.as_deref(), dll32.as_deref(), account_id)
                 } else {
-                    Err("steamclient DLL missing".to_string())
+                    Err(launch::missing_steamclient(is64))
                 };
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
                 let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::settings().families);
@@ -3460,7 +3460,15 @@ impl Online {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
                         });
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        let expected_dlls = match is64 {
+                            Some(true) => vec![dll64.unwrap_or_else(|| launch::expected_steamclient(true))],
+                            Some(false) => vec![dll32.unwrap_or_else(|| launch::expected_steamclient(false))],
+                            None => vec![
+                                dll64.unwrap_or_else(|| launch::expected_steamclient(true)),
+                                dll32.unwrap_or_else(|| launch::expected_steamclient(false)),
+                            ],
+                        };
+                        self.track(app_id, dir, child, expected_dlls, sink, exit_tx)?;
                     }
                     Err(e) => {
                         launch::swap_exited(&token);
@@ -3487,7 +3495,7 @@ impl Online {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, dir, child, Vec::new(), sink, exit_tx)?;
                     }
                     Err(e) => {
                         if let Some((_, tok)) = overlay {
@@ -3502,7 +3510,7 @@ impl Online {
     }
 
     /// A game we started ourselves: we're the one "playing" it.
-    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
+    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, expected_dlls: Vec<std::path::PathBuf>, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.running.insert(app_id, child.id());
         self.stop_flags.insert(app_id, stop_flag.clone());
@@ -3517,8 +3525,27 @@ impl Online {
         sink(Event::GameStarted { app_id });
         let tx = exit_tx.clone();
         let dir_owned = dir.to_path_buf();
+        #[cfg(windows)]
+        let sink = sink.clone();
+        #[cfg(windows)]
+        let expected_dlls = if expected_dlls.is_empty() {
+            let bitness = self.apps.get(&app_id).and_then(|app| launch::exe_is_64bit(app, dir));
+            launch::expected_steamclients(bitness)
+        } else {
+            expected_dlls
+        };
+        #[cfg(not(windows))]
+        let _ = expected_dlls;
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send((launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag)), None));
+            let _code = launch::wait_in_dir_cancellable(&dir_owned, child, Some(&stop_flag));
+            #[cfg(windows)]
+            {
+                let expected: Vec<&std::path::Path> = expected_dlls.iter().map(std::path::PathBuf::as_path).collect();
+                if let Some(message) = launch::dll_exit_diagnostic(_code, app_id, &expected) {
+                    sink(Event::Error(message));
+                }
+            }
+            let _ = tx.send((app_id, None));
         });
         Ok(())
     }

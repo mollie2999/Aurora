@@ -2743,3 +2743,8 @@
 "Hidden by your store preferences" = "已根据你的商店偏好隐藏"
 "{n} results hidden by your store preferences." = "已根据你的商店偏好隐藏 {n} 个结果。"
 "Page {page}" = "第 {page} 页"
+
+# Search suggestions
+"Recent searches" = "最近搜索"
+"Loading suggestions…" = "正在加载建议…"
+"Search for a game…" = "搜索游戏…"

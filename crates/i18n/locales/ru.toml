@@ -2854,3 +2854,8 @@
 "Hidden by your store preferences" = "Скрыто настройками магазина"
 "{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
 "Page {page}" = "Страница {page}"
+
+# Search suggestions
+"Recent searches" = "Недавние запросы"
+"Loading suggestions…" = "Загрузка подсказок…"
+"Search for a game…" = "Поиск игры…"

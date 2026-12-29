@@ -278,6 +278,34 @@ pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
 pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
 #[derive(Default)]
+struct FuzzyFilterCache {
+    query: String,
+    list_len: usize,
+    list_hash: u64,
+    matched: HashSet<AppId>,
+}
+
+/// Order-independent lightweight fingerprint of `(app_id, name)` entries.
+fn entries_fingerprint(items: &[Entry<'_>]) -> (usize, u64) {
+    let mut combined = 0u64;
+    for e in items {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in e.app_id.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for b in e.name.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        combined = combined.wrapping_add(h);
+    }
+    (items.len(), combined)
+}
+
+#[derive(Default)]
 pub struct Library {
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
@@ -372,6 +400,8 @@ pub struct Library {
     last_theme_grouping: themes::LibraryGrouping,
     /// Backfilled `steam_app_id` from `shortcuts.vdf` for legacy non-Steam games.
     shortcuts_backfilled: bool,
+    /// Cached fuzzy-search matching app ids for the current search query and list.
+    fuzzy_cache: FuzzyFilterCache,
 }
 
 impl Extension for Library {
@@ -1306,9 +1336,27 @@ impl Library {
         }
     }
 
-    fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
+    fn cached_search_matches(&mut self, q: &str, items: &[Entry<'_>]) -> &HashSet<AppId> {
+        let (list_len, list_hash) = entries_fingerprint(items);
+        if self.fuzzy_cache.query != q || self.fuzzy_cache.list_len != list_len || self.fuzzy_cache.list_hash != list_hash {
+            let matcher = store::fuzzy::FuzzyQuery::new(q);
+            let matched: HashSet<AppId> = items
+                .iter()
+                .filter(|e| matcher.as_ref().is_none_or(|m| m.matches(e.name)))
+                .map(|e| e.app_id)
+                .collect();
+            self.fuzzy_cache.query.clear();
+            self.fuzzy_cache.query.push_str(q);
+            self.fuzzy_cache.list_len = list_len;
+            self.fuzzy_cache.list_hash = list_hash;
+            self.fuzzy_cache.matched = matched;
+        }
+        &self.fuzzy_cache.matched
+    }
+
+    fn filtered<'a>(&mut self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
         let mut items = entries(ctx.state, ctx.local);
-        let q = self.search.to_lowercase();
+        let q = self.search.trim().to_lowercase();
         let mut playtime = HashMap::new();
         if self.adv.play.iter().any(|p| *p >= 2)
             && let Some(Ok(games)) = ctx.state.player_games.get(&ctx.state.steam_id)
@@ -1318,8 +1366,12 @@ impl Library {
                 playtime.entry(game.app_id).or_insert(game.playtime_minutes);
             }
         }
+        if !q.is_empty() {
+            let _ = self.cached_search_matches(&q, &items);
+        }
+        let matched = (!q.is_empty()).then_some(&self.fuzzy_cache.matched);
         items.retain(|e| {
-            (model::contains_ignore_case(e.name, &q))
+            matched.is_none_or(|m| m.contains(&e.app_id))
                 && match self.filter {
                     Filter::All => true,
                     Filter::Installed => e.installed.is_some(),

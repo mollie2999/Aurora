@@ -2745,3 +2745,8 @@
 "Hidden by your store preferences" = "Masqué par vos préférences du Magasin"
 "{n} results hidden by your store preferences." = "{n} résultats masqués par vos préférences du Magasin."
 "Page {page}" = "Page {page}"
+
+# Search suggestions
+"Recent searches" = "Recherches récentes"
+"Loading suggestions…" = "Chargement des suggestions…"
+"Search for a game…" = "Rechercher un jeu…"

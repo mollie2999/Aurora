@@ -162,6 +162,7 @@ struct Saved {
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     ai_flagged: Vec<AppId>,
     ai_flagged_at: u64,
+    recent_searches: Vec<String>,
 }
 
 /// The AI Check curators' list, refreshed once a day while the filter is on.
@@ -400,6 +401,7 @@ impl Store {
             // Browse results carry prices too: load them again in the new currency.
             self.query = None;
             self.tv_search = None;
+            self.suggest.clear_cache();
             self.tags = None;
             self.ratings.lock().unwrap().clear();
             self.ai_notes.lock().unwrap().clear();
@@ -515,7 +517,7 @@ impl Store {
     fn open(&mut self, view: View) {
         self.trailer = None;
         self.micro = Default::default();
-        self.suggest.open = false;
+        self.suggest.set_open(false);
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
@@ -533,6 +535,7 @@ impl Store {
     }
 
     pub(super) fn start_search(&mut self, q: String) {
+        self.suggest.remember_search(&q);
         let api = self.api.clone();
         let qq = q.clone();
         let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
@@ -972,6 +975,7 @@ impl Extension for Store {
             price_log: self.price_log.clone(),
             ai_flagged: f.ids.iter().copied().collect(),
             ai_flagged_at: f.fetched_at,
+            recent_searches: self.suggest.recent_searches.clone(),
         })
         .ok()
     }
@@ -984,6 +988,8 @@ impl Extension for Store {
             let mut f = self.ai_flagged.lock().unwrap();
             f.ids = saved.ai_flagged.into_iter().collect();
             f.fetched_at = saved.ai_flagged_at;
+            drop(f);
+            self.suggest.set_recent_searches(saved.recent_searches);
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;

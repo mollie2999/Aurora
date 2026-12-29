@@ -6,6 +6,7 @@
 
 pub mod browse;
 pub mod disk;
+pub mod fuzzy;
 pub mod gift;
 pub mod events;
 pub mod itad;
@@ -288,7 +289,7 @@ impl StoreClient {
             .collect())
     }
 
-    pub async fn search(&self, term: &str) -> Result<Vec<Item>> {
+    async fn search_raw(&self, term: &str) -> Result<(Vec<Item>, bool)> {
         let resp: RawSearch = self
             .http
             .get(format!("{BASE}/storesearch/"))
@@ -298,7 +299,8 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        let mut items: Vec<Item> = resp
+        let raw_empty = resp.items.is_empty();
+        let items = resp
             .items
             .into_iter()
             .filter(|i| i.kind == "app")
@@ -320,6 +322,19 @@ impl StoreClient {
                     .unwrap_or_default(),
             })
             .collect();
+        Ok((items, raw_empty))
+    }
+
+    pub async fn search(&self, term: &str) -> Result<Vec<Item>> {
+        let (mut items, raw_empty) = self.search_raw(term).await?;
+        if raw_empty
+            && let Some(prefix) = fuzzy::fallback_prefix(term)
+            && let Ok((mut fallback, _)) = self.search_raw(&prefix).await
+            && !fallback.is_empty()
+        {
+            fuzzy::sort_by_distance(term, &mut fallback, |i| &i.name);
+            items = fallback;
+        }
         self.check_free(items.iter_mut().collect()).await;
         Ok(items)
     }

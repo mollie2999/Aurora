@@ -2745,3 +2745,10 @@
 "Hidden by your store preferences" = "Oculto por tus preferencias de la tienda"
 "{n} results hidden by your store preferences." = "{n} resultados ocultos por tus preferencias de la tienda."
 "Page {page}" = "Página {page}"
+
+# Desktop notifications
+"Came online" = "Se ha conectado"
+"Desktop notifications" = "Notificaciones de escritorio"
+"When a friend comes online" = "Cuando un amigo se conecta"
+"When a friend starts a game" = "Cuando un amigo inicia un juego"
+"When a friend sends a private message" = "Cuando un amigo envía un mensaje privado"

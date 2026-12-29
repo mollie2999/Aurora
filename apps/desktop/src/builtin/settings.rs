@@ -90,6 +90,9 @@ pub struct AppFlags {
     /// Pop-ups for new chat messages / Steam notifications.
     pub toast_messages: bool,
     pub toast_notifications: bool,
+    pub desktop_friend_message: bool,
+    pub desktop_friend_game: bool,
+    pub desktop_friend_online: bool,
     /// Multiple of egui's scroll distance per wheel notch / touchpad move.
     pub scroll_speed: f32,
     /// Glide each mouse-wheel notch over a few frames (off: jump at once).
@@ -426,6 +429,14 @@ fn notifications(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     let mut f = *flags.lock().unwrap();
     switch(ui, t, t!("New chat messages"), t!("Show a pop-up when a friend messages you."), &mut f.toast_messages);
     switch(ui, t, t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), &mut f.toast_notifications);
+    #[cfg(target_os = "linux")]
+    {
+        ui.add_space(12.0);
+        ui.label(w::text_semibold(t!("Desktop notifications"), 15.0, t.text));
+        ui.checkbox(&mut f.desktop_friend_online, t!("When a friend comes online"));
+        ui.checkbox(&mut f.desktop_friend_game, t!("When a friend starts a game"));
+        ui.checkbox(&mut f.desktop_friend_message, t!("When a friend sends a private message"));
+    }
     *flags.lock().unwrap() = f;
 }
 

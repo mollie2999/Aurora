@@ -2743,3 +2743,10 @@
 "Hidden by your store preferences" = "已根据你的商店偏好隐藏"
 "{n} results hidden by your store preferences." = "已根据你的商店偏好隐藏 {n} 个结果。"
 "Page {page}" = "第 {page} 页"
+
+# Desktop notifications
+"Came online" = "已上线"
+"Desktop notifications" = "桌面通知"
+"When a friend comes online" = "好友上线时"
+"When a friend starts a game" = "好友启动游戏时"
+"When a friend sends a private message" = "好友发送私信时"

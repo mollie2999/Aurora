@@ -7,6 +7,8 @@ mod bigpicture;
 mod builtin;
 mod chrome;
 mod demo;
+#[cfg(target_os = "linux")]
+mod desktop_notify;
 mod friends_window;
 mod image_cache;
 mod sized_images;

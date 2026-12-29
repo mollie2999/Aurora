@@ -240,3 +240,15 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
     let h = ui.available_height();
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn notification_menu(ui: &mut Ui, prefs: &mut crate::app::Prefs, id: SteamId) {
+    let muted = &mut prefs.muted_friend_notifications;
+    let label = if muted.contains(&id) { t!("Unmute notifications") } else { t!("Mute notifications") };
+    if ui.button(label).clicked() {
+        if !muted.remove(&id) {
+            muted.insert(id);
+        }
+        ui.close();
+    }
+}

@@ -1426,6 +1426,8 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
                 app.client.send(Command::SetNickname { steam_id: persona.steam_id, nickname: None });
                 ui.close();
             }
+            #[cfg(target_os = "linux")]
+            crate::friends_window::notification_menu(ui, &mut app.prefs, persona.steam_id);
             let is_fav = app.prefs.favorite_friends.contains(&persona.steam_id);
             if ui.button(if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
                 if is_fav {

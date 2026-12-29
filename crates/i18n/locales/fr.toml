@@ -2745,3 +2745,10 @@
 "Hidden by your store preferences" = "Masqué par vos préférences du Magasin"
 "{n} results hidden by your store preferences." = "{n} résultats masqués par vos préférences du Magasin."
 "Page {page}" = "Page {page}"
+
+# Desktop notifications
+"Came online" = "Est maintenant en ligne"
+"Desktop notifications" = "Notifications du bureau"
+"When a friend comes online" = "Quand un ami se connecte"
+"When a friend starts a game" = "Quand un ami lance un jeu"
+"When a friend sends a private message" = "Quand un ami envoie un message privé"

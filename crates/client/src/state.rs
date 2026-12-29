@@ -454,8 +454,20 @@ impl State {
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
             }
             Event::Friends(list) => self.friends = list.iter().copied().collect(),
-            Event::Personas(list) => {
+            Event::Personas(list) | Event::GroupPersonas(list) => {
                 for p in list {
+                    // Group snapshots cannot establish a friend's presence transition.
+                    if matches!(e, Event::GroupPersonas(_)) && self.friends.get(&p.steam_id) == Some(&Relationship::Friend) {
+                        if let Some(friend) = self.personas.get_mut(&p.steam_id) {
+                            if !p.name.is_empty() {
+                                friend.name.clone_from(&p.name);
+                            }
+                            if p.avatar_hash.is_some() {
+                                friend.avatar_hash.clone_from(&p.avatar_hash);
+                            }
+                        }
+                        continue;
+                    }
                     let mut p = p.clone();
                     if p.steam_id == self.steam_id {
                         if p.state == model::PersonaState::Invisible {
@@ -1300,5 +1312,18 @@ mod group_tests {
             skip_cloud: false,
         });
         assert_eq!(s.launching, None);
+    }
+
+    #[test]
+    fn group_persona_does_not_insert_partial_unknown_friend() {
+        let mut s = State::default();
+        s.friends.insert(2, Relationship::Friend);
+        s.apply(&Event::GroupPersonas(vec![Persona {
+            steam_id: 2,
+            name: "Alex".into(),
+            avatar_hash: Some("abc".into()),
+            ..Default::default()
+        }]));
+        assert!(!s.personas.contains_key(&2));
     }
 }

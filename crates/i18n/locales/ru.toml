@@ -2854,3 +2854,10 @@
 "Hidden by your store preferences" = "Скрыто настройками магазина"
 "{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
 "Page {page}" = "Страница {page}"
+
+# Desktop notifications
+"Came online" = "В сети"
+"Desktop notifications" = "Уведомления рабочего стола"
+"When a friend comes online" = "Когда друг появляется в сети"
+"When a friend starts a game" = "Когда друг запускает игру"
+"When a friend sends a private message" = "Когда друг отправляет личное сообщение"

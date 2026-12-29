@@ -963,7 +963,7 @@ pub fn search_members(conn: Connection, group_id: GroupChatId, query: String, si
                 }
             }
             if !results.is_empty() {
-                sink(Event::Personas(results.clone()));
+                sink(Event::GroupPersonas(results.clone()));
             }
             sink(Event::GroupMemberSearch { group_id, results });
         }
@@ -1083,7 +1083,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             });
         }
         if !personas.is_empty() {
-            sink(Event::Personas(personas));
+            sink(Event::GroupPersonas(personas));
         }
         if !members.is_empty() {
             let total = n.member_summary.as_ref().map(|sum| (sum.ingame() + sum.online() + sum.offline()).max(0) as u32);

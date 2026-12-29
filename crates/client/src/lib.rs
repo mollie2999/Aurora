@@ -602,6 +602,8 @@ pub enum Event {
     Friends(Vec<(SteamId, Relationship)>),
     /// Personas whose details changed (friends and yourself).
     Personas(Vec<Persona>),
+    /// Group member snapshots may omit presence and game fields.
+    GroupPersonas(Vec<Persona>),
     /// Names of games outside your library (e.g. what friends are playing).
     AppNames(Vec<(AppId, String)>),
     /// A game has been asked to launch and is preparing (workshop/cloud/host startup).

@@ -64,6 +64,12 @@ pub struct Prefs {
     pub toast_messages: bool,
     #[serde(default = "yes")]
     pub toast_notifications: bool,
+    #[serde(default)]
+    pub desktop_friend_message: bool,
+    #[serde(default)]
+    pub desktop_friend_game: bool,
+    #[serde(default)]
+    pub desktop_friend_online: bool,
     /// Offline mode was on at exit: start offline again, like Steam.
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
@@ -71,6 +77,8 @@ pub struct Prefs {
     /// Friends pinned to the top of the list ("Favorites"), like Steam.
     #[serde(default)]
     pub favorite_friends: Vec<u64>,
+    #[serde(default)]
+    pub muted_friend_notifications: BTreeSet<u64>,
     /// Mouse wheel and touchpad scroll distance, as a multiple of egui's.
     pub scroll_speed: f32,
     /// Glide mouse-wheel steps over a few frames (egui's smoothing).
@@ -170,9 +178,13 @@ impl Default for Prefs {
             cloud: true,
             toast_messages: true,
             toast_notifications: true,
+            desktop_friend_message: false,
+            desktop_friend_game: false,
+            desktop_friend_online: false,
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
+            muted_friend_notifications: BTreeSet::new(),
             scroll_speed: 2.0,
             smooth_scroll: true,
             cap_fps: false,
@@ -274,6 +286,8 @@ pub struct SteamApp {
     taskbar: crate::taskbar::Taskbar,
     flags: crate::builtin::settings::SharedFlags,
     pub friends_window: crate::friends_window::FriendsWindow,
+    #[cfg(target_os = "linux")]
+    desktop_notify: crate::desktop_notify::Notifications,
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
@@ -402,6 +416,9 @@ impl SteamApp {
             cloud: prefs.cloud,
             toast_messages: prefs.toast_messages,
             toast_notifications: prefs.toast_notifications,
+            desktop_friend_message: prefs.desktop_friend_message,
+            desktop_friend_game: prefs.desktop_friend_game,
+            desktop_friend_online: prefs.desktop_friend_online,
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
@@ -487,6 +504,8 @@ impl SteamApp {
             taskbar: crate::taskbar::Taskbar::new(cc),
             flags,
             friends_window: Default::default(),
+            #[cfg(target_os = "linux")]
+            desktop_notify: Default::default(),
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
@@ -555,6 +574,8 @@ impl SteamApp {
         }
         let now = ctx.input(|i| i.time);
         while let Ok(e) = self.events.try_recv() {
+            #[cfg(target_os = "linux")]
+            self.desktop_notify.on_event(&e, &self.state, &self.prefs, &self._rt);
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
@@ -1469,6 +1490,9 @@ impl eframe::App for SteamApp {
             self.prefs.auto_updates = f.auto_updates;
             self.prefs.toast_messages = f.toast_messages;
             self.prefs.toast_notifications = f.toast_notifications;
+            self.prefs.desktop_friend_message = f.desktop_friend_message;
+            self.prefs.desktop_friend_game = f.desktop_friend_game;
+            self.prefs.desktop_friend_online = f.desktop_friend_online;
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;

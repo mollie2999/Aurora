@@ -2025,17 +2025,17 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
         match b {
             Block::Heading(s) => {
                 ui.add_space(12.0);
-                ui.label(w::text_bold(s.to_uppercase(), 13.5, t.text));
+                w::copyable(ui, w::text_bold(s.to_uppercase(), 13.5, t.text));
                 ui.add_space(2.0);
             }
             Block::Paragraph(runs) => {
-                ui.add(egui::Label::new(job(runs, t.text_dim)).wrap());
+                w::copyable(ui, job(runs, t.text_dim));
                 ui.add_space(4.0);
             }
             Block::Bullet(runs) => {
                 ui.horizontal_top(|ui| {
-                    ui.label(w::text("•", 14.0, t.text_faint));
-                    ui.add(egui::Label::new(job(runs, t.text_dim)).wrap());
+                    w::copyable_mark(ui, w::text("•", 14.0, t.text_faint));
+                    w::copyable(ui, job(runs, t.text_dim));
                 });
             }
             Block::Image(url) => {

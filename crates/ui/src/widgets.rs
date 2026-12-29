@@ -868,6 +868,95 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 }
 
 
+/// A wrapped line or paragraph that can be highlighted and copied where the
+/// surrounding `Ui` turns `selectable_labels` on, and a plain label elsewhere.
+///
+/// Unlike [`egui::Label`], it takes the whole width, so a drag that ends past
+/// the end of a line still includes it, and it stays part of a selection while
+/// scrolled out of view.
+pub fn copyable(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    if !ui.style().interaction.selectable_labels {
+        ui.add(egui::Label::new(text).wrap());
+        return;
+    }
+    let width = ui.available_width();
+    let mut job = std::sync::Arc::unwrap_or_clone(text.into().into_layout_job(ui.style(), egui::FontSelection::Default, ui.text_valign()));
+    job.wrap.max_width = width;
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), selection_sense(ui));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, ui.is_enabled(), galley.text()));
+    select_galley(ui, &response, rect.min, galley);
+}
+
+/// [`copyable`] for a mark beside a line, such as a bullet: only as wide as
+/// itself, so the line has room next to it.
+pub fn copyable_mark(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    let label = egui::Label::new(text);
+    if !ui.style().interaction.selectable_labels {
+        ui.add(label);
+        return;
+    }
+    let (pos, galley, response) = label.layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, ui.is_enabled(), galley.text()));
+    select_galley(ui, &response, pos, galley);
+}
+
+/// What [`select_galley`] text has to sense. On a touch screen a drag is left
+/// to scrolling, as egui does for its own labels.
+pub fn selection_sense(ui: &Ui) -> egui::Sense {
+    let sense = if ui.input(|i| i.has_touch_screen()) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
+    sense - egui::Sense::FOCUSABLE
+}
+
+/// Paint laid-out text so that it takes part in egui's text selection, also
+/// when it's scrolled out of view. `response` comes with [`selection_sense`].
+pub fn select_galley(ui: &mut Ui, response: &Response, pos: egui::Pos2, galley: std::sync::Arc<egui::Galley>) {
+    use egui::text_selection::LabelSelectionState;
+    let color = ui.visuals().text_color();
+    if ui.is_rect_visible(response.rect) {
+        // The child below takes an automatic id. Take one here too, so that
+        // the ids after it don't change as the text scrolls in and out.
+        ui.skip_ahead_auto_ids(1);
+        LabelSelectionState::label_text_selection(ui, response, pos, galley, color, egui::Stroke::NONE);
+        return;
+    }
+    // egui drops a selection when it doesn't see both of its ends in a frame.
+    // Off screen, hand the text over without painting it. The clip is the
+    // text's own rect, so a drag treats it as where it really is.
+    let mut unseen = ui.new_child(egui::UiBuilder::new().max_rect(response.rect));
+    unseen.set_clip_rect(response.rect);
+    unseen.set_invisible();
+    LabelSelectionState::label_text_selection(&unseen, response, pos, galley, color, egui::Stroke::NONE);
+}
+
+/// Scroll the enclosing [`egui::ScrollArea`] while a text selection is dragged
+/// to its top or bottom edge or past it, faster the further out. Call it inside
+/// the area.
+pub fn scroll_while_selecting(ui: &mut Ui) {
+    /// Height inside each edge that already scrolls: a maximized window has
+    /// little room outside.
+    const EDGE: f32 = 16.0;
+    /// Points a second for each point into the edge or past it.
+    const SPEED: f32 = 10.0;
+    const MAX_SPEED: f32 = 3000.0;
+    let view = ui.clip_rect();
+    let (from, at, dt) = ui.input(|i| {
+        let down = i.pointer.primary_down();
+        (i.pointer.press_origin().filter(|_| down), i.pointer.latest_pos(), i.stable_dt.min(0.05))
+    });
+    let (Some(from), Some(at)) = (from, at) else { return };
+    // Only a drag that started on this text and moved, with something selected.
+    if !view.contains(from) || from.distance(at) < 6.0 || !ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection() {
+        return;
+    }
+    let past = (at.y - (view.bottom() - EDGE)).max(0.0) - (view.top() + EDGE - at.y).max(0.0);
+    if past != 0.0 {
+        let step = (past * SPEED).clamp(-MAX_SPEED, MAX_SPEED) * dt;
+        ui.scroll_with_delta_animation(egui::vec2(0.0, -step), egui::style::ScrollAnimation::none());
+        ui.ctx().request_repaint();
+    }
+}
+
 pub fn card(t: &Theme) -> Frame {
     Frame::new()
         .fill(t.surface)
@@ -1983,5 +2072,118 @@ pub fn skip_offscreen_row(ui: &mut Ui, height: f32) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod copyable_tests {
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    const LINE: f32 = 20.0;
+
+    /// One frame of thirty lines in a 100-point-tall scroll area, scrolled to
+    /// `offset`. Returns what was put on the clipboard.
+    fn frame(ctx: &egui::Context, offset: f32, events: Vec<Event>) -> Option<String> {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical().max_height(100.0).vertical_scroll_offset(offset).show(ui, |ui| {
+                for i in 1..=30 {
+                    // Straight into the parent, the way a post's lines are.
+                    let top = ui.cursor().top();
+                    super::copyable(ui, format!("line {i}"));
+                    ui.add_space(LINE - (ui.cursor().top() - top));
+                }
+            });
+        });
+        let copied = out.platform_output.commands.drain(..).find_map(|c| match c {
+            egui::OutputCommand::CopyText(s) => Some(s),
+            _ => None,
+        });
+        out.drop_without_applying_deltas();
+        copied
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    /// Drag from the start of line 1 to far past the end of line 3.
+    fn drag(ctx: &egui::Context) {
+        let (from, to) = (Pos2::new(1.0, 12.0), Pos2::new(250.0, 2.0 * LINE + 12.0));
+        frame(ctx, 0.0, vec![]);
+        frame(ctx, 0.0, vec![Event::PointerMoved(from), button(from, true)]);
+        frame(ctx, 0.0, vec![Event::PointerMoved(to)]);
+        frame(ctx, 0.0, vec![button(to, false)]);
+    }
+
+    #[test]
+    fn a_drag_past_the_end_of_a_line_takes_the_whole_line() {
+        let ctx = egui::Context::default();
+        drag(&ctx);
+        assert_eq!(frame(&ctx, 0.0, vec![Event::Copy]).as_deref(), Some("line 1\nline 2\nline 3"));
+    }
+
+    #[test]
+    fn a_selection_survives_scrolling_out_of_view() {
+        let ctx = egui::Context::default();
+        drag(&ctx);
+        for offset in [10.0, 30.0, 200.0, 500.0] {
+            frame(&ctx, offset, vec![]);
+            assert_eq!(frame(&ctx, offset, vec![Event::Copy]).as_deref(), Some("line 1\nline 2\nline 3"), "scrolled to {offset}");
+        }
+    }
+
+    #[test]
+    fn shift_click_extends_to_a_line_scrolled_into_view() {
+        let ctx = egui::Context::default();
+        drag(&ctx);
+        // Line 26 is now the third one shown.
+        let offset = 23.0 * LINE;
+        let at = Pos2::new(250.0, 2.0 * LINE + 8.0);
+        let shift = egui::Modifiers::SHIFT;
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: shift };
+        frame(&ctx, offset, vec![]);
+        frame(&ctx, offset, vec![Event::ModifiersChanged(shift), Event::PointerMoved(at), press(true)]);
+        frame(&ctx, offset, vec![press(false), Event::ModifiersChanged(Default::default())]);
+        let copied = frame(&ctx, offset, vec![Event::Copy]).expect("a selection");
+        assert!(copied.starts_with("line 1\nline 2\n") && copied.ends_with("\nline 26"), "{copied}");
+    }
+
+    #[test]
+    fn dragging_below_the_view_scrolls_it() {
+        let ctx = egui::Context::default();
+        let mut offset = 0.0;
+        let mut run = |events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.style_mut().interaction.selectable_labels = true;
+                let area = egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                    for i in 1..=30 {
+                        super::copyable(ui, format!("line {i}"));
+                    }
+                    super::scroll_while_selecting(ui);
+                    ui.min_rect().top()
+                });
+                // How far the content has moved up.
+                offset = area.inner_rect.top() - area.inner;
+            })
+            .drop_without_applying_deltas();
+            offset
+        };
+        let (from, below) = (Pos2::new(1.0, 8.0), Pos2::new(250.0, 140.0));
+        run(vec![]);
+        run(vec![Event::PointerMoved(from), button(from, true)]);
+        run(vec![Event::PointerMoved(below)]);
+        let early = run(vec![]);
+        for _ in 0..10 {
+            run(vec![]);
+        }
+        let later = run(vec![]);
+        assert!(later > early, "held below the view, it should keep scrolling: {early} then {later}");
+        run(vec![button(below, false)]);
+        let released = run(vec![]);
+        assert_eq!(run(vec![]), released, "and stop once let go");
     }
 }

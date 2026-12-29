@@ -645,7 +645,11 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
         });
         ui.add_space(10.0);
         ui.label(w::text_bold(t!("WHAT'S NEW"), 10.5, t.text_faint));
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| notes(ui, &t, &release.notes));
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            notes(ui, &t, &release.notes);
+            w::scroll_while_selecting(ui);
+        });
         ui.add_space(12.0);
         if let Status::Downloading(_, f) = &status {
             ui.label(w::text(t!("Downloading… {pct}%", pct = (f * 100.0) as u32), 12.5, t.text_dim));
@@ -710,7 +714,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
 /// Release notes are Markdown; show headings, bullets and text.
 fn notes(ui: &mut Ui, t: &Theme, text: &str) {
     if text.trim().is_empty() {
-        ui.label(w::text(t!("Bug fixes and improvements."), 13.0, t.text_dim));
+        w::copyable(ui, w::text(t!("Bug fixes and improvements."), 13.0, t.text_dim));
         return;
     }
     for line in text.lines() {
@@ -733,15 +737,15 @@ fn notes(ui: &mut Ui, t: &Theme, text: &str) {
                 _ => h,
             };
             ui.add_space(6.0);
-            ui.label(w::text_semibold(h, 14.0, t.text));
+            w::copyable(ui, w::text_semibold(h, 14.0, t.text));
         } else if let Some(b) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(w::text("•", 13.0, t.accent));
-                ui.add(egui::Label::new(w::text(plain(b), 13.0, t.text_dim)).wrap());
+                w::copyable_mark(ui, w::text("•", 13.0, t.accent));
+                w::copyable(ui, w::text(plain(b), 13.0, t.text_dim));
             });
         } else if !l.is_empty() {
-            ui.add(egui::Label::new(w::text(plain(l), 13.0, t.text_dim)).wrap());
+            w::copyable(ui, w::text(plain(l), 13.0, t.text_dim));
         }
     }
 }

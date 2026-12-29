@@ -145,14 +145,18 @@ impl Library {
             .show(ui.ctx(), |ui| {
                 let bg = ui.allocate_rect(screen, Sense::click());
                 ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(190));
-                if bg.clicked() {
-                    close = true;
-                }
                 let width = (screen.width() - 200.0).min(900.0);
                 let panel = Rect::from_center_size(screen.center(), vec2(width, screen.height() - 60.0));
+                // A click between lines of the post is not a click outside it.
+                if bg.clicked() && bg.interact_pointer_pos().is_some_and(|p| !panel.contains(p)) {
+                    close = true;
+                }
                 ui.painter().rect_filled(panel, t.corner(), t.bg);
                 ui.painter().rect_stroke(panel, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-                let mut c = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(14.0)).layout(Layout::top_down(Align::Min)));
+                // Ids of its own for each post, so a text selection doesn't
+                // carry over to the next one.
+                let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("reader-post", app, index)).max_rect(panel.shrink(14.0)).layout(Layout::top_down(Align::Min)));
+                c.style_mut().interaction.selectable_labels = true;
                 egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::same(16)).show(&mut c, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -174,6 +178,7 @@ impl Library {
                         ui.add_space(10.0);
                     }
                     crate::builtin::store::blocks(ui, t, &e.body, wdt);
+                    w::scroll_while_selecting(ui);
                     ui.add_space(30.0);
                 });
                 // Side buttons: close, previous, next.
@@ -203,7 +208,11 @@ impl Library {
                     y += h + 8.0;
                 }
             });
-        let keys = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+        // Shift and the arrows stretch a text selection, so they don't turn the page.
+        let keys = ui.input(|i| {
+            let arrow = |wanted| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == wanted && !modifiers.shift));
+            (i.key_pressed(egui::Key::Escape), arrow(egui::Key::ArrowUp), arrow(egui::Key::ArrowDown))
+        });
         if keys.0 {
             close = true;
         }

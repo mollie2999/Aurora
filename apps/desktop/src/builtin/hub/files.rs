@@ -321,6 +321,10 @@ fn news(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
         let open = hv.news_open.as_deref() == Some(n.id.as_str());
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // An open post can be copied from. A closed one stays one big "open me".
+            if open {
+                ui.style_mut().interaction.selectable_labels = true;
+            }
             let head = ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -367,6 +371,7 @@ fn news(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
         });
         ui.add_space(10.0);
     }
+    w::scroll_while_selecting(ui);
 }
 
 /// A game's guides: sort, time range, search, categories, like Steam's.

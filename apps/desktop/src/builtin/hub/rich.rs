@@ -690,7 +690,9 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                 let sections: Vec<std::ops::Range<usize>> = job.sections.iter().map(|s| s.byte_range.start.0..s.byte_range.end.0).collect();
                 let text = job.text.clone();
                 let galley = ui.painter().layout_job(job);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::click());
+                let selectable = ui.style().interaction.selectable_labels;
+                let sense = if selectable { w::selection_sense(ui) } else { Sense::click() };
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y), sense);
                 // Which link (if any) is under the pointer.
                 let hovered_link = resp.hover_pos().and_then(|pos| {
                     let c = galley.cursor_from_pos(pos - rect.min);
@@ -699,7 +701,11 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                     link_of.get(s).copied().flatten()
                 });
                 let has_spoiler = spans.iter().any(|s| s.style.spoiler);
-                ui.painter().galley(rect.min, galley, t.text);
+                if selectable {
+                    w::select_galley(ui, &resp, rect.min, galley);
+                } else {
+                    ui.painter().galley(rect.min, galley, t.text);
+                }
                 if let Some(l) = hovered_link {
                     let url = links.get(l).cloned().unwrap_or_default();
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&url);
@@ -751,7 +757,7 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
             Block::Code(code) => {
                 egui::Frame::new().fill(t.raised).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(egui::RichText::new(code).monospace().size(size * 0.9).color(t.text)).wrap());
+                    w::copyable(ui, egui::RichText::new(code).monospace().size(size * 0.9).color(t.text));
                 });
             }
             Block::Hr => {

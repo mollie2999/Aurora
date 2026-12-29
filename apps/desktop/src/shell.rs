@@ -259,6 +259,34 @@ pub(crate) fn tab_menu_items(app: &SteamApp, page: &str) -> Vec<Option<MenuEntry
     }
 }
 
+/// The pointer is in `bridge`, the strip between a header button and its hover
+/// menu, with nothing drawn over it, such as a dropdown or a dialog.
+fn on_bridge(ui: &Ui, anchor: &egui::Response, bridge: Rect) -> bool {
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    pointer.is_some_and(|p| bridge.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == anchor.layer_id))
+}
+
+/// Whether the hover menu `id` has to stay shut: a menu that was clicked open
+/// is showing, or has just closed with the pointer still on this one's button.
+/// Picking an entry that lay over a tab must not open the tab's menu.
+fn hover_held(ui: &Ui, id: egui::Id, on_anchor: bool) -> bool {
+    let held = id.with("held");
+    let open = egui::Popup::is_any_open(ui.ctx());
+    ui.data_mut(|d| {
+        if open {
+            d.insert_temp(held, true);
+        } else if !on_anchor {
+            d.remove::<bool>(held);
+        }
+        let shut = d.get_temp(held).unwrap_or(false);
+        if shut {
+            d.remove::<f64>(id);
+            d.remove::<Rect>(id.with("rect"));
+        }
+        shut
+    })
+}
+
 /// A menu that opens while `anchor` is hovered (after a short delay, so
 /// passing over the tab doesn't open it) and stays open while the pointer
 /// is on the tab or the menu. Returns the entry clicked.
@@ -274,7 +302,11 @@ pub(crate) fn hover_menu(ui: &mut Ui, t: &Theme, id: egui::Id, anchor: &egui::Re
     // the menu never crosses a gap.
     let pill = Rect::from_center_size(anchor.rect.center(), vec2(anchor.rect.width(), w::CONTROL_LG));
     let bridge = Rect::from_min_max(pill.left_top(), egui::pos2(pill.right(), anchor.rect.bottom() + 6.0));
-    let over_tab = anchor.hovered() || pointer.is_some_and(|p| bridge.contains(p)) || over_menu;
+    let on_tab = anchor.hovered() || on_bridge(ui, anchor, bridge);
+    if hover_held(ui, id, on_tab) {
+        return None;
+    }
+    let over_tab = on_tab || over_menu;
     let mut since: Option<f64> = ui.data(|d| d.get_temp(id));
     if over_tab {
         since.get_or_insert(now);
@@ -353,7 +385,10 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let over_popup = pointer.zip(popup_rect).is_some_and(|(p, r)| r.expand(6.0).contains(p));
     let bridge = Rect::from_min_max(button.rect.left_top(), egui::pos2(button.rect.right(), button.rect.bottom() + 8.0));
-    let over_button = button.hovered() || pointer.is_some_and(|p| bridge.contains(p));
+    let over_button = button.hovered() || on_bridge(ui, button, bridge);
+    if hover_held(ui, id, over_button) {
+        return;
+    }
     if over_button || over_popup {
         since.get_or_insert(now);
         ui.data_mut(|d| d.insert_temp(id.with("left"), now));
@@ -1645,6 +1680,85 @@ mod tests {
             }
             other => panic!("expected Navigate({expected_page:?}, {expected_arg:?}), got {other:?}"),
         }
+    }
+
+    /// A header tab at the top left, run frame by frame with a pointer.
+    struct Tab {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Tab {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ui::theme::install_fonts(&ctx);
+            Self { ctx, time: 0.0 }
+        }
+
+        /// Rest the pointer at `(x, y)` for half a second, past the opening
+        /// delay, and say whether the tab's menu is showing.
+        fn rest(&mut self, x: f32, y: f32, dropdown: bool, clicked_menu: bool) -> bool {
+            let id = egui::Id::new("tab");
+            let t = Theme::default();
+            let items = [Some((icons::HOUSE, "Home".to_string(), "library", None))];
+            let mut open = false;
+            for _ in 0..10 {
+                self.time += 0.05;
+                if clicked_menu {
+                    egui::Popup::open_id(&self.ctx, egui::Id::new("clicked-menu"));
+                }
+                let input = egui::RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                    ..Default::default()
+                };
+                let mut output = self.ctx.run_ui(input, |ui| {
+                    let tab = ui.allocate_response(vec2(60.0, 30.0), Sense::click());
+                    hover_menu(ui, &t, id, &tab, &items);
+                    if dropdown {
+                        let below = egui::pos2(0.0, tab.rect.bottom() + 1.0);
+                        egui::Area::new(egui::Id::new("dropdown")).order(egui::Order::Foreground).fixed_pos(below).show(ui.ctx(), |ui| {
+                            ui.allocate_space(vec2(200.0, 150.0));
+                        });
+                    }
+                    open = ui.data(|d| d.get_temp::<Rect>(id.with("rect")).is_some());
+                });
+                output.textures_delta.clear();
+            }
+            open
+        }
+    }
+
+    // Below the tab, on the strip that leads down to its menu.
+    const STRIP: (f32, f32) = (30.0, 34.0);
+
+    #[test]
+    fn a_tab_menu_opens_on_hover_and_stays_open_on_the_way_down() {
+        let mut tab = Tab::new();
+        assert!(tab.rest(30.0, 20.0, false, false));
+        assert!(tab.rest(STRIP.0, STRIP.1, false, false));
+        assert!(tab.rest(30.0, 60.0, false, false));
+        assert!(!tab.rest(300.0, 250.0, false, false));
+    }
+
+    #[test]
+    fn a_tab_menu_stays_shut_under_a_dropdown() {
+        assert!(Tab::new().rest(STRIP.0, STRIP.1, false, false));
+        let mut tab = Tab::new();
+        assert!(!tab.rest(300.0, 250.0, true, false));
+        assert!(!tab.rest(STRIP.0, STRIP.1, true, false));
+    }
+
+    #[test]
+    fn a_tab_menu_stays_shut_while_a_clicked_menu_is_open() {
+        let mut tab = Tab::new();
+        assert!(!tab.rest(30.0, 20.0, false, true));
+        // Picking an entry closes that menu with the pointer still on the tab.
+        assert!(!tab.rest(30.0, 20.0, false, false));
+        // Coming back to the tab opens it as usual.
+        assert!(!tab.rest(300.0, 250.0, false, false));
+        assert!(tab.rest(30.0, 20.0, false, false));
     }
 
     #[test]

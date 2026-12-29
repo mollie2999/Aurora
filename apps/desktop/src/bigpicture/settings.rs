@@ -380,6 +380,34 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     s.while_playing,
                     dl(|d| d.while_playing = !d.while_playing),
                 ),
+                toggle_enabled(
+                    "dl-limit-playing",
+                    t!("Limit bandwidth while playing"),
+                    t!("Slow Aurora's own downloads while a game is running."),
+                    s.limit_while_playing,
+                    s.while_playing,
+                    dl(|d| d.limit_while_playing = !d.limit_while_playing),
+                ),
+            ];
+            if s.while_playing && s.limit_while_playing {
+                let speed_idx = SPEEDS_KBPS.iter().position(|x| *x == s.playing_limit_kbps).unwrap_or(0);
+                out.push(choice(
+                    "dl-playing-speed",
+                    t!("Speed while playing"),
+                    "",
+                    format!("{:.1} MB/s", s.playing_limit_kbps as f32 / 1000.0),
+                    speed_idx == 0,
+                    speed_idx + 1 >= SPEEDS_KBPS.len(),
+                    step_act(|_, f, _, delta| {
+                        with_downloads(f, |d, cx| {
+                            let mut st = d.tv_settings();
+                            st.playing_limit_kbps = step_in(&SPEEDS_KBPS, st.playing_limit_kbps, delta);
+                            d.tv_apply(cx, st);
+                        });
+                    }),
+                ));
+            }
+            out.extend([
                 toggle(
                     "dl-steam-gameplay",
                     t!("Allow downloads during gameplay"),
@@ -408,7 +436,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }),
                 ),
                 toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
-            ];
+            ]);
             if s.limit_bandwidth {
                 let speed_idx = SPEEDS_KBPS.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
                 let shown = format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0);

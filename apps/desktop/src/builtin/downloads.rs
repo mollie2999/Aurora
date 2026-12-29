@@ -17,6 +17,10 @@ pub struct DownloadSettings {
     /// KB/s
     pub limit_kbps: u32,
     pub while_playing: bool,
+    /// Slow down while a game runs (needs `while_playing`).
+    pub limit_while_playing: bool,
+    /// KB/s
+    pub playing_limit_kbps: u32,
     pub schedule: bool,
     pub schedule_from: u8,
     pub schedule_to: u8,
@@ -32,6 +36,8 @@ impl Default for DownloadSettings {
             limit_bandwidth: false,
             limit_kbps: 10_000,
             while_playing: false,
+            limit_while_playing: false,
+            playing_limit_kbps: 5_000,
             schedule: false,
             schedule_from: 1,
             schedule_to: 7,
@@ -49,7 +55,7 @@ pub struct Downloads {
     region_sent: bool,
     settings: DownloadSettings,
     /// Last limits sent to the engine.
-    sent: Option<(u64, u32)>,
+    sent: Option<(u64, u64, u32)>,
     /// Downloads we paused because a game started.
     auto_paused: Vec<model::AppId>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
@@ -129,6 +135,11 @@ impl Extension for Downloads {
                 }
                 if !self.auto_paused.is_empty() {
                     ctx.toast(t!("Downloads paused while you play"));
+                }
+            }
+            client::Event::GameStarted { .. } if self.settings.limit_while_playing => {
+                if running(ctx.state).any(|d| !d.paused && d.phase == model::DownloadPhase::Downloading) {
+                    ctx.toast(t!("Downloads slowed while you play"));
                 }
             }
             client::Event::GameStopped { .. } => {
@@ -265,9 +276,14 @@ impl Downloads {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
         }
-        let want = (if self.settings.limit_bandwidth { self.settings.limit_kbps as u64 } else { 0 }, self.settings.connections);
+        let s = &self.settings;
+        let want = (
+            if s.limit_bandwidth { s.limit_kbps as u64 } else { 0 },
+            if s.while_playing && s.limit_while_playing { s.playing_limit_kbps as u64 } else { 0 },
+            s.connections,
+        );
         if self.sent != Some(want) {
-            ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
+            ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, gameplay_limit_kbps: want.1, concurrency: want.2 });
             self.sent = Some(want);
         }
     }
@@ -539,6 +555,17 @@ impl Downloads {
 
                 ui.label(w::text_medium(t!("Allow downloads while playing"), 14.0, t.text));
                 ui.add(super::settings::toggle(&mut s.while_playing));
+                ui.end_row();
+
+                ui.label(w::text_medium(t!("Limit bandwidth while playing"), 14.0, t.text));
+                ui.add_enabled_ui(s.while_playing, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(super::settings::toggle(&mut s.limit_while_playing));
+                        ui.add_enabled(s.limit_while_playing, egui::Slider::new(&mut s.playing_limit_kbps, 256..=100_000).logarithmic(true).suffix(" KB/s"));
+                    });
+                })
+                .response
+                .on_disabled_hover_text(t!("Turn on “Allow downloads while playing” first."));
                 ui.end_row();
 
                 ui.label(w::text_medium(t!("Only auto-update games between"), 14.0, t.text));

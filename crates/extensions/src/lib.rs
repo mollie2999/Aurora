@@ -213,6 +213,10 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    /// Mark a non-Steam game as running until the value is dropped.
+    pub fn other_game(&self) -> client::OtherGame {
+        self.client.other_game()
+    }
     pub fn act(&mut self, a: Action) {
         self.actions.push(a);
     }

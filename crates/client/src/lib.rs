@@ -342,8 +342,11 @@ pub enum Command {
     /// Download from this Steam region (`None` = automatic), or prefer one
     /// content host (a partner CDN such as Akamai).
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
-    /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
-    DownloadLimits { limit_kbps: u64, concurrency: u32 },
+    /// Speed limits (KB/s, 0 = none) and parallel chunk downloads. The gameplay
+    /// limit applies while a game runs, if it is the lower of the two.
+    DownloadLimits { limit_kbps: u64, gameplay_limit_kbps: u64, concurrency: u32 },
+    /// A non-Steam game started or ended. Sent by [`Client::other_game`].
+    OtherGamesChanged,
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Browse a game's Workshop. `query_type` is Steam's
@@ -538,7 +541,8 @@ impl std::fmt::Debug for Command {
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
-            Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
+            Command::DownloadLimits { limit_kbps, gameplay_limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("gameplay_limit_kbps", gameplay_limit_kbps).field("concurrency", concurrency).finish(),
+            Command::OtherGamesChanged => f.write_str("OtherGamesChanged"),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
@@ -828,6 +832,52 @@ impl Client {
 
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
+    }
+
+    /// Count a non-Steam game as running until the value is dropped.
+    pub fn other_game(&self) -> OtherGame {
+        OTHER_GAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.send(Command::OtherGamesChanged);
+        OtherGame(self.clone())
+    }
+}
+
+/// Non-Steam games running now. Counted here rather than in the signed-in
+/// session, because such a game can outlive a sign-out.
+static OTHER_GAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn other_games_running() -> bool {
+    OTHER_GAMES.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Held while a non-Steam game runs; see [`Client::other_game`].
+#[must_use]
+pub struct OtherGame(Client);
+
+impl Drop for OtherGame {
+    fn drop(&mut self) {
+        OTHER_GAMES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.send(Command::OtherGamesChanged);
+    }
+}
+
+#[cfg(test)]
+mod other_game_tests {
+    use super::*;
+
+    #[test]
+    fn non_steam_games_count_until_they_end_even_without_a_session() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let first = client.other_game();
+        let second = client.other_game();
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 2);
+        // Nobody listening, as after a sign-out: the count still holds.
+        drop(rx);
+        drop(first);
+        assert!(other_games_running());
+        drop(second);
+        assert!(!other_games_running());
     }
 }
 

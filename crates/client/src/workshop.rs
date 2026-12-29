@@ -20,16 +20,17 @@ const LEGACY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LEGACY_ITEM_BYTES: usize = 512 * 1024 * 1024;
 
 /// Download settings for a Workshop sync.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SyncOptions {
     pub concurrency: u32,
-    pub limit_kbps: u64,
+    /// The session's speed limit (unlimited by default).
+    pub limiter: Arc<depot::Limiter>,
     pub preferred_host: Option<String>,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { concurrency: 16, limit_kbps: 0, preferred_host: None }
+        Self { concurrency: 16, limiter: Default::default(), preferred_host: None }
     }
 }
 
@@ -125,7 +126,7 @@ pub async fn sync(
                 c.rank().await;
                 cdn = Some(c);
             }
-            depot_item(conn, cdn.clone().unwrap(), app, manifest, &dir, options.concurrency, options.limit_kbps).await
+            depot_item(conn, cdn.clone().unwrap(), app, manifest, &dir, options.concurrency, options.limiter.clone()).await
         } else if !d.file_url().is_empty() {
             if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
                 Err("Workshop item exceeds 512 MiB limit".into())
@@ -152,11 +153,10 @@ pub async fn sync(
     Ok(report)
 }
 
-fn workshop_progress(concurrency: u32, limit_kbps: u64) -> Arc<depot::Progress> {
-    let progress = Arc::new(depot::Progress::default());
+fn workshop_progress(concurrency: u32, limiter: Arc<depot::Limiter>) -> Arc<depot::Progress> {
+    let progress = Arc::new(depot::Progress { limiter, ..Default::default() });
     let concurrency = if concurrency == 0 { 16 } else { concurrency.clamp(1, 64) };
     progress.concurrency.store(concurrency, std::sync::atomic::Ordering::Relaxed);
-    progress.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
     progress
 }
 
@@ -168,7 +168,7 @@ async fn depot_item(
     gid: u64,
     dir: &Path,
     concurrency: u32,
-    limit_kbps: u64,
+    limiter: Arc<depot::Limiter>,
 ) -> Result<u64, String> {
     let key = crate::download::depot_key(conn, app, app).await.map_err(|e| e.to_string())?;
     let code = crate::download::request_code(conn, app, app, gid, "public").await;
@@ -179,7 +179,7 @@ async fn depot_item(
     depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let job = depot::DepotJob { depot: app, manifest, key, old: None };
-    depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps)).await.map_err(|e| e.to_string())?;
+    depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limiter)).await.map_err(|e| e.to_string())?;
     Ok(size)
 }
 
@@ -552,7 +552,7 @@ mod tests {
     fn sync_options_defaults() {
         let opts = SyncOptions::default();
         assert_eq!(opts.concurrency, 16);
-        assert_eq!(opts.limit_kbps, 0);
+        assert_eq!(opts.limiter.kbps(), 0);
         assert_eq!(opts.preferred_host, None);
     }
 
@@ -560,16 +560,21 @@ mod tests {
     fn workshop_progress_sets_concurrency_and_limit() {
         use std::sync::atomic::Ordering;
 
-        let p0 = workshop_progress(0, 0);
+        let shared = |kbps| Arc::new(depot::Limiter::new(kbps));
+        let p0 = workshop_progress(0, shared(0));
         assert_eq!(p0.concurrency.load(Ordering::Relaxed), 16);
-        assert_eq!(p0.limit_kbps.load(Ordering::Relaxed), 0);
+        assert_eq!(p0.limiter.kbps(), 0);
 
-        let p_valid = workshop_progress(24, 5_000);
+        let p_valid = workshop_progress(24, shared(5_000));
         assert_eq!(p_valid.concurrency.load(Ordering::Relaxed), 24);
-        assert_eq!(p_valid.limit_kbps.load(Ordering::Relaxed), 5_000);
+        assert_eq!(p_valid.limiter.kbps(), 5_000);
 
-        let p_clamped = workshop_progress(128, 12_345);
+        let session = shared(12_345);
+        let p_clamped = workshop_progress(128, session.clone());
         assert_eq!(p_clamped.concurrency.load(Ordering::Relaxed), 64);
-        assert_eq!(p_clamped.limit_kbps.load(Ordering::Relaxed), 12_345);
+        assert_eq!(p_clamped.limiter.kbps(), 12_345);
+        // A change mid-download reaches it.
+        session.set(500);
+        assert_eq!(p_clamped.limiter.kbps(), 500);
     }
 }

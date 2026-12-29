@@ -12,10 +12,12 @@ pub mod cdn;
 pub mod chunk;
 pub mod crypto;
 pub mod install;
+pub mod limit;
 pub mod manifest;
 
 pub use cdn::{Cdn, Server};
 pub use install::{DepotJob, Phase, Progress, Report, install};
+pub use limit::Limiter;
 pub use manifest::Manifest;
 
 #[derive(Debug, thiserror::Error)]

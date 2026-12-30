@@ -322,8 +322,10 @@ How the Windows official Steam fallback runs:
 
 1. Valve's DLL path is put back in the registry first, if a swap is active.
 2. Steam is found through `HKCU\Software\Valve\Steam\SteamExe`. If it isn't
-   running, `steam.exe -silent` starts it in the background and Aurora
-   waits for it (`ActiveProcess\pid` alive).
+   running, `steam.exe -silent -applaunch <appid> <args>` starts it in the
+   background and Aurora waits for it (`ActiveProcess\pid` alive). The game
+   goes along with the start, because Steam on Linux can lose a request that
+   comes right after it.
 3. **Auto sign-in.** Before starting Steam, Aurora makes it sign in to
    the same account as Aurora, the way Steam does after you pick an
    account in its list: `AutoLoginUser` in the registry, `AutoLogin "1"` for
@@ -342,7 +344,8 @@ How the Windows official Steam fallback runs:
    signed in to the account. If it still isn't signed in
    (`ActiveProcess\ActiveUser` stays 0), you get a message asking you to sign
    in to the Steam window.
-4. `steam.exe -applaunch <appid> <args>` starts the game.
+4. If Steam was open already, `steam.exe -applaunch <appid> <args>` starts
+   the game.
 5. Aurora follows `HKCU\Software\Valve\Steam\Apps\<appid>\Running` to
    show the game as running and when it closes. It doesn't send its own
    "playing" status (Steam does, and two would clash) and doesn't sync the

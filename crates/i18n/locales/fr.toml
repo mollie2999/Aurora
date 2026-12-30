@@ -1275,6 +1275,7 @@
 "This game runs through the official Steam client, which isn't installed. Install Steam from store.steampowered.com, sign in, then press Play again." = "Ce jeu passe par le client Steam officiel, qui n'est pas installé. Installez Steam depuis store.steampowered.com, connectez-vous, puis cliquez à nouveau sur Jouer."
 "Steam didn't start. Open Steam yourself, then press Play again." = "Steam n'a pas démarré. Ouvrez Steam vous-même, puis cliquez à nouveau sur Jouer."
 "Steam is running but not signed in. Sign in to the Steam window, then press Play again." = "Steam est ouvert mais pas connecté. Connectez-vous dans la fenêtre de Steam, puis cliquez à nouveau sur Jouer."
+"Steam is running but not signed in. Sign in to the Steam window, and the game starts." = "Steam est ouvert mais pas connecté. Connectez-vous dans la fenêtre de Steam, et le jeu démarre."
 "Steam didn't start the game. Check the Steam window for a message." = "Steam n'a pas lancé le jeu. Regardez s'il y a un message dans la fenêtre de Steam."
 "{name} doesn't have this game, or keeps game details private." = "{name} n'a pas ce jeu, ou garde ses détails de jeu privés."
 "This setup was built without the app inside (developer build)." = "Ce programme d'installation a été compilé sans l'application (version de développement)."

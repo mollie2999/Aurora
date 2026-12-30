@@ -1269,6 +1269,7 @@
 "This game runs through the official Steam client, which isn't installed. Install Steam from store.steampowered.com, sign in, then press Play again." = "此游戏通过官方 Steam 客户端运行，但该客户端未安装。请从 store.steampowered.com 安装 Steam 并登录，然后再次点击“开始游戏”。"
 "Steam didn't start. Open Steam yourself, then press Play again." = "Steam 未能启动。请自行打开 Steam，然后再次点击“开始游戏”。"
 "Steam is running but not signed in. Sign in to the Steam window, then press Play again." = "Steam 正在运行，但尚未登录。请在 Steam 窗口中登录，然后再次点击“开始游戏”。"
+"Steam is running but not signed in. Sign in to the Steam window, and the game starts." = "Steam 正在运行，但尚未登录。请在 Steam 窗口中登录，随后游戏将启动。"
 "Steam didn't start the game. Check the Steam window for a message." = "Steam 未能启动游戏。请查看 Steam 窗口中的消息。"
 "{name} doesn't have this game, or keeps game details private." = "{name} 没有此游戏，或将游戏详情设为了私密。"
 "This setup was built without the app inside (developer build)." = "此安装程序构建时未包含应用（开发者版本）。"

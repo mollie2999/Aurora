@@ -1372,6 +1372,7 @@
 "This game runs through the official Steam client, which isn't installed. Install Steam from store.steampowered.com, sign in, then press Play again." = "Эта игра запускается через официальный клиент Steam, а он не установлен. Установите Steam с store.steampowered.com, войдите и снова нажмите «Играть»."
 "Steam didn't start. Open Steam yourself, then press Play again." = "Steam не запустился. Откройте Steam сами и снова нажмите «Играть»."
 "Steam is running but not signed in. Sign in to the Steam window, then press Play again." = "Steam запущен, но вход не выполнен. Войдите в окне Steam и снова нажмите «Играть»."
+"Steam is running but not signed in. Sign in to the Steam window, and the game starts." = "Steam запущен, но вход не выполнен. Войдите в окне Steam, и игра запустится."
 "Steam didn't start the game. Check the Steam window for a message." = "Steam не запустил игру. Проверьте сообщение в окне Steam."
 "{name} doesn't have this game, or keeps game details private." = "У {name} нет этой игры, или сведения об играх скрыты."
 

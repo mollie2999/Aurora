@@ -1011,7 +1011,8 @@ impl SteamApp {
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
     }
 
-    fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
+    /// Ask how a game with anti-cheat starts. The answer counts for its later starts.
+    fn anti_cheat_question(&mut self, ctx: &egui::Context, actions: &mut Vec<extensions::Action>) {
         use i18n::t;
         use ui::{icons, widgets as w};
 
@@ -1019,50 +1020,65 @@ impl SteamApp {
         let app_id = notice.app_id;
         let name = self.state.app_name(app_id).unwrap_or_default();
         let theme = &self.prefs.theme;
-        let mut play = false;
+        let mut route = None;
         let mut cancel = false;
         let modal = w::modal(ctx, egui::Id::new(("anti-cheat-launch", app_id))).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.label(w::text(icons::WARNING, 28.0, theme.danger));
-            ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));
+            ui.set_width(540.0);
+            ui.label(w::text_bold(t!("How should {name} start?", name = name), 20.0, theme.text));
             ui.add_space(6.0);
             for text in [
-                t!("{name} uses anti-cheat. Aurora will start it through the windowless Steam host.", name = name).to_string(),
-                t!("The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent.").to_string(),
-                t!("Some games won't start, or can't go online, without the official client.").to_string(),
+                t!("This game has anti-cheat. The official Steam client is the safe way to start it. Aurora opens it without a window and closes it after the game. That takes longer and needs more memory."),
+                t!("Aurora can also start it itself, with the windowless Steam host. That is faster and needs less memory."),
+                t!("The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent."),
+                t!("Some games won't start, or can't go online, without the official client."),
+                // Big Picture has no such menu.
+                if self.bigpicture.active { t!("Aurora remembers your answer for this game. The library on the desktop can change it.") } else { t!("Aurora remembers your answer for this game. Manage › Launch route changes it.") },
             ] {
                 ui.add(egui::Label::new(w::text(text, 14.0, theme.text_dim)).wrap());
                 ui.add_space(6.0);
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if w::button(ui, theme, Some(icons::PLAY), t!("Start through official Steam"), w::Kind::Primary, w::Size::Md).clicked() {
+                    route = Some(client::LaunchRoute::OfficialSteam);
+                }
+                if w::button(ui, theme, Some(icons::WARNING), t!("Start through Aurora"), w::Kind::Danger, w::Size::Md).clicked() {
+                    route = Some(client::LaunchRoute::WindowlessHost);
+                }
                 let button = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
                 w::autofocus(&button, true);
                 cancel = button.clicked();
-                play = w::button(ui, theme, Some(icons::PLAY), t!("Continue"), w::Kind::Danger, w::Size::Md).clicked();
             });
         });
-        if !play && !cancel && !modal.should_close() {
+        if route.is_none() && !cancel && !modal.should_close() {
             return;
         }
-        let notice = self.anti_cheat_notices.pop_front().unwrap();
+        let AntiCheatNotice { app_id, install_dir, args, skip_cloud } = self.anti_cheat_notices.pop_front().unwrap();
         if let Some(popup) = self.launch_popup.as_mut().filter(|popup| popup.app_id == app_id) {
-            if play {
+            if route.is_some() {
                 popup.since = ctx.input(|i| i.time);
             } else {
                 self.launch_popup = None;
             }
         }
-        if play {
+        let Some(route) = route else { return };
+        if route == client::LaunchRoute::WindowlessHost {
             self.prefs.anti_cheat_acknowledged.insert(app_id);
             client::acknowledge_anti_cheat(app_id);
-            let AntiCheatNotice { app_id, install_dir, args, skip_cloud } = notice;
-            self.client.send(if skip_cloud {
-                Command::LaunchWithoutCloud { app_id, install_dir, args }
-            } else {
-                Command::Launch { app_id, install_dir, args }
-            });
         }
+        let env = extensions::Env {
+            state: &self.state,
+            local: &self.local,
+            theme: &self.prefs.theme,
+            zoom: self.prefs.zoom,
+            client: &self.client,
+            actions,
+        };
+        let set = self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| lib.set_game_launch_route(app_id, route));
+        if set.is_none() {
+            client::set_app_launch_route(app_id, route);
+        }
+        self.client.send(if skip_cloud { Command::LaunchWithoutCloud { app_id, install_dir, args } } else { Command::Launch { app_id, install_dir, args } });
     }
 
     fn show_window(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: Option<String>) {
@@ -1799,7 +1815,7 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
-            self.anti_cheat_notice(&ctx);
+            self.anti_cheat_question(&ctx, &mut actions);
         }
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,

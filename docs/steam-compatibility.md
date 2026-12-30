@@ -305,8 +305,10 @@ While developing, the launcher also finds
 ## 2. Anti-cheat and the official Steam fallback
 
 Detected anti-cheat games use Valve's engine through the windowless host or
-the official Steam client. The headless launch warning covers launch failures,
-kicks and bans.
+the official Steam client. Before the first start of such a game, Aurora asks
+which of the two starts it and says that the host can lead to launch failures,
+kicks and bans. The answer is the game's launch route. Manage > Launch route
+and Properties > General change it.
 
 Detection (`launch::anti_cheat`), safe side when unsure:
 

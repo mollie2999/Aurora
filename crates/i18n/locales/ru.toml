@@ -1753,8 +1753,6 @@
 "Which Proton runs your Windows games (including Steam-DRM games). Automatic follows Steam's own choice per game." = "Какой Proton запускает ваши игры для Windows (включая игры с Steam DRM). «Автоматически» следует выбору самого Steam для каждой игры."
 
 # --- Settings > Library: experimental anti-cheat games on the headless host ---
-"Play anti-cheat games at your own risk" = "Игры с античитом — на свой страх и риск"
-"{name} uses anti-cheat. Aurora will start it through the windowless Steam host." = "В игре {name} используется античит. Aurora запустит её через хост Steam без окна."
 "The anti-cheat may see this as an unsupported setup. That can mean a kick, a game ban or a Steam (VAC) ban on your account, and bans are usually permanent." = "Античит может счесть такую конфигурацию неподдерживаемой. Это может привести к исключению из игры, блокировке в игре или блокировке Steam (VAC) вашей учётной записи, а блокировки обычно бессрочные."
 "Some games won't start, or can't go online, without the official client." = "Некоторые игры без официального клиента не запустятся или не смогут подключиться к сети."
 "Skip" = "Пропустить"
@@ -2854,3 +2852,14 @@
 "Hidden by your store preferences" = "Скрыто настройками магазина"
 "{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
 "Page {page}" = "Страница {page}"
+"How should {name} start?" = "Как запустить {name}?"
+"This game has anti-cheat. The official Steam client is the safe way to start it. Aurora opens it without a window and closes it after the game. That takes longer and needs more memory." = "В этой игре есть античит. Безопаснее всего запускать её через официальный клиент Steam. Aurora открывает его без окна и закрывает после игры. Это дольше и требует больше памяти."
+"Aurora can also start it itself, with the windowless Steam host. That is faster and needs less memory." = "Aurora может запустить её и сам, через хост Steam без окна. Это быстрее и требует меньше памяти."
+"Aurora remembers your answer for this game. Manage › Launch route changes it." = "Aurora запомнит ответ для этой игры. Изменить его можно здесь: Управление › Способ запуска."
+"Start through Aurora" = "Запустить через Aurora"
+"Aurora remembers your answer for this game. The library on the desktop can change it." = "Aurora запомнит ответ для этой игры. Изменить его можно в библиотеке на рабочем столе."
+"Launch route" = "Способ запуска"
+"Choose whether this game starts through the windowless Steam host or the official Steam client. With Auto, Aurora asks before the first start when the game has anti-cheat." = "Выберите, запускать ли эту игру через фоновый хост Steam без окна или через официальный клиент Steam. В режиме «Авто» Aurora спрашивает перед первым запуском, если в игре есть античит."
+"Official Steam client" = "Официальный клиент Steam"
+"Windowless Steam host" = "Фоновый хост Steam без окна"
+"Start through official Steam" = "Запустить через официальный Steam"

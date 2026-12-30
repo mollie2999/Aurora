@@ -23,10 +23,11 @@ pub enum Lang {
     French,
     Spanish,
     Chinese,
+    Polish,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 5] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian, Lang::Chinese];
+    pub const ALL: [Lang; 6] = [Lang::English, Lang::French, Lang::Spanish, Lang::Russian, Lang::Chinese, Lang::Polish];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl Lang {
             Lang::French => "fr",
             Lang::Spanish => "es",
             Lang::Chinese => "zh",
+            Lang::Polish => "pl",
         }
     }
     /// The language's own name.
@@ -45,6 +47,7 @@ impl Lang {
             Lang::French => "Français",
             Lang::Spanish => "Español",
             Lang::Chinese => "简体中文",
+            Lang::Polish => "Polski",
         }
     }
     /// Name Steam's store API expects (`l=` parameter).
@@ -55,6 +58,7 @@ impl Lang {
             Lang::French => "french",
             Lang::Spanish => "spanish",
             Lang::Chinese => "schinese",
+            Lang::Polish => "pl",
         }
     }
     pub fn from_code(code: &str) -> Option<Lang> {
@@ -78,6 +82,7 @@ pub fn language() -> Lang {
         2 => Lang::French,
         3 => Lang::Spanish,
         4 => Lang::Chinese,
+        5 => Lang::Polish,
         _ => Lang::English,
     }
 }
@@ -93,6 +98,7 @@ fn table(lang: Lang) -> Option<&'static HashMap<String, &'static str>> {
         Lang::French => Some(FR.get_or_init(|| load(include_str!("../locales/fr.toml")))),
         Lang::Spanish => Some(ES.get_or_init(|| load(include_str!("../locales/es.toml")))),
         Lang::Chinese => Some(ZH.get_or_init(|| load(include_str!("../locales/zh.toml")))),
+        Lang::Chinese => Some(PL.get_or_init(|| load(include_str!("../locales/pl.toml")))),
     }
 }
 
